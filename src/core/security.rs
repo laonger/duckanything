@@ -8,7 +8,7 @@
 
 use std::env;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use crate::core::error::DuckAnythingError;
 
@@ -16,6 +16,7 @@ use crate::core::error::DuckAnythingError;
 pub const ENV_MAX_ROWS: &str = "DUCKANYTHING_MAX_ROWS";
 pub const ENV_TIMEOUT_SECS: &str = "DUCKANYTHING_TIMEOUT_SECS";
 pub const ENV_ALLOW_DIR: &str = "DUCKANYTHING_ALLOW_DIR";
+pub const ENV_EXPORT_DIR: &str = "DUCKANYTHING_EXPORT_DIR";
 
 /// Read-only SQL prefixes (ASCII, case-insensitive).
 const READONLY_PREFIXES: [&str; 3] = ["SELECT", "WITH", "FROM"];
@@ -81,6 +82,155 @@ pub fn validate_path(path: &Path, allow_dir: Option<&Path>) -> Result<(), DuckAn
     Ok(())
 }
 
+/// Returns the default export directory: `<system temp>/duckanything`,
+/// creating it if it does not exist.
+///
+/// Used when `DUCKANYTHING_EXPORT_DIR` / `Config::export_dir` is not set, so
+/// exports are constrained to a safe, writable location by default.
+pub fn default_export_dir() -> Result<PathBuf, DuckAnythingError> {
+    let dir = env::temp_dir().join("duckanything");
+    fs::create_dir_all(&dir).map_err(|e| {
+        DuckAnythingError::PathValidation(format!(
+            "cannot create default export directory '{}': {e}",
+            dir.display()
+        ))
+    })?;
+    Ok(dir)
+}
+
+/// Lexically normalizes a path: drops `.` components and resolves `..`
+/// against the preceding normal component. Purely textual (no filesystem
+/// access, no symlink resolution) — symlinks in the surviving prefix are
+/// resolved later by `canonicalize`.
+fn lexical_normalize(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                let poppable = matches!(out.components().next_back(), Some(Component::Normal(_)));
+                if !(poppable && out.pop()) {
+                    out.push(Component::ParentDir);
+                }
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+/// Resolves the canonical form of an export target that may not exist yet.
+///
+/// If the target exists, it is canonicalized directly (resolving symlinks).
+/// Otherwise the path is lexically normalized (`./` / `..`), its parent is
+/// canonicalized, and the file name is appended. A missing (or non-directory)
+/// parent yields a `PathValidation` error.
+fn resolve_export_target(target: &Path) -> Result<PathBuf, DuckAnythingError> {
+    let normalized = lexical_normalize(target);
+    if let Ok(canonical) = normalized.canonicalize() {
+        return Ok(canonical);
+    }
+    let parent = match normalized.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let file_name = normalized.file_name().ok_or_else(|| {
+        DuckAnythingError::PathValidation(format!(
+            "export target '{}' has no file name",
+            target.display()
+        ))
+    })?;
+    let canonical_parent = parent.canonicalize().map_err(|e| {
+        DuckAnythingError::PathValidation(format!(
+            "export target parent directory '{}' does not exist: {e}",
+            parent.display()
+        ))
+    })?;
+    Ok(canonical_parent.join(file_name))
+}
+
+/// Validates that `target` is a legal export destination.
+///
+/// Checks, in order:
+/// 1. `target` names a file (not an empty path / not the export dir itself).
+/// 2. The export directory (`export_dir`, or the auto-created default) exists
+///    and the resolved target is inside it.
+/// 3. The target's parent directory exists.
+/// 4. The target does not collide with any mounted data source.
+/// 5. A pre-existing target is a file and is only replaced when `overwrite`.
+pub fn validate_export_path(
+    target: &Path,
+    export_dir: Option<&Path>,
+    overwrite: bool,
+    mounted_paths: &[PathBuf],
+) -> Result<(), DuckAnythingError> {
+    if target.file_name().is_none() {
+        return Err(DuckAnythingError::PathValidation(format!(
+            "export target '{}' has no file name",
+            target.display()
+        )));
+    }
+
+    let export_dir = match export_dir {
+        Some(dir) => dir.to_path_buf(),
+        None => default_export_dir()?,
+    };
+    let canonical_export_dir = export_dir.canonicalize().map_err(|e| {
+        DuckAnythingError::PathValidation(format!(
+            "cannot access export directory '{}': {e}",
+            export_dir.display()
+        ))
+    })?;
+
+    let canonical_target = resolve_export_target(target)?;
+
+    if canonical_target == canonical_export_dir {
+        return Err(DuckAnythingError::PathValidation(format!(
+            "export target '{}' is the export directory itself, expected a file inside it",
+            target.display()
+        )));
+    }
+    if !canonical_target.starts_with(&canonical_export_dir) {
+        return Err(DuckAnythingError::PathValidation(format!(
+            "export target '{}' is outside the allowed export directory '{}'",
+            target.display(),
+            export_dir.display()
+        )));
+    }
+
+    for mounted in mounted_paths {
+        let Ok(canonical_mounted) = mounted.canonicalize() else {
+            continue;
+        };
+        if canonical_mounted == canonical_target {
+            return Err(DuckAnythingError::PathValidation(format!(
+                "export target '{}' collides with a mounted data source",
+                target.display()
+            )));
+        }
+    }
+
+    match fs::metadata(&canonical_target) {
+        Ok(meta) => {
+            if meta.is_dir() {
+                return Err(DuckAnythingError::PathValidation(format!(
+                    "export target '{}' is a directory",
+                    target.display()
+                )));
+            }
+            if !overwrite {
+                return Err(DuckAnythingError::PathValidation(format!(
+                    "export target '{}' already exists (pass overwrite to replace it)",
+                    target.display()
+                )));
+            }
+        }
+        Err(_) => {}
+    }
+
+    Ok(())
+}
+
 /// Validates an SQL identifier / view name: non-empty, `[a-z0-9_]+`, and not
 /// starting with an ASCII digit.
 pub fn validate_identifier(name: &str) -> Result<(), DuckAnythingError> {
@@ -109,6 +259,9 @@ pub struct Config {
     pub timeout_secs: u64,
     /// Optional directory restriction for data files. Default: None.
     pub allow_dir: Option<PathBuf>,
+    /// Optional directory restriction for exported files. Default: None
+    /// (which means `<system temp>/duckanything`).
+    pub export_dir: Option<PathBuf>,
 }
 
 impl Default for Config {
@@ -117,6 +270,7 @@ impl Default for Config {
             max_rows: 100,
             timeout_secs: 30,
             allow_dir: None,
+            export_dir: None,
         }
     }
 }
@@ -127,6 +281,7 @@ pub struct ConfigPartial {
     pub max_rows: Option<usize>,
     pub timeout_secs: Option<u64>,
     pub allow_dir: Option<PathBuf>,
+    pub export_dir: Option<PathBuf>,
 }
 
 impl Config {
@@ -162,12 +317,15 @@ impl Config {
         if let Some(v) = partial.allow_dir {
             self.allow_dir = Some(v);
         }
+        if let Some(v) = partial.export_dir {
+            self.export_dir = Some(v);
+        }
     }
 }
 
-/// Reads the three `DUCKANYTHING_*` environment variables into a partial
-/// config. Missing variables are skipped; invalid numeric values are a
-/// `Config` error.
+/// Reads the four `DUCKANYTHING_*` environment variables into a partial
+/// config. Missing variables are skipped; empty paths are treated as unset;
+/// invalid numeric values are a `Config` error.
 fn read_env_partial() -> Result<ConfigPartial, DuckAnythingError> {
     let mut partial = ConfigPartial::default();
     if let Ok(raw) = env::var(ENV_MAX_ROWS) {
@@ -187,6 +345,11 @@ fn read_env_partial() -> Result<ConfigPartial, DuckAnythingError> {
             partial.allow_dir = Some(PathBuf::from(raw));
         }
     }
+    if let Ok(raw) = env::var(ENV_EXPORT_DIR) {
+        if !raw.trim().is_empty() {
+            partial.export_dir = Some(PathBuf::from(raw));
+        }
+    }
     Ok(partial)
 }
 
@@ -194,7 +357,23 @@ fn read_env_partial() -> Result<ConfigPartial, DuckAnythingError> {
 mod tests {
     use super::*;
     use std::fs;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{Mutex, MutexGuard};
     use tempfile::tempdir;
+
+    /// Serializes tests that touch process-global environment variables.
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    fn env_lock() -> MutexGuard<'static, ()> {
+        ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Unique file name so tests sharing the default export dir don't collide.
+    fn unique_name(prefix: &str) -> String {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        format!("{prefix}-{}-{n}.csv", std::process::id())
+    }
 
     #[test]
     fn readonly_prefixes_pass() {
@@ -301,10 +480,11 @@ mod tests {
         assert_eq!(cfg.allow_dir, None);
     }
 
-    /// All env-var manipulation lives in this single test so it runs
-    /// serially (edition 2024: `set_var`/`remove_var` are unsafe).
+    /// Env-var manipulation is serialized via `ENV_LOCK`
+    /// (edition 2024: `set_var`/`remove_var` are unsafe).
     #[test]
     fn config_layers_default_env_cli() {
+        let _guard = env_lock();
         unsafe {
             std::env::set_var(ENV_MAX_ROWS, "500");
             std::env::set_var(ENV_TIMEOUT_SECS, "7");
@@ -325,6 +505,7 @@ mod tests {
             max_rows: Some(42),
             timeout_secs: Some(9),
             allow_dir: Some(PathBuf::from("/tmp/other")),
+            export_dir: None,
         };
         let cfg = Config::from_env(Some(cli)).unwrap();
         assert_eq!(cfg.max_rows, 42);
@@ -354,5 +535,173 @@ mod tests {
             std::env::remove_var(ENV_TIMEOUT_SECS);
             std::env::remove_var(ENV_ALLOW_DIR);
         }
+    }
+
+    #[test]
+    fn config_env_export_dir() {
+        let _guard = env_lock();
+        let previous = std::env::var_os(ENV_EXPORT_DIR);
+
+        unsafe {
+            std::env::set_var(ENV_EXPORT_DIR, "/tmp/duckanything-exports");
+        }
+        let cfg = Config::from_env(None).unwrap();
+        assert_eq!(
+            cfg.export_dir.as_deref(),
+            Some(Path::new("/tmp/duckanything-exports"))
+        );
+
+        // CLI overrides env.
+        let cli = ConfigPartial {
+            export_dir: Some(PathBuf::from("/tmp/cli-exports")),
+            ..Default::default()
+        };
+        let cfg = Config::from_env(Some(cli)).unwrap();
+        assert_eq!(
+            cfg.export_dir.as_deref(),
+            Some(Path::new("/tmp/cli-exports"))
+        );
+
+        // Empty / whitespace-only value is treated as unset.
+        unsafe {
+            std::env::set_var(ENV_EXPORT_DIR, "   ");
+        }
+        let cfg = Config::from_env(None).unwrap();
+        assert_eq!(cfg.export_dir, None);
+
+        // Restore so no other test sees the var.
+        unsafe {
+            match previous {
+                Some(value) => std::env::set_var(ENV_EXPORT_DIR, value),
+                None => std::env::remove_var(ENV_EXPORT_DIR),
+            }
+        }
+    }
+
+    #[test]
+    fn export_dir_inside_ok() {
+        let root = tempdir().unwrap();
+        let export = root.path().join("exports");
+        fs::create_dir_all(&export).unwrap();
+        let target = export.join("out.csv");
+        validate_export_path(&target, Some(&export), false, &[]).unwrap();
+    }
+
+    #[test]
+    fn export_dir_outside_rejected() {
+        let root = tempdir().unwrap();
+        let export = root.path().join("exports");
+        fs::create_dir_all(&export).unwrap();
+        let target = root.path().join("outside.csv");
+        let err = validate_export_path(&target, Some(&export), false, &[]).unwrap_err();
+        assert!(matches!(err, DuckAnythingError::PathValidation(_)));
+        assert!(err.to_string().contains("outside"), "unexpected: {err}");
+    }
+
+    #[test]
+    fn default_dir_when_unset() {
+        let export = default_export_dir().unwrap();
+        assert!(export.is_dir(), "default export dir was not created");
+        let target = export.join(unique_name("default-dir"));
+        validate_export_path(&target, None, false, &[]).unwrap();
+    }
+
+    #[test]
+    fn default_dir_traversal_rejected() {
+        // A temp dir that is *not* `<temp>/duckanything`.
+        let other = tempfile::Builder::new()
+            .prefix("duckanything-other")
+            .tempdir_in(std::env::temp_dir())
+            .unwrap();
+        let target = other.path().join("escaped.csv");
+        let err = validate_export_path(&target, None, false, &[]).unwrap_err();
+        assert!(matches!(err, DuckAnythingError::PathValidation(_)));
+        assert!(err.to_string().contains("outside"), "unexpected: {err}");
+    }
+
+    #[test]
+    fn parent_missing_rejected() {
+        let root = tempdir().unwrap();
+        let export = root.path().join("exports");
+        fs::create_dir_all(&export).unwrap();
+        let target = export.join("missing-dir").join("out.csv");
+        let err = validate_export_path(&target, Some(&export), false, &[]).unwrap_err();
+        assert!(matches!(err, DuckAnythingError::PathValidation(_)));
+        assert!(err.to_string().contains("does not exist"), "unexpected: {err}");
+    }
+
+    #[test]
+    fn overwrite_default_rejected() {
+        let root = tempdir().unwrap();
+        let export = root.path().join("exports");
+        fs::create_dir_all(&export).unwrap();
+        let target = export.join("exists.csv");
+        fs::write(&target, "a\n1\n").unwrap();
+        let err = validate_export_path(&target, Some(&export), false, &[]).unwrap_err();
+        assert!(matches!(err, DuckAnythingError::PathValidation(_)));
+        assert!(err.to_string().contains("already exists"), "unexpected: {err}");
+    }
+
+    #[test]
+    fn overwrite_allowed() {
+        let root = tempdir().unwrap();
+        let export = root.path().join("exports");
+        fs::create_dir_all(&export).unwrap();
+        let target = export.join("exists.csv");
+        fs::write(&target, "a\n1\n").unwrap();
+        validate_export_path(&target, Some(&export), true, &[]).unwrap();
+    }
+
+    #[test]
+    fn existing_directory_rejected() {
+        let root = tempdir().unwrap();
+        let export = root.path().join("exports");
+        fs::create_dir_all(&export).unwrap();
+        let target = export.join("a-directory");
+        fs::create_dir(&target).unwrap();
+        let err = validate_export_path(&target, Some(&export), true, &[]).unwrap_err();
+        assert!(matches!(err, DuckAnythingError::PathValidation(_)));
+    }
+
+    #[test]
+    fn mounted_collision_rejected() {
+        let root = tempdir().unwrap();
+        let export = root.path().join("exports");
+        fs::create_dir_all(&export).unwrap();
+        let target = export.join("input.csv");
+        fs::write(&target, "a\n1\n").unwrap();
+        let mounted = vec![target.clone()];
+        let err = validate_export_path(&target, Some(&export), true, &mounted).unwrap_err();
+        assert!(matches!(err, DuckAnythingError::PathValidation(_)));
+        assert!(err.to_string().contains("collides"), "unexpected: {err}");
+
+        // A different mounted path does not block the export.
+        let other = export.join("other.csv");
+        fs::write(&other, "a\n1\n").unwrap();
+        validate_export_path(&target, Some(&export), true, &[other]).unwrap();
+    }
+
+    #[test]
+    fn non_canonical_target_ok() {
+        let root = tempdir().unwrap();
+        let export = root.path().join("exports");
+        let sub = export.join("sub");
+        fs::create_dir_all(&sub).unwrap();
+        // `<export>/./sub/../x.csv` resolves to `<export>/x.csv`.
+        let target = export.join(".").join("sub").join("..").join("x.csv");
+        validate_export_path(&target, Some(&export), false, &[]).unwrap();
+    }
+
+    #[test]
+    fn empty_filename_rejected() {
+        let root = tempdir().unwrap();
+        let export = root.path().join("exports");
+        fs::create_dir_all(&export).unwrap();
+        // The export dir itself is not a valid file target.
+        let err = validate_export_path(&export, Some(&export), true, &[]).unwrap_err();
+        assert!(matches!(err, DuckAnythingError::PathValidation(_)));
+        // A path with no file name at all is rejected too.
+        let err = validate_export_path(Path::new("/"), None, true, &[]).unwrap_err();
+        assert!(matches!(err, DuckAnythingError::PathValidation(_)));
     }
 }

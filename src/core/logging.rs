@@ -13,9 +13,8 @@ use tracing_subscriber::EnvFilter;
 /// unset) and writes formatted log lines to stderr. Uses `try_init` so a
 /// second call (e.g. from a test binary) is a no-op rather than an error.
 pub fn init() {
-    let filter = EnvFilter::new(
-        std::env::var("DUCKANYTHING_LOG").unwrap_or_else(|_| "warn".to_string()),
-    );
+    let filter =
+        EnvFilter::new(std::env::var("DUCKANYTHING_LOG").unwrap_or_else(|_| "warn".to_string()));
     let _ = tracing_subscriber::fmt()
         .with_env_filter(filter)
         .with_writer(std::io::stderr)

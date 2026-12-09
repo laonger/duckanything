@@ -17,7 +17,11 @@ fn main() {
     core::logging::init();
     let cli = cli::Cli::parse();
     let exit_code = match cli.command {
-        cli::Command::Serve { http, ref host, port } => cmd_serve(http, host, port),
+        cli::Command::Serve {
+            http,
+            ref host,
+            port,
+        } => cmd_serve(http, host, port),
         cli::Command::Query {
             ref file,
             ref sql,
@@ -128,8 +132,7 @@ fn cmd_describe(file: &str) -> i32 {
         Ok(desc) => {
             println!("view: {}", desc.view_name);
             for col in &desc.columns {
-                let samples: Vec<String> =
-                    col.samples.iter().map(format::cell_to_string).collect();
+                let samples: Vec<String> = col.samples.iter().map(format::cell_to_string).collect();
                 println!("{}\t{}\t{}", col.name, col.type_name, samples.join(","));
             }
             0
@@ -255,10 +258,7 @@ mod tests {
         assert_eq!(result.rows_exported, 3);
         assert_eq!(result.format, ExportFormat::Csv);
         assert_eq!(result.path, target);
-        assert_eq!(
-            fs::read_to_string(&target).unwrap(),
-            "a,b\n1,x\n2,y\n3,z\n"
-        );
+        assert_eq!(fs::read_to_string(&target).unwrap(), "a,b\n1,x\n2,y\n3,z\n");
 
         let summary = export_summary(&result);
         assert!(summary.contains("exported 3 rows"), "{summary}");
@@ -342,7 +342,10 @@ mod tests {
         )
         .unwrap_err();
 
-        assert!(matches!(err, DuckAnythingError::ReadOnlyViolation(_)), "{err:?}");
+        assert!(
+            matches!(err, DuckAnythingError::ReadOnlyViolation(_)),
+            "{err:?}"
+        );
         assert!(!target.exists(), "failed export must leave no target file");
     }
 

@@ -80,7 +80,10 @@ pub fn format_result(
 ) -> Result<String, DuckAnythingError> {
     let total = result.rows.len();
     if total > max_rows {
-        result.truncated = Some(RowLimitExceeded { returned: max_rows, total });
+        result.truncated = Some(RowLimitExceeded {
+            returned: max_rows,
+            total,
+        });
         result.rows.truncate(max_rows);
     }
     match format {
@@ -169,9 +172,9 @@ pub fn cell_to_string(cell: &Cell) -> String {
         Cell::Text(s) => s.clone(),
         Cell::Date(s) | Cell::Timestamp(s) | Cell::Time(s) => s.clone(),
         Cell::Blob(bytes) => to_hex(bytes),
-        Cell::List(cells) => {
-            json_value_to_string(&serde_json::Value::Array(cells.iter().map(cell_to_json).collect()))
-        }
+        Cell::List(cells) => json_value_to_string(&serde_json::Value::Array(
+            cells.iter().map(cell_to_json).collect(),
+        )),
         Cell::Struct(fields) => {
             let mut obj = serde_json::Map::new();
             for (name, value) in fields {
@@ -182,7 +185,7 @@ pub fn cell_to_string(cell: &Cell) -> String {
     }
 }
 
-fn to_hex(bytes: &[u8]) -> String {
+pub(crate) fn to_hex(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut s = String::with_capacity(bytes.len() * 2);
     for b in bytes {
@@ -389,7 +392,10 @@ mod tests {
     fn json_float_and_decimal_are_strings() {
         let mut r = make_result(
             &["f", "d"],
-            vec![vec![Cell::Float(0.1 + 0.2), Cell::Decimal("1.10".to_string())]],
+            vec![vec![
+                Cell::Float(0.1 + 0.2),
+                Cell::Decimal("1.10".to_string()),
+            ]],
         );
         let out = format_result(&mut r, Format::Json, 100).unwrap();
         // Compare parsed values: serde_json::Map sorts keys (BTreeMap), so
@@ -459,8 +465,14 @@ mod tests {
         let data = lines[2];
         let count_pos = header.find("count").expect("header has second column");
         let one_pos = data.find('1').expect("data has second column value");
-        assert_eq!(count_pos, one_pos, "second column must align between header and data");
-        assert!(lines[1].chars().all(|c| c == '-' || c == ' '), "separator line");
+        assert_eq!(
+            count_pos, one_pos,
+            "second column must align between header and data"
+        );
+        assert!(
+            lines[1].chars().all(|c| c == '-' || c == ' '),
+            "separator line"
+        );
     }
 
     // 8. Markdown pipe format; CSV RFC 4180 escaping
@@ -496,7 +508,13 @@ mod tests {
         );
         let out = format_result(&mut r, Format::Json, 1).unwrap();
         assert_eq!(out, r#"[{"a":1}]"#, "body contains only the first row");
-        assert_eq!(r.truncated, Some(RowLimitExceeded { returned: 1, total: 3 }));
+        assert_eq!(
+            r.truncated,
+            Some(RowLimitExceeded {
+                returned: 1,
+                total: 3
+            })
+        );
     }
 
     #[test]

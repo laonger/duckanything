@@ -8,10 +8,6 @@
 //! Read-only guarantee: the file is opened with `SQLITE_OPEN_READ_ONLY`, so
 //! mounting can never modify the source file.
 
-// Wired into `engine.rs` in a later step; remove this allow when the mount
-// path starts consuming the reader.
-#![allow(dead_code)]
-
 use std::path::Path;
 
 use rusqlite::OpenFlags;
@@ -44,15 +40,26 @@ impl SqliteReader {
     /// front instead of at first use).
     pub fn open(path: &Path) -> Result<Self, DuckAnythingError> {
         let flags = OpenFlags::SQLITE_OPEN_READ_ONLY;
-        let conn = rusqlite::Connection::open_with_flags(path, flags)
-            .map_err(|e| DuckAnythingError::Sqlite(format!("cannot open '{}': {e}", path.display())))?;
-        let reader = Self { conn, path: path.to_path_buf() };
+        let conn = rusqlite::Connection::open_with_flags(path, flags).map_err(|e| {
+            DuckAnythingError::Sqlite(format!("cannot open '{}': {e}", path.display()))
+        })?;
+        let reader = Self {
+            conn,
+            path: path.to_path_buf(),
+        };
         // Probe: opening a corrupt file often succeeds lazily; the first
         // statement is where the real error appears.
         reader
             .conn
-            .query_row("SELECT count(*) FROM sqlite_master", [], |r| r.get::<_, i64>(0))
-            .map_err(|e| DuckAnythingError::Sqlite(format!("'{}' is not a readable SQLite database: {e}", path.display())))?;
+            .query_row("SELECT count(*) FROM sqlite_master", [], |r| {
+                r.get::<_, i64>(0)
+            })
+            .map_err(|e| {
+                DuckAnythingError::Sqlite(format!(
+                    "'{}' is not a readable SQLite database: {e}",
+                    path.display()
+                ))
+            })?;
         Ok(reader)
     }
 
@@ -229,14 +236,18 @@ mod tests {
         });
         let reader = SqliteReader::open(&path).unwrap();
         let data = reader.read_table("t").unwrap();
-        assert_eq!(data.column_types, vec!["BIGINT", "DOUBLE", "VARCHAR", "BLOB"]);
+        assert_eq!(
+            data.column_types,
+            vec!["BIGINT", "DOUBLE", "VARCHAR", "BLOB"]
+        );
     }
 
     // T2.3 — empty table / all-NULL columns
     #[test]
     fn type_mapping_empty_and_all_null() {
         let (_dir, path) = with_db(|conn| {
-            conn.execute_batch("CREATE TABLE t (a INTEGER, b TEXT);").unwrap();
+            conn.execute_batch("CREATE TABLE t (a INTEGER, b TEXT);")
+                .unwrap();
         });
         let reader = SqliteReader::open(&path).unwrap();
         let data = reader.read_table("t").unwrap();
@@ -301,7 +312,10 @@ mod tests {
         assert_eq!(data.rows[0][0], SqliteValue::Integer(-42));
         assert_eq!(data.rows[0][1], SqliteValue::Real(-0.5));
         assert_eq!(data.rows[0][2], SqliteValue::Text("héllo 世界".into()));
-        assert_eq!(data.rows[0][3], SqliteValue::Blob(vec![0xde, 0xad, 0xbe, 0xef]));
+        assert_eq!(
+            data.rows[0][3],
+            SqliteValue::Blob(vec![0xde, 0xad, 0xbe, 0xef])
+        );
         assert_eq!(data.rows[1][0], SqliteValue::Null);
     }
 
@@ -320,7 +334,8 @@ mod tests {
     #[test]
     fn empty_db_reports_no_tables() {
         let (_dir, path) = with_db(|conn| {
-            conn.execute_batch("CREATE VIEW unused AS SELECT 1;").unwrap();
+            conn.execute_batch("CREATE VIEW unused AS SELECT 1;")
+                .unwrap();
         });
         let reader = SqliteReader::open(&path).unwrap();
         let err = reader.user_tables().unwrap_err();

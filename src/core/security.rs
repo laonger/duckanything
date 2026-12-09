@@ -462,7 +462,10 @@ mod tests {
 
     #[test]
     fn config_from_layers_priority() {
-        let env = ConfigPartial { max_rows: Some(200), ..Default::default() };
+        let env = ConfigPartial {
+            max_rows: Some(200),
+            ..Default::default()
+        };
         let cli = ConfigPartial {
             max_rows: Some(300),
             timeout_secs: Some(5),
@@ -513,7 +516,10 @@ mod tests {
         assert_eq!(cfg.allow_dir.as_deref(), Some(Path::new("/tmp/other")));
 
         // Partial CLI override: only max_rows overridden, env keeps the rest.
-        let cli = ConfigPartial { max_rows: Some(1), ..Default::default() };
+        let cli = ConfigPartial {
+            max_rows: Some(1),
+            ..Default::default()
+        };
         let cfg = Config::from_env(Some(cli)).unwrap();
         assert_eq!(cfg.max_rows, 1);
         assert_eq!(cfg.timeout_secs, 7);
@@ -627,7 +633,10 @@ mod tests {
         let target = export.join("missing-dir").join("out.csv");
         let err = validate_export_path(&target, Some(&export), false, &[]).unwrap_err();
         assert!(matches!(err, DuckAnythingError::PathValidation(_)));
-        assert!(err.to_string().contains("does not exist"), "unexpected: {err}");
+        assert!(
+            err.to_string().contains("does not exist"),
+            "unexpected: {err}"
+        );
     }
 
     #[test]
@@ -639,7 +648,10 @@ mod tests {
         fs::write(&target, "a\n1\n").unwrap();
         let err = validate_export_path(&target, Some(&export), false, &[]).unwrap_err();
         assert!(matches!(err, DuckAnythingError::PathValidation(_)));
-        assert!(err.to_string().contains("already exists"), "unexpected: {err}");
+        assert!(
+            err.to_string().contains("already exists"),
+            "unexpected: {err}"
+        );
     }
 
     #[test]

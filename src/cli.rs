@@ -9,7 +9,11 @@ pub enum Format {
 }
 
 #[derive(Parser)]
-#[command(name = "duckanything", version, about = "Query local data files with DuckDB")]
+#[command(
+    name = "duckanything",
+    version,
+    about = "Query local data files with DuckDB"
+)]
 pub struct Cli {
     #[command(subcommand)]
     pub command: Command,
@@ -170,14 +174,9 @@ mod tests {
 
     #[test]
     fn export_arg_defaults() {
-        let cli = Cli::try_parse_from([
-            "duckanything",
-            "export",
-            "data.csv",
-            "SELECT 1",
-            "out.csv",
-        ])
-        .unwrap();
+        let cli =
+            Cli::try_parse_from(["duckanything", "export", "data.csv", "SELECT 1", "out.csv"])
+                .unwrap();
         match cli.command {
             Command::Export {
                 format,

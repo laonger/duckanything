@@ -26,14 +26,14 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use rust_mcp_sdk::macros::{mcp_tool, JsonSchema};
+use rust_mcp_sdk::macros::{JsonSchema, mcp_tool};
 use rust_mcp_sdk::schema::{CallToolResult, TextContent};
 use rust_mcp_sdk::tool_box;
 
 use crate::core::engine::{Engine, FileFormat};
 use crate::core::error::DuckAnythingError;
 use crate::core::export::{ExportFormat, ExportOptions};
-use crate::core::format::{format_result, Cell, Format};
+use crate::core::format::{Cell, Format, format_result};
 
 /// Default row limit for `run_sql` when the caller does not pass `max_rows`.
 /// Mirrors `Config::default().max_rows` (the tool layer has no config access).
@@ -55,18 +55,19 @@ const MAX_TOOL_TIMEOUT_SECS: u64 = 600;
 /// can be queried with `run_sql`.
 #[mcp_tool(
     name = "load_file",
-    description = "Mounts a local data file (CSV, JSON, or Parquet) as a read-only view that can be queried with run_sql",
+    description = "Mounts a local data file (CSV, JSON, Parquet, or SQLite) as read-only view(s) that can be queried with run_sql. A SQLite file materializes every user table as `<prefix>_<table>` views; the response lists all queryable view names",
     title = "Load File",
     idempotent_hint = true,
     destructive_hint = false,
     open_world_hint = false,
-    read_only_hint = true,
+    read_only_hint = true
 )]
 #[derive(Debug, ::serde::Deserialize, ::serde::Serialize, JsonSchema)]
 pub struct LoadFileTool {
-    /// Path to the data file to mount as a view (csv, json, or parquet).
+    /// Path to the data file to mount as a view (csv, json, parquet, or sqlite).
     file: String,
-    /// Optional view name; defaults to the file stem when omitted.
+    /// Optional view name; defaults to the file stem when omitted. For SQLite
+    /// files it is the prefix of the materialized `<prefix>_<table>` views.
     alias: Option<String>,
 }
 
@@ -84,8 +85,14 @@ impl LoadFileTool {
                     return envelope_err(&err);
                 }
             };
-            // Supplement the mount result with column name/type info.
-            let columns = match engine.describe_view(&info.view_name) {
+            // Supplement the mount result with column name/type info for the
+            // primary view (first materialized view for SQLite mounts).
+            let primary = info
+                .views
+                .first()
+                .cloned()
+                .unwrap_or_else(|| info.view_name.clone());
+            let columns = match engine.describe_view(&primary) {
                 Ok(desc) => desc
                     .columns
                     .iter()
@@ -100,6 +107,7 @@ impl LoadFileTool {
             };
             let data = serde_json::json!({
                 "view_name": info.view_name,
+                "views": info.views,
                 "file_path": info.file_path.to_string_lossy(),
                 "format": format_str(&info.format),
             });
@@ -119,7 +127,7 @@ impl LoadFileTool {
     idempotent_hint = true,
     destructive_hint = false,
     open_world_hint = false,
-    read_only_hint = true,
+    read_only_hint = true
 )]
 #[derive(Debug, ::serde::Deserialize, ::serde::Serialize, JsonSchema)]
 pub struct DescribeTool {
@@ -168,7 +176,7 @@ impl DescribeTool {
     idempotent_hint = true,
     destructive_hint = false,
     open_world_hint = false,
-    read_only_hint = true,
+    read_only_hint = true
 )]
 #[derive(Debug, ::serde::Deserialize, ::serde::Serialize, JsonSchema)]
 pub struct RunSqlTool {
@@ -274,7 +282,7 @@ impl RunSqlTool {
     idempotent_hint = true,
     destructive_hint = false,
     open_world_hint = false,
-    read_only_hint = true,
+    read_only_hint = true
 )]
 #[derive(Debug, ::serde::Deserialize, ::serde::Serialize, JsonSchema)]
 pub struct ListFilesTool {}
@@ -290,6 +298,7 @@ impl ListFilesTool {
                 .map(|m| {
                     serde_json::json!({
                         "view_name": m.view_name,
+                        "views": m.views,
                         "file_path": m.file_path.to_string_lossy(),
                         "format": format_str(&m.format),
                     })
@@ -361,7 +370,7 @@ impl ::serde::Serialize for ExportFormatParam {
     idempotent_hint = false,
     destructive_hint = true,
     open_world_hint = false,
-    read_only_hint = false,
+    read_only_hint = false
 )]
 #[derive(Debug, ::serde::Deserialize, ::serde::Serialize, JsonSchema)]
 pub struct ExportDataTool {
@@ -606,7 +615,10 @@ mod tests {
             ("id".to_string(), Cell::Int(1)),
             ("big".to_string(), Cell::Int(1 << 53)),
             ("pi".to_string(), Cell::Float(3.5)),
-            ("tags".to_string(), Cell::List(vec![Cell::Text("x".to_string())])),
+            (
+                "tags".to_string(),
+                Cell::List(vec![Cell::Text("x".to_string())]),
+            ),
             ("blob".to_string(), Cell::Blob(vec![0x0f, 0xab])),
             ("none".to_string(), Cell::Null),
         ]);
@@ -661,6 +673,63 @@ mod tests {
         assert_eq!(env["metadata"]["truncated"], false);
         assert!(env["metadata"]["elapsed_ms"].is_number());
         assert!(env["metadata"].get("total_rows").is_none());
+    }
+
+    #[tokio::test]
+    async fn load_file_sqlite_mounts_all_tables() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("shop.sqlite");
+        {
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE users (id INTEGER, name TEXT);
+                 INSERT INTO users VALUES (1, 'alice');
+                 CREATE TABLE orders (id INTEGER, total REAL);
+                 INSERT INTO orders VALUES (10, 9.5);",
+            )
+            .unwrap();
+        }
+        let engine = Arc::new(Engine::new(&Config::default()).unwrap());
+
+        let load = LoadFileTool {
+            file: path.to_string_lossy().into_owned(),
+            alias: None,
+        };
+        let result = load.call_tool(&engine).await;
+        let env = envelope(&result);
+        assert_eq!(env["ok"], true, "load_file failed: {env}");
+        assert_eq!(env["data"]["view_name"], "shop");
+        assert_eq!(env["data"]["format"], "sqlite");
+        let views = env["data"]["views"].as_array().unwrap();
+        assert_eq!(
+            views,
+            &vec![
+                serde_json::json!("shop_orders"),
+                serde_json::json!("shop_users")
+            ]
+        );
+        // Column metadata comes from the primary (first) view.
+        let cols = env["metadata"]["columns"].as_array().unwrap();
+        assert_eq!(cols[0]["name"], "id");
+
+        // Query a materialized view through run_sql.
+        let query = RunSqlTool {
+            sql: "SELECT name FROM shop_users".to_string(),
+            max_rows: None,
+            timeout_secs: None,
+        };
+        let result = query.call_tool(&engine).await;
+        let env = envelope(&result);
+        assert_eq!(env["ok"], true, "run_sql failed: {env}");
+        assert_eq!(env["data"][0]["name"], "alice");
+
+        // list_files reports the full view list.
+        let list = ListFilesTool {}.call_tool(&engine).await;
+        let env = envelope(&list);
+        assert_eq!(env["ok"], true, "list_files failed: {env}");
+        let entry = &env["data"].as_array().unwrap()[0];
+        assert_eq!(entry["format"], "sqlite");
+        assert_eq!(entry["views"].as_array().unwrap().len(), 2);
     }
 
     #[tokio::test]
@@ -850,7 +919,10 @@ mod tests {
         );
         let err = DuckTools::try_from(params).unwrap_err().to_string();
         for format in ["csv", "json", "parquet", "duckdb", "markdown"] {
-            assert!(err.contains(format), "error '{err}' should mention {format}");
+            assert!(
+                err.contains(format),
+                "error '{err}' should mention {format}"
+            );
         }
     }
 
@@ -980,8 +1052,14 @@ mod tests {
                 "description should mention {format}: {description}"
             );
         }
-        assert!(description.contains("overwrite"), "description: {description}");
-        assert!(description.contains("DUCKANYTHING_EXPORT_DIR"), "description: {description}");
+        assert!(
+            description.contains("overwrite"),
+            "description: {description}"
+        );
+        assert!(
+            description.contains("DUCKANYTHING_EXPORT_DIR"),
+            "description: {description}"
+        );
 
         let extra = tool
             .input_schema

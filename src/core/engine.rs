@@ -25,24 +25,25 @@ use std::sync::mpsc::{RecvTimeoutError, channel};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use duckdb::Connection;
+use duckdb::arrow::array::cast::AsArray;
 use duckdb::arrow::array::types::{
-    Date32Type, Date64Type, Decimal128Type, Decimal256Type, Decimal32Type, Decimal64Type,
+    Date32Type, Date64Type, Decimal32Type, Decimal64Type, Decimal128Type, Decimal256Type,
     Float16Type, Float32Type, Float64Type, Int8Type, Int16Type, Int32Type, Int64Type,
     Time32MillisecondType, Time32SecondType, Time64MicrosecondType, Time64NanosecondType,
     TimestampMicrosecondType, TimestampMillisecondType, TimestampNanosecondType,
     TimestampSecondType, UInt8Type, UInt16Type, UInt32Type, UInt64Type,
 };
-use duckdb::arrow::array::cast::AsArray;
 use duckdb::arrow::array::{Array, GenericListArray, OffsetSizeTrait};
 use duckdb::arrow::datatypes::{DataType, TimeUnit};
-use duckdb::Connection;
 
 use crate::core::error::DuckAnythingError;
 use crate::core::export::{ExportFormat, ExportOptions, ExportResult};
 use crate::core::format::{Cell, QueryResult, cell_to_string};
 use crate::core::security::{
-    is_readonly_sql, validate_export_path, validate_identifier, validate_path, Config,
+    Config, is_readonly_sql, validate_export_path, validate_identifier, validate_path,
 };
+use crate::core::sqlite::{SqliteReader, SqliteTableData, assign_view_names};
 
 /// How long to wait for a worker thread to unwind after `interrupt()` before
 /// declaring the connection stuck and rebuilding it.
@@ -88,6 +89,9 @@ mod format_tests {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MountInfo {
     pub view_name: String,
+    /// All queryable view names created by this mount: one for
+    /// CSV/JSON/Parquet, one per SQLite user table for SQLite.
+    pub views: Vec<String>,
     pub file_path: PathBuf,
     pub format: FileFormat,
 }
@@ -95,7 +99,12 @@ pub struct MountInfo {
 /// A mounted file record kept by the engine (returned by [`Engine::list_views`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MountedFile {
+    /// Primary view name: for CSV/JSON/Parquet the (single) view; for SQLite
+    /// the prefix from which materialized table views are derived.
     pub view_name: String,
+    /// All actual queryable view names for this mount. Exactly one element
+    /// for CSV/JSON/Parquet; one per SQLite user table for SQLite mounts.
+    pub views: Vec<String>,
     pub file_path: PathBuf,
     pub format: FileFormat,
 }
@@ -212,6 +221,7 @@ impl Engine {
             "csv" => FileFormat::Csv,
             "json" => FileFormat::Json,
             "parquet" => FileFormat::Parquet,
+            "sqlite" | "sqlite3" => FileFormat::Sqlite,
             other => return Err(DuckAnythingError::UnsupportedFormat(other.to_string())),
         };
 
@@ -243,24 +253,32 @@ impl Engine {
         // View names are restricted to [a-z0-9_] so double-quoting is safe and
         // sidesteps DuckDB reserved words entirely (e.g. a `select.csv` file
         // mounts as view `select`).
-        let sql = format!(
-            "CREATE VIEW \"{view_name}\" AS SELECT * FROM {}({})",
-            format.read_fn(),
-            sql_string_literal(&path.to_string_lossy())
-        );
         let conn = guard
             .conn
             .as_ref()
             .ok_or_else(|| DuckAnythingError::Sql("engine connection is busy".to_string()))?;
-        conn.execute_batch(&sql)?;
+        let views = match format {
+            FileFormat::Sqlite => materialize_sqlite(conn, path, &view_name)?,
+            _ => {
+                let sql = format!(
+                    "CREATE VIEW \"{view_name}\" AS SELECT * FROM {}({})",
+                    format.read_fn(),
+                    sql_string_literal(&path.to_string_lossy())
+                );
+                conn.execute_batch(&sql)?;
+                vec![view_name.clone()]
+            }
+        };
 
         let info = MountInfo {
             view_name: view_name.clone(),
+            views: views.clone(),
             file_path: path.to_path_buf(),
             format,
         };
         guard.mounted.push(MountedFile {
             view_name,
+            views,
             file_path: path.to_path_buf(),
             format,
         });
@@ -379,14 +397,14 @@ impl Engine {
         );
         tracing::debug!(copy_sql = %copy_sql, timeout_secs = timeout, "export copy");
 
-        let rows_exported = match self.run_on_worker(move |conn| execute_copy(conn, &copy_sql), timeout)
-        {
-            Ok(rows) => rows,
-            Err(e) => {
-                remove_partial_export(target);
-                return Err(e);
-            }
-        };
+        let rows_exported =
+            match self.run_on_worker(move |conn| execute_copy(conn, &copy_sql), timeout) {
+                Ok(rows) => rows,
+                Err(e) => {
+                    remove_partial_export(target);
+                    return Err(e);
+                }
+            };
 
         finish_export(target, format, rows_exported)
     }
@@ -496,11 +514,7 @@ impl Engine {
 
     /// Shared implementation of [`Engine::run_query`] /
     /// [`Engine::run_query_with_timeout`] with a parameterized timeout.
-    fn run_query_inner(
-        &self,
-        sql: &str,
-        timeout: u64,
-    ) -> Result<QueryResult, DuckAnythingError> {
+    fn run_query_inner(&self, sql: &str, timeout: u64) -> Result<QueryResult, DuckAnythingError> {
         tracing::debug!(sql = %sql, timeout_secs = timeout, "run_query");
         if !is_readonly_sql(sql) {
             return Err(DuckAnythingError::ReadOnlyViolation(sql.to_string()));
@@ -527,9 +541,10 @@ impl Engine {
         F: FnOnce(&mut Connection) -> Result<T, DuckAnythingError> + Send + 'static,
     {
         let mut guard = self.inner.lock().unwrap();
-        let mut conn = guard.conn.take().ok_or_else(|| {
-            DuckAnythingError::Sql("engine connection is busy".to_string())
-        })?;
+        let mut conn = guard
+            .conn
+            .take()
+            .ok_or_else(|| DuckAnythingError::Sql("engine connection is busy".to_string()))?;
         let interrupt = guard.interrupt.clone();
 
         let (tx, rx) = channel();
@@ -558,7 +573,11 @@ impl Engine {
                     // drop it when it eventually finishes) and rebuild.
                     Err(_) => {
                         drop(guard);
-                        tracing::warn!(timeout_secs = timeout, rebuilt = true, "query timed out; rebuilding connection");
+                        tracing::warn!(
+                            timeout_secs = timeout,
+                            rebuilt = true,
+                            "query timed out; rebuilding connection"
+                        );
                         self.rebuild()?;
                         Err(DuckAnythingError::Timeout(timeout))
                     }
@@ -637,15 +656,25 @@ impl Engine {
         let interrupt = new_conn.interrupt_handle();
         let mounted = guard.mounted.clone();
         for m in &mounted {
-            let sql = format!(
-                "CREATE VIEW \"{}\" AS SELECT * FROM {}({})",
-                m.view_name,
-                m.format.read_fn(),
-                sql_string_literal(&m.file_path.to_string_lossy())
-            );
-            if let Err(e) = new_conn.execute_batch(&sql) {
+            let result = match m.format {
+                FileFormat::Sqlite => {
+                    materialize_sqlite(&new_conn, &m.file_path, &m.view_name).map(|_| ())
+                }
+                _ => {
+                    let sql = format!(
+                        "CREATE VIEW \"{}\" AS SELECT * FROM {}({})",
+                        m.view_name,
+                        m.format.read_fn(),
+                        sql_string_literal(&m.file_path.to_string_lossy())
+                    );
+                    new_conn
+                        .execute_batch(&sql)
+                        .map_err(DuckAnythingError::from)
+                }
+            };
+            if let Err(e) = result {
                 tracing::warn!(error = %e, view = %m.view_name, "rebuild failed");
-                return Err(e.into());
+                return Err(e);
             }
         }
         guard.conn = Some(new_conn);
@@ -660,7 +689,11 @@ fn execute_query(conn: &mut Connection, sql: &str) -> Result<QueryResult, DuckAn
     let mut stmt = conn.prepare(sql)?;
     let arrow = stmt.query_arrow([])?;
     let schema = arrow.get_schema();
-    let columns: Vec<String> = schema.fields().iter().map(|f| f.name().to_string()).collect();
+    let columns: Vec<String> = schema
+        .fields()
+        .iter()
+        .map(|f| f.name().to_string())
+        .collect();
 
     let mut rows: Vec<Vec<Cell>> = Vec::new();
     for batch in arrow {
@@ -850,9 +883,9 @@ fn array_value_to_cell(array: &dyn Array, row: usize) -> Cell {
         DataType::FixedSizeBinary(_) => {
             Cell::Blob(array.as_fixed_size_binary().value(row).to_vec())
         }
-        DataType::Date32 => {
-            Cell::Date(format_iso_date(array.as_primitive::<Date32Type>().value(row) as i64))
-        }
+        DataType::Date32 => Cell::Date(format_iso_date(
+            array.as_primitive::<Date32Type>().value(row) as i64,
+        )),
         DataType::Date64 => {
             let millis = array.as_primitive::<Date64Type>().value(row);
             Cell::Date(format_iso_date(millis.div_euclid(86_400_000)))
@@ -869,11 +902,17 @@ fn array_value_to_cell(array: &dyn Array, row: usize) -> Cell {
                 }
                 TimeUnit::Microsecond => {
                     let v = array.as_primitive::<TimestampMicrosecondType>().value(row);
-                    (v.div_euclid(1_000_000), (v.rem_euclid(1_000_000) * 1000) as u32)
+                    (
+                        v.div_euclid(1_000_000),
+                        (v.rem_euclid(1_000_000) * 1000) as u32,
+                    )
                 }
                 TimeUnit::Nanosecond => {
                     let v = array.as_primitive::<TimestampNanosecondType>().value(row);
-                    (v.div_euclid(1_000_000_000), v.rem_euclid(1_000_000_000) as u32)
+                    (
+                        v.div_euclid(1_000_000_000),
+                        v.rem_euclid(1_000_000_000) as u32,
+                    )
                 }
             };
             Cell::Timestamp(format_iso_timestamp(secs, subsec_nanos))
@@ -911,11 +950,17 @@ fn array_value_to_cell(array: &dyn Array, row: usize) -> Cell {
             *scale as u8,
         )),
         DataType::Decimal128(_, scale) => Cell::Decimal(format_decimal_str(
-            &array.as_primitive::<Decimal128Type>().value(row).to_string(),
+            &array
+                .as_primitive::<Decimal128Type>()
+                .value(row)
+                .to_string(),
             *scale as u8,
         )),
         DataType::Decimal256(_, scale) => Cell::Decimal(format_decimal_str(
-            &array.as_primitive::<Decimal256Type>().value(row).to_string(),
+            &array
+                .as_primitive::<Decimal256Type>()
+                .value(row)
+                .to_string(),
             *scale as u8,
         )),
         DataType::List(_) => Cell::List(list_to_cells(array.as_list::<i32>(), row)),
@@ -934,7 +979,12 @@ fn array_value_to_cell(array: &dyn Array, row: usize) -> Cell {
             let fields: Vec<(String, Cell)> = names
                 .iter()
                 .enumerate()
-                .map(|(i, name)| (name.to_string(), array_value_to_cell(s.column(i).as_ref(), row)))
+                .map(|(i, name)| {
+                    (
+                        name.to_string(),
+                        array_value_to_cell(s.column(i).as_ref(), row),
+                    )
+                })
                 .collect();
             Cell::Struct(fields)
         }
@@ -1045,6 +1095,87 @@ fn derive_view_name(stem: &str, counter: &mut usize, mounted: &[MountedFile]) ->
             n += 1;
         }
         name
+    }
+}
+
+// ---------------------------------------------------------------------------
+// SQLite materialization
+// ---------------------------------------------------------------------------
+
+/// Materializes every user table of the SQLite file at `path` into in-memory
+/// DuckDB tables named `{prefix}_{table}` (sanitized; `_2`, `_3` suffixes on
+/// collisions). Returns the list of created view names.
+fn materialize_sqlite(
+    conn: &Connection,
+    path: &Path,
+    prefix: &str,
+) -> Result<Vec<String>, DuckAnythingError> {
+    let reader = SqliteReader::open(path)?;
+    let tables = reader.user_tables()?;
+    let mut views = Vec::with_capacity(tables.len());
+    for (source, view) in assign_view_names(prefix, &tables) {
+        let data = reader.read_table(&source)?;
+        create_and_fill(conn, &view, &data)?;
+        views.push(view);
+    }
+    Ok(views)
+}
+
+/// Creates one DuckDB table from materialized SQLite data and inserts all rows.
+fn create_and_fill(
+    conn: &Connection,
+    view: &str,
+    data: &SqliteTableData,
+) -> Result<(), DuckAnythingError> {
+    let column_defs: Vec<String> = data
+        .column_names
+        .iter()
+        .zip(&data.column_types)
+        .map(|(name, ty)| format!("\"{}\" {ty}", name.replace('"', "\"\"")))
+        .collect();
+    conn.execute_batch(&format!(
+        "CREATE TABLE \"{}\" ({})",
+        view,
+        column_defs.join(", ")
+    ))?;
+    if data.rows.is_empty() {
+        return Ok(());
+    }
+    let width = data.column_names.len();
+    let placeholders: Vec<String> = (1..=width).map(|i| format!("?{i}")).collect();
+    let insert_sql = format!(
+        "INSERT INTO \"{}\" VALUES ({})",
+        view,
+        placeholders.join(", ")
+    );
+    let mut stmt = conn.prepare(&insert_sql)?;
+    for row in &data.rows {
+        let params: Vec<duckdb::types::Value> = row
+            .iter()
+            .enumerate()
+            .map(|(i, v)| to_duckdb_value(v, data.column_types[i]))
+            .collect();
+        stmt.execute(duckdb::params_from_iter(params.iter()))?;
+    }
+    Ok(())
+}
+
+/// Converts a materialized SQLite cell into a DuckDB bind parameter.
+///
+/// Homogeneous columns map storage-class-for-storage-class; mixed columns are
+/// VARCHAR, so non-text values are stringified (blobs as lowercase hex,
+/// matching the JSON rendering in `format.rs`).
+fn to_duckdb_value(v: &rusqlite::types::Value, column_type: &str) -> duckdb::types::Value {
+    use rusqlite::types::Value as SV;
+    match (v, column_type) {
+        (SV::Null, _) => duckdb::types::Value::Null,
+        (SV::Integer(i), "BIGINT") => duckdb::types::Value::BigInt(*i),
+        (SV::Real(r), "DOUBLE") => duckdb::types::Value::Double(*r),
+        (SV::Blob(b), "BLOB") => duckdb::types::Value::Blob(b.clone()),
+        (SV::Text(s), _) => duckdb::types::Value::Text(s.clone()),
+        (SV::Integer(i), _) => duckdb::types::Value::Text(i.to_string()),
+        (SV::Real(r), _) => duckdb::types::Value::Text(r.to_string()),
+        (SV::Blob(b), _) => duckdb::types::Value::Text(crate::core::format::to_hex(b)),
     }
 }
 
@@ -1290,9 +1421,10 @@ mod tests {
     impl Engine {
         fn execute_script(&self, sql: &str) -> Result<(), DuckAnythingError> {
             let mut guard = self.inner.lock().unwrap();
-            let conn = guard.conn.as_mut().ok_or_else(|| {
-                DuckAnythingError::Sql("engine connection is busy".to_string())
-            })?;
+            let conn = guard
+                .conn
+                .as_mut()
+                .ok_or_else(|| DuckAnythingError::Sql("engine connection is busy".to_string()))?;
             conn.execute_batch(sql)?;
             Ok(())
         }
@@ -1326,7 +1458,10 @@ mod tests {
 
         let result = engine.run_query("SELECT * FROM people").unwrap();
         assert_eq!(result.columns, vec!["a", "b"]);
-        assert_eq!(result.rows, vec![vec![Cell::Int(1), Cell::Text("x".into())]]);
+        assert_eq!(
+            result.rows,
+            vec![vec![Cell::Int(1), Cell::Text("x".into())]]
+        );
     }
 
     #[test]
@@ -1348,7 +1483,10 @@ mod tests {
 
         let result = engine.run_query("SELECT * FROM data").unwrap();
         assert_eq!(result.columns, vec!["a", "b"]);
-        assert_eq!(result.rows, vec![vec![Cell::Int(1), Cell::Text("x".into())]]);
+        assert_eq!(
+            result.rows,
+            vec![vec![Cell::Int(1), Cell::Text("x".into())]]
+        );
     }
 
     #[test]
@@ -1361,9 +1499,15 @@ mod tests {
 
         let engine = Engine::new(&Config::default()).unwrap();
         let err = engine.mount_file(&xlsx, None).unwrap_err();
-        assert!(matches!(err, DuckAnythingError::UnsupportedFormat(_)), "{err:?}");
+        assert!(
+            matches!(err, DuckAnythingError::UnsupportedFormat(_)),
+            "{err:?}"
+        );
         let err = engine.mount_file(&txt, None).unwrap_err();
-        assert!(matches!(err, DuckAnythingError::UnsupportedFormat(_)), "{err:?}");
+        assert!(
+            matches!(err, DuckAnythingError::UnsupportedFormat(_)),
+            "{err:?}"
+        );
     }
 
     #[test]
@@ -1376,7 +1520,10 @@ mod tests {
 
         let engine = Engine::new(&Config::default()).unwrap();
         assert_eq!(engine.mount_file(&data, None).unwrap().view_name, "data");
-        assert_eq!(engine.mount_file(&mydata, None).unwrap().view_name, "my_data");
+        assert_eq!(
+            engine.mount_file(&mydata, None).unwrap().view_name,
+            "my_data"
+        );
     }
 
     #[test]
@@ -1442,17 +1589,26 @@ mod tests {
         assert_eq!(info.view_name, "my_data");
         // An illegal alias is rejected without silent cleaning.
         let err = engine.mount_file(&f, Some("my alias!")).unwrap_err();
-        assert!(matches!(err, DuckAnythingError::PathValidation(_)), "{err:?}");
+        assert!(
+            matches!(err, DuckAnythingError::PathValidation(_)),
+            "{err:?}"
+        );
         // An alias colliding with an existing view is rejected too.
         let err = engine.mount_file(&f, Some("my_data")).unwrap_err();
-        assert!(matches!(err, DuckAnythingError::PathValidation(_)), "{err:?}");
+        assert!(
+            matches!(err, DuckAnythingError::PathValidation(_)),
+            "{err:?}"
+        );
         // Leading/trailing underscores stay rejected for aliases
         // (clean_view_name trims them), even though validate_identifier alone
         // would accept them. Consecutive inner underscores are preserved by
         // clean_view_name and thus legal.
         for bad in ["_a", "a_"] {
             let err = engine.mount_file(&f, Some(bad)).unwrap_err();
-            assert!(matches!(err, DuckAnythingError::PathValidation(_)), "{bad}: {err:?}");
+            assert!(
+                matches!(err, DuckAnythingError::PathValidation(_)),
+                "{bad}: {err:?}"
+            );
         }
         let info = engine.mount_file(&f, Some("a__b")).unwrap();
         assert_eq!(info.view_name, "a__b");
@@ -1484,7 +1640,10 @@ mod tests {
     fn write_statement_rejected() {
         let engine = Engine::new(&Config::default()).unwrap();
         let err = engine.run_query("DROP TABLE t").unwrap_err();
-        assert!(matches!(err, DuckAnythingError::ReadOnlyViolation(_)), "{err:?}");
+        assert!(
+            matches!(err, DuckAnythingError::ReadOnlyViolation(_)),
+            "{err:?}"
+        );
     }
 
     #[test]
@@ -1498,7 +1657,9 @@ mod tests {
         let engine = Engine::new(&config).unwrap();
         engine.mount_file(&f, None).unwrap();
 
-        let err = engine.run_query("SELECT count(*) FROM range(10000000000)").unwrap_err();
+        let err = engine
+            .run_query("SELECT count(*) FROM range(10000000000)")
+            .unwrap_err();
         assert!(matches!(err, DuckAnythingError::Timeout(1)), "{err:?}");
 
         // The connection must still be usable afterwards.
@@ -1595,7 +1756,10 @@ mod tests {
         assert_eq!(format_iso_date(19_723), "2024-01-01");
         assert_eq!(format_iso_date(-1), "1969-12-31");
         assert_eq!(format_iso_timestamp(0, 0), "1970-01-01T00:00:00");
-        assert_eq!(format_iso_timestamp(1_700_000_000, 123_000_000), "2023-11-14T22:13:20.123");
+        assert_eq!(
+            format_iso_timestamp(1_700_000_000, 123_000_000),
+            "2023-11-14T22:13:20.123"
+        );
         assert_eq!(format_iso_time(36_000_000_000_000), "10:00:00");
         assert_eq!(format_iso_time(36_000_000_000_500), "10:00:00.0000005");
         assert_eq!(format_decimal_str("12345", 2), "123.45");
@@ -2144,7 +2308,10 @@ mod tests {
             )
             .unwrap();
         assert_eq!(result.rows_exported, 1);
-        assert_eq!(exported_rows(&target, "data").rows, vec![vec![Cell::Int(1)]]);
+        assert_eq!(
+            exported_rows(&target, "data").rows,
+            vec![vec![Cell::Int(1)]]
+        );
     }
 
     #[test]
@@ -2298,10 +2465,7 @@ mod tests {
 
         assert_eq!(result.rows_exported, 3);
         let content = fs::read_to_string(&target).unwrap();
-        assert_eq!(
-            content,
-            "| a |\n| --- |\n| 0 |\n| 1 |\n| 2 |\n"
-        );
+        assert_eq!(content, "| a |\n| --- |\n| 0 |\n| 1 |\n| 2 |\n");
     }
 
     #[test]
@@ -2471,5 +2635,198 @@ mod tests {
         );
         assert!(err.to_string().contains("outside"), "{err}");
         assert!(!target.exists());
+    }
+
+    // -----------------------------------------------------------------------
+    // SQLite mounts
+    // -----------------------------------------------------------------------
+
+    /// Creates a SQLite fixture at `dir/name` and returns its path.
+    fn write_sqlite(dir: &Path, name: &str, script: &str) -> PathBuf {
+        let path = dir.join(name);
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute_batch(script).unwrap();
+        path
+    }
+
+    #[test]
+    fn mount_sqlite_and_query_all_types() {
+        let dir = tempdir().unwrap();
+        let path = write_sqlite(
+            dir.path(),
+            "shop.sqlite",
+            "CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT, price REAL, note BLOB);
+             INSERT INTO items VALUES (1, 'apple', 1.5, x'DEADBEEF');
+             INSERT INTO items VALUES (2, 'pear', 2.25, NULL);",
+        );
+
+        let engine = Engine::new(&Config::default()).unwrap();
+        let info = engine.mount_file(&path, None).unwrap();
+        assert_eq!(info.view_name, "shop");
+        assert_eq!(info.format, FileFormat::Sqlite);
+
+        let result = engine
+            .run_query("SELECT * FROM shop_items ORDER BY id")
+            .unwrap();
+        assert_eq!(result.columns, vec!["id", "name", "price", "note"]);
+        assert_eq!(
+            result.rows,
+            vec![
+                vec![
+                    Cell::Int(1),
+                    Cell::Text("apple".into()),
+                    Cell::Float(1.5),
+                    Cell::Blob(vec![0xDE, 0xAD, 0xBE, 0xEF]),
+                ],
+                vec![
+                    Cell::Int(2),
+                    Cell::Text("pear".into()),
+                    Cell::Float(2.25),
+                    Cell::Null,
+                ],
+            ]
+        );
+    }
+
+    #[test]
+    fn mount_sqlite_multi_table_one_mount() {
+        let dir = tempdir().unwrap();
+        let path = write_sqlite(
+            dir.path(),
+            "shop.sqlite3",
+            "CREATE TABLE users (id INTEGER, name TEXT);
+             INSERT INTO users VALUES (1, 'alice');
+             CREATE TABLE orders (id INTEGER, user_id INTEGER, total REAL);
+             INSERT INTO orders VALUES (10, 1, 9.5);",
+        );
+
+        let engine = Engine::new(&Config::default()).unwrap();
+        let info = engine.mount_file(&path, None).unwrap();
+        assert_eq!(info.view_name, "shop");
+
+        let mounted = engine.list_views();
+        assert_eq!(mounted.len(), 1);
+        assert_eq!(mounted[0].views, vec!["shop_orders", "shop_users"]);
+
+        let users = engine.run_query("SELECT name FROM shop_users").unwrap();
+        assert_eq!(users.rows, vec![vec![Cell::Text("alice".into())]]);
+        let orders = engine.run_query("SELECT total FROM shop_orders").unwrap();
+        assert_eq!(orders.rows, vec![vec![Cell::Float(9.5)]]);
+    }
+
+    #[test]
+    fn mount_sqlite_sanitizes_table_names() {
+        let dir = tempdir().unwrap();
+        let path = write_sqlite(
+            dir.path(),
+            "weird.sqlite",
+            "CREATE TABLE \"Users\" (a INTEGER);
+             CREATE TABLE \"my table!\" (b INTEGER);
+             CREATE TABLE \"123tab\" (c INTEGER);",
+        );
+
+        let engine = Engine::new(&Config::default()).unwrap();
+        let info = engine.mount_file(&path, None).unwrap();
+        assert_eq!(info.view_name, "weird");
+        assert_eq!(
+            engine.list_views()[0].views,
+            vec!["weird_t_123tab", "weird_users", "weird_my_table_"]
+        );
+        let result = engine.run_query("SELECT * FROM weird_my_table_").unwrap();
+        assert_eq!(result.columns, vec!["b"]);
+    }
+
+    #[test]
+    fn mount_sqlite_name_conflicts_get_suffixes() {
+        let dir = tempdir().unwrap();
+        let path = write_sqlite(
+            dir.path(),
+            "dup.sqlite",
+            "CREATE TABLE \"data-1\" (a INTEGER);
+             CREATE TABLE \"data 1\" (b INTEGER);",
+        );
+
+        let engine = Engine::new(&Config::default()).unwrap();
+        engine.mount_file(&path, None).unwrap();
+        assert_eq!(
+            engine.list_views()[0].views,
+            vec!["dup_data_1", "dup_data_1_2"]
+        );
+        let result = engine.run_query("SELECT a FROM dup_data_1_2").unwrap();
+        assert_eq!(result.columns, vec!["a"]);
+    }
+
+    #[test]
+    fn mount_sqlite_alias_conflict_rejected() {
+        let dir = tempdir().unwrap();
+        let csv = dir.path().join("data.csv");
+        fs::write(&csv, "a\n1\n").unwrap();
+        let path = write_sqlite(dir.path(), "other.sqlite", "CREATE TABLE t (x INTEGER);");
+
+        let engine = Engine::new(&Config::default()).unwrap();
+        engine.mount_file(&csv, None).unwrap();
+        let err = engine.mount_file(&path, Some("data")).unwrap_err();
+        assert!(
+            matches!(err, DuckAnythingError::PathValidation(_)),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    fn mount_sqlite_empty_db_rejected() {
+        let dir = tempdir().unwrap();
+        let path = write_sqlite(dir.path(), "empty.sqlite", "");
+
+        let engine = Engine::new(&Config::default()).unwrap();
+        let err = engine.mount_file(&path, None).unwrap_err();
+        assert!(matches!(err, DuckAnythingError::Sqlite(_)), "{err:?}");
+        assert!(err.to_string().contains("no user tables"), "{err}");
+    }
+
+    #[test]
+    fn mount_sqlite_corrupt_file_rejected() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("corrupt.sqlite");
+        fs::write(&path, "this is not a database at all").unwrap();
+
+        let engine = Engine::new(&Config::default()).unwrap();
+        let err = engine.mount_file(&path, None).unwrap_err();
+        assert!(matches!(err, DuckAnythingError::Sqlite(_)), "{err:?}");
+    }
+
+    #[test]
+    fn mount_sqlite_never_modifies_source() {
+        let dir = tempdir().unwrap();
+        let path = write_sqlite(
+            dir.path(),
+            "shop.sqlite",
+            "CREATE TABLE items (id INTEGER, name TEXT);
+             INSERT INTO items VALUES (1, 'apple');",
+        );
+        let before = fs::read(&path).unwrap();
+
+        let engine = Engine::new(&Config::default()).unwrap();
+        engine.mount_file(&path, None).unwrap();
+        engine.run_query("SELECT * FROM shop_items").unwrap();
+
+        let after = fs::read(&path).unwrap();
+        assert_eq!(before, after, "source file must not be modified");
+    }
+
+    #[test]
+    fn mount_sqlite_rebuild_replays_materialized_views() {
+        let dir = tempdir().unwrap();
+        let path = write_sqlite(
+            dir.path(),
+            "shop.sqlite",
+            "CREATE TABLE items (id INTEGER, name TEXT);
+             INSERT INTO items VALUES (1, 'apple');",
+        );
+
+        let engine = Engine::new(&Config::default()).unwrap();
+        engine.mount_file(&path, None).unwrap();
+        engine.rebuild().unwrap();
+        let result = engine.run_query("SELECT name FROM shop_items").unwrap();
+        assert_eq!(result.rows, vec![vec![Cell::Text("apple".into())]]);
     }
 }

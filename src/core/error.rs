@@ -23,7 +23,6 @@ pub enum DuckAnythingError {
     /// SQL execution failed in DuckDB.
     Sql(String),
     /// SQLite file could not be opened/read (corrupt, locked, not a database, ...).
-    #[allow(dead_code)] // constructed by the sqlite read layer in a later step
     Sqlite(String),
     /// Query exceeded the configured timeout.
     Timeout(u64),
@@ -42,11 +41,14 @@ impl fmt::Display for DuckAnythingError {
             DuckAnythingError::UnsupportedFormat(ext) => {
                 write!(
                     f,
-                    "unsupported file format: '{ext}' (supported: csv, json, parquet, duckdb, markdown)"
+                    "unsupported file format: '{ext}' (supported: csv, json, parquet, sqlite; export-only: duckdb, markdown)"
                 )
             }
             DuckAnythingError::ReadOnlyViolation(stmt) => {
-                write!(f, "read-only mode: '{stmt}' is not allowed; only SELECT/WITH/FROM queries")
+                write!(
+                    f,
+                    "read-only mode: '{stmt}' is not allowed; only SELECT/WITH/FROM queries"
+                )
             }
             DuckAnythingError::Sql(msg) => write!(f, "SQL error: {msg}"),
             DuckAnythingError::Sqlite(msg) => write!(f, "sqlite error: {msg}"),
@@ -112,7 +114,10 @@ mod tests {
             ),
             (DuckAnythingError::Sql("syntax".into()), "SQL error"),
             (DuckAnythingError::Export("x".into()), "export failed"),
-            (DuckAnythingError::UnsupportedFormat("xlsx".into()), "duckdb"),
+            (
+                DuckAnythingError::UnsupportedFormat("xlsx".into()),
+                "duckdb",
+            ),
             (
                 DuckAnythingError::Sqlite("file is not a database".into()),
                 "sqlite error: file is not a database",
@@ -126,7 +131,10 @@ mod tests {
 
     #[test]
     fn row_limit_is_informational_not_error() {
-        let rl = RowLimitExceeded { returned: 100, total: 250 };
+        let rl = RowLimitExceeded {
+            returned: 100,
+            total: 250,
+        };
         assert_eq!(rl.returned, 100);
         assert_eq!(rl.total, 250);
         // RowLimitExceeded is not a DuckAnythingError variant

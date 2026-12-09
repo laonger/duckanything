@@ -4,11 +4,11 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 
-use rust_mcp_sdk::mcp_server::{server_runtime, McpServerOptions, ServerHandler, ServerRuntime};
+use rust_mcp_sdk::mcp_server::{McpServerOptions, ServerHandler, ServerRuntime, server_runtime};
 use rust_mcp_sdk::schema::{
-    schema_utils::CallToolError, CallToolRequestParams, Implementation, ListToolsResult,
-    ListToolsResultCacheScope, PaginatedRequestParams, RpcError, ServerCapabilities,
-    ServerCapabilitiesTools, ServerResult,
+    CallToolRequestParams, Implementation, ListToolsResult, ListToolsResultCacheScope,
+    PaginatedRequestParams, RpcError, ServerCapabilities, ServerCapabilitiesTools, ServerResult,
+    schema_utils::CallToolError,
 };
 use rust_mcp_sdk::{
     McpServer, RequestContext, ServerDetails, StdioTransport, ToMcpServerHandler, TransportOptions,
@@ -127,12 +127,12 @@ pub async fn run_http_server(
     host: &str,
     port: u16,
 ) -> Result<(), DuckAnythingError> {
+    use rust_mcp_sdk::TransportOptions;
     use rust_mcp_sdk::id_generator::{FastIdGenerator, UuidGenerator};
     use rust_mcp_sdk::mcp_http::{
-        resolve_dns_middleware, DnsRebindingOptions, McpAppState, McpHttpHandler, Middleware,
-        DEFAULT_MAX_LISTEN_STREAMS,
+        DEFAULT_MAX_LISTEN_STREAMS, DnsRebindingOptions, McpAppState, McpHttpHandler, Middleware,
+        resolve_dns_middleware,
     };
-    use rust_mcp_sdk::TransportOptions;
     use std::time::Duration;
 
     let engine = Arc::new(Engine::new(config)?);
@@ -203,8 +203,13 @@ mod tests {
         let mount = engine.mount_file(&csv, None).unwrap();
         assert_eq!(mount.view_name, "sales");
 
-        let result = engine.run_query("SELECT region, amount FROM sales ORDER BY amount").unwrap();
-        assert_eq!(result.columns, vec!["region".to_string(), "amount".to_string()]);
+        let result = engine
+            .run_query("SELECT region, amount FROM sales ORDER BY amount")
+            .unwrap();
+        assert_eq!(
+            result.columns,
+            vec!["region".to_string(), "amount".to_string()]
+        );
         let mut result = result;
         let json = crate::core::format::format_result(&mut result, Format::Json, 100).unwrap();
         let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();

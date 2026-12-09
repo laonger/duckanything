@@ -2,7 +2,7 @@
 
 ## What this is
 
-`duckanything`: Rust CLI + MCP server that mounts local CSV/JSON/Parquet files as read-only DuckDB views and runs SQL against them. One binary, five subcommands: `serve` (MCP over stdio/HTTP), `query`, `describe`, `export`.
+`duckanything`: Rust CLI + MCP server that mounts local CSV/JSON/Parquet/SQLite files as read-only DuckDB views and runs SQL against them. One binary, five subcommands: `serve` (MCP over stdio/HTTP), `query`, `describe`, `export`.
 
 ## Commands
 
@@ -18,6 +18,7 @@ cargo run -- serve                              # MCP stdio server
 - Query output format: `--format json|table|markdown|csv` (default `table`).
 - Export format is inferred from the target extension when `--format` is omitted (`.db` → duckdb, `.md`/`.markdown` → markdown). Targets are confined to `DUCKANYTHING_EXPORT_DIR` (unset → auto-created `<temp>/duckanything/`).
 - The view name is the file stem: `/tmp/sales.csv` → `FROM sales` (not `FROM sales.csv`).
+- SQLite files (`.sqlite`, `.sqlite3`, `.db`) materialize every user table as `<stem>_<table>` views (`/tmp/shop.sqlite` with table `items` → `FROM shop_items`). The alias (if given) replaces the stem as the prefix. Table names are sanitized to `[a-z0-9_]` (lowercased, other chars → `_`, leading digit gets a `t_` prefix) and collisions get `_2`, `_3`… suffixes. Mounting opens the file with `SQLITE_OPEN_READ_ONLY` — the source file is never modified. `list_files`/`load_file` responses include the full `views` list per mount.
 - Unsupported extensions are rejected with a clear error listing supported formats.
 
 ### Environment quirk (this machine)
@@ -46,6 +47,6 @@ Hard-earned findings from tracing the SDK source — these are not obvious from 
 ## Layout
 
 - `src/main.rs` — clap entrypoint dispatching subcommands.
-- `src/core/` — DuckDB engine, errors, output formatting, security config, export types. `engine.rs::export_query` implements the three export channels (COPY / ATTACH-CTAS / markdown); `export.rs` holds `ExportFormat` (parsing + extension inference), `ExportOptions`, `ExportResult`; `security.rs::validate_export_path` enforces the export-directory whitelist and overwrite rules. Engine is sync; mount/query/export don't need tokio.
+- `src/core/` — DuckDB engine, errors, output formatting, security config, export types, SQLite table extraction (`sqlite.rs`, materializes user tables via `CREATE TABLE ... AS SELECT * FROM sqlite_scan(...)`). `engine.rs::export_query` implements the three export channels (COPY / ATTACH-CTAS / markdown); `export.rs` holds `ExportFormat` (parsing + extension inference), `ExportOptions`, `ExportResult`; `security.rs::validate_export_path` enforces the export-directory whitelist and overwrite rules. Engine is sync; mount/query/export don't need tokio.
 - `src/mcp/` — MCP server assembly (`server.rs`) and tool enum (`tools.rs`, including `export_data`). Tools convert from `CallToolRequestParams` via `TryFrom` and call into the shared `Engine`.
 - Tests use `tempfile` for fixtures; MCP handler tests exercise the engine boundary, not the stdio wire.

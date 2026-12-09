@@ -269,14 +269,17 @@ impl Engine {
         self.run_query_inner(sql, timeout_secs)
     }
 
-    /// Exports the result of a read-only query to `target` via DuckDB's
-    /// `COPY ... TO` (csv/json/parquet).
+    /// Exports the result of a read-only query to `target`.
+    ///
+    /// Channels: `COPY ... TO` for csv/json/parquet and `ATTACH` + `CREATE OR
+    /// REPLACE TABLE ... AS` for duckdb database files. Markdown is not
+    /// implemented yet.
     ///
     /// Pipeline: read-only + single-statement checks → format-specific option
-    /// checks (unsupported formats return a placeholder error for now) →
-    /// [`validate_export_path`] (export dir, collisions, overwrite) → COPY on
-    /// a worker thread under the engine timeout. Any failure after the COPY
-    /// has been launched removes the (potentially partial) target file.
+    /// checks → [`validate_export_path`] (export dir, collisions, overwrite) →
+    /// export on a worker thread under the engine timeout. Any failure after
+    /// the export has been launched removes the (potentially partial) target
+    /// file.
     pub fn export_query(
         &self,
         sql: &str,
@@ -294,33 +297,31 @@ impl Engine {
             ));
         }
 
-        let copy_options = match format {
-            ExportFormat::Csv | ExportFormat::Json | ExportFormat::Parquet => {
-                // These options belong to the duckdb/markdown formats; reject
-                // them instead of silently ignoring a caller's intent.
-                if opts.table_name.is_some() {
-                    return Err(DuckAnythingError::Export(
-                        "table_name is only valid for the duckdb format".to_string(),
-                    ));
-                }
-                if opts.max_rows.is_some() {
-                    return Err(DuckAnythingError::Export(
-                        "max_rows is only valid for the markdown format".to_string(),
-                    ));
-                }
-                match format {
-                    ExportFormat::Csv => "FORMAT csv, HEADER true",
-                    ExportFormat::Json => "FORMAT json, ARRAY true",
-                    ExportFormat::Parquet => "FORMAT parquet",
-                    _ => unreachable!("copy formats matched above"),
-                }
-            }
-            ExportFormat::Duckdb | ExportFormat::Markdown => {
-                return Err(DuckAnythingError::Export(format!(
-                    "{} export is not yet supported",
-                    format.as_str()
-                )));
-            }
+        // Reject options that belong to a different format instead of silently
+        // ignoring a caller's explicit intent.
+        if opts.table_name.is_some() && format != ExportFormat::Duckdb {
+            return Err(DuckAnythingError::Export(
+                "table_name is only valid for the duckdb format".to_string(),
+            ));
+        }
+        if opts.max_rows.is_some() && format != ExportFormat::Markdown {
+            return Err(DuckAnythingError::Export(
+                "max_rows is only valid for the markdown format".to_string(),
+            ));
+        }
+        if format == ExportFormat::Markdown {
+            return Err(DuckAnythingError::Export(
+                "markdown export is not yet supported".to_string(),
+            ));
+        }
+        // Export table names use the relaxed identifier rules (leading `_` is
+        // fine) — deliberately not the stricter mount-alias validator.
+        let table_name = if format == ExportFormat::Duckdb {
+            let name = opts.table_name.as_deref().unwrap_or("data");
+            validate_identifier(name).map_err(|e| DuckAnythingError::Export(e.to_string()))?;
+            Some(name.to_string())
+        } else {
+            None
         };
 
         // Collect the mounted file paths under a short lock: path validation
@@ -338,8 +339,19 @@ impl Engine {
 
         let timeout = opts.timeout_secs.unwrap_or(self.timeout_secs);
         // A trailing semicolon is legal for `prepare` but not inside
-        // `COPY (...) TO ...`, so strip it before wrapping.
+        // `COPY (...) TO ...` or a parenthesized CTAS body, so strip it first.
         let inner_sql = sql.trim().trim_end_matches(';').trim_end();
+
+        if let Some(table_name) = table_name {
+            return self.export_duckdb(inner_sql, target, &table_name, opts.overwrite, timeout);
+        }
+
+        let copy_options = match format {
+            ExportFormat::Csv => "FORMAT csv, HEADER true",
+            ExportFormat::Json => "FORMAT json, ARRAY true",
+            ExportFormat::Parquet => "FORMAT parquet",
+            _ => unreachable!("only copy formats reach this point"),
+        };
         let copy_sql = format!(
             "COPY ({inner_sql}) TO {} ({copy_options})",
             sql_string_literal(&target.to_string_lossy())
@@ -355,29 +367,73 @@ impl Engine {
             }
         };
 
-        let bytes_written = match fs::metadata(target) {
-            Ok(meta) => meta.len(),
+        finish_export(target, format, rows_exported)
+    }
+
+    /// Duckdb export channel: `ATTACH` the target file, create (or replace)
+    /// `table_name` from `sql`, count its rows and `DETACH`, all in one worker
+    /// job so the query timeout covers the whole sequence.
+    ///
+    /// With `overwrite`, the already-validated target file is removed first so
+    /// every export produces a virgin database (no stale tables can survive a
+    /// `CREATE OR REPLACE`). Any failure after `ATTACH` attempts a best-effort
+    /// `DETACH` — an attached file stays locked and would break the next
+    /// overwrite — and the outer caller removes the partial file.
+    fn export_duckdb(
+        &self,
+        sql: &str,
+        target: &Path,
+        table_name: &str,
+        overwrite: bool,
+        timeout: u64,
+    ) -> Result<ExportResult, DuckAnythingError> {
+        if overwrite {
+            match fs::remove_file(target) {
+                Ok(()) => tracing::debug!(
+                    path = %target.display(),
+                    "removed previous export database"
+                ),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    return Err(DuckAnythingError::Export(format!(
+                        "cannot replace export target '{}': {e}",
+                        target.display()
+                    )));
+                }
+            }
+        }
+
+        let attach_sql = format!(
+            "ATTACH {} AS duckanything_export",
+            sql_string_literal(&target.to_string_lossy())
+        );
+        let ctas_sql = format!(
+            "CREATE OR REPLACE TABLE duckanything_export.{} AS ({sql})",
+            quote_identifier(table_name)
+        );
+        let count_sql = format!(
+            "SELECT count(*) FROM duckanything_export.{}",
+            quote_identifier(table_name)
+        );
+        tracing::debug!(
+            attach_sql = %attach_sql,
+            ctas_sql = %ctas_sql,
+            timeout_secs = timeout,
+            "export duckdb"
+        );
+
+        let rows_exported = match self.run_on_worker(
+            move |conn| execute_duckdb_export(conn, &attach_sql, &ctas_sql, &count_sql),
+            timeout,
+        ) {
+            Ok(rows) => rows,
             Err(e) => {
                 remove_partial_export(target);
-                return Err(DuckAnythingError::Export(format!(
-                    "cannot read exported file '{}': {e}",
-                    target.display()
-                )));
+                return Err(e);
             }
         };
-        tracing::info!(
-            target = %target.display(),
-            format = format.as_str(),
-            rows = rows_exported,
-            bytes = bytes_written,
-            "export complete"
-        );
-        Ok(ExportResult {
-            rows_exported,
-            bytes_written,
-            format,
-            path: target.to_path_buf(),
-        })
+
+        finish_export(target, ExportFormat::Duckdb, rows_exported)
     }
 
     /// Shared implementation of [`Engine::run_query`] /
@@ -576,6 +632,76 @@ fn execute_query(conn: &mut Connection, sql: &str) -> Result<QueryResult, DuckAn
 fn execute_copy(conn: &mut Connection, copy_sql: &str) -> Result<usize, DuckAnythingError> {
     let count: i64 = conn.query_row(copy_sql, [], |row| row.get(0))?;
     Ok(count.max(0) as usize)
+}
+
+/// Runs the duckdb export sequence on one connection: `ATTACH` → CTAS →
+/// `count(*)` of the new table → `DETACH`, returning the row count.
+///
+/// `DETACH` runs even when the build step fails: leaving the target database
+/// attached keeps its file locked and makes a later overwrite fail. A detach
+/// failure after a successful build is reported (the connection would stay
+/// poisoned for the fixed alias); after a failed build it is only logged.
+fn execute_duckdb_export(
+    conn: &mut Connection,
+    attach_sql: &str,
+    ctas_sql: &str,
+    count_sql: &str,
+) -> Result<usize, DuckAnythingError> {
+    conn.execute_batch(attach_sql)?;
+    let build = (|| -> Result<usize, DuckAnythingError> {
+        conn.execute_batch(ctas_sql)?;
+        let count: i64 = conn.query_row(count_sql, [], |row| row.get(0))?;
+        Ok(count.max(0) as usize)
+    })();
+    let detach = conn.execute_batch("DETACH duckanything_export");
+    match build {
+        Ok(rows) => {
+            detach?;
+            Ok(rows)
+        }
+        Err(err) => {
+            if let Err(e) = detach {
+                tracing::warn!(
+                    error = %e,
+                    "failed to detach export database after failed export"
+                );
+            }
+            Err(err)
+        }
+    }
+}
+
+/// Reads the final size of a successfully written export target and assembles
+/// the [`ExportResult`]. A missing/unreadable target (should not happen after a
+/// successful write) removes the partial file and reports an export error.
+fn finish_export(
+    target: &Path,
+    format: ExportFormat,
+    rows_exported: usize,
+) -> Result<ExportResult, DuckAnythingError> {
+    let bytes_written = match fs::metadata(target) {
+        Ok(meta) => meta.len(),
+        Err(e) => {
+            remove_partial_export(target);
+            return Err(DuckAnythingError::Export(format!(
+                "cannot read exported file '{}': {e}",
+                target.display()
+            )));
+        }
+    };
+    tracing::info!(
+        target = %target.display(),
+        format = format.as_str(),
+        rows = rows_exported,
+        bytes = bytes_written,
+        "export complete"
+    );
+    Ok(ExportResult {
+        rows_exported,
+        bytes_written,
+        format,
+        path: target.to_path_buf(),
+    })
 }
 
 /// Best-effort removal of a partially written export target. A missing file
@@ -941,6 +1067,12 @@ fn rest_is_empty_or_comment(rest: &[u8]) -> bool {
 /// Wraps `s` in single quotes, doubling embedded quotes (SQL string literal).
 fn sql_string_literal(s: &str) -> String {
     format!("'{}'", s.replace('\'', "''"))
+}
+
+/// Double-quotes an identifier, doubling embedded quotes (defense in depth;
+/// export table names are already validated by `validate_identifier`).
+fn quote_identifier(name: &str) -> String {
+    format!("\"{}\"", name.replace('"', "\"\""))
 }
 
 /// Escapes a string for use inside a single-quoted SQL literal.
@@ -1393,6 +1525,51 @@ mod tests {
         engine
     }
 
+    /// Second engine with an exported `.duckdb` file attached read-only as
+    /// `verify`, for inspecting the exported database from outside.
+    fn attach_export_db(path: &Path) -> Engine {
+        let engine = Engine::new(&Config::default()).unwrap();
+        engine
+            .execute_script(&format!(
+                "ATTACH {} AS verify (READ_ONLY)",
+                sql_string_literal(&path.to_string_lossy())
+            ))
+            .unwrap();
+        engine
+    }
+
+    /// Table names inside the exported database (`verify.main`), sorted.
+    fn exported_table_names(path: &Path) -> Vec<String> {
+        let engine = attach_export_db(path);
+        let result = engine
+            .run_query(
+                "SELECT table_name FROM information_schema.tables \
+                 WHERE table_catalog = 'verify' AND table_schema = 'main' \
+                 ORDER BY table_name",
+            )
+            .unwrap();
+        result
+            .rows
+            .into_iter()
+            .filter_map(|row| match row.into_iter().next() {
+                Some(Cell::Text(name)) => Some(name),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// All rows of `table` inside the exported database, ordered by the first
+    /// column so assertions are deterministic.
+    fn exported_rows(path: &Path, table: &str) -> QueryResult {
+        let engine = attach_export_db(path);
+        engine
+            .run_query(&format!(
+                "SELECT * FROM verify.{} ORDER BY 1",
+                quote_identifier(table)
+            ))
+            .unwrap()
+    }
+
     #[test]
     fn export_csv_happy() {
         let dir = tempdir().unwrap();
@@ -1684,19 +1861,301 @@ mod tests {
         assert!(!target.exists());
     }
 
+    // -----------------------------------------------------------------------
+    // Export (ATTACH + CTAS) tests — duckdb channel
+    // -----------------------------------------------------------------------
+
     #[test]
-    fn export_unsupported_placeholder() {
+    fn export_duckdb_happy() {
+        let dir = tempdir().unwrap();
+        let engine = mount_three_row_csv(dir.path());
+        let target = dir.path().join("out.duckdb");
+
+        let result = engine
+            .export_query(
+                "SELECT * FROM data",
+                &target,
+                ExportFormat::Duckdb,
+                ExportOptions::default(),
+            )
+            .unwrap();
+
+        assert_eq!(result.format, ExportFormat::Duckdb);
+        assert_eq!(result.path, target);
+        assert_eq!(result.rows_exported, 3);
+        assert_eq!(result.bytes_written, fs::metadata(&target).unwrap().len());
+        assert!(target.exists());
+
+        let rows = exported_rows(&target, "data");
+        assert_eq!(rows.columns, vec!["a", "b"]);
+        assert_eq!(rows.rows.len(), 3);
+        assert_eq!(rows.rows[2], vec![Cell::Int(3), Cell::Text("z".into())]);
+    }
+
+    #[test]
+    fn export_duckdb_custom_table() {
+        let dir = tempdir().unwrap();
+        let engine = mount_three_row_csv(dir.path());
+        let target = dir.path().join("out.duckdb");
+
+        let opts = ExportOptions {
+            table_name: Some("my_table".to_string()),
+            ..ExportOptions::default()
+        };
+        let result = engine
+            .export_query("SELECT * FROM data", &target, ExportFormat::Duckdb, opts)
+            .unwrap();
+        assert_eq!(result.rows_exported, 3);
+
+        assert_eq!(exported_table_names(&target), vec!["my_table"]);
+        let rows = exported_rows(&target, "my_table");
+        assert_eq!(rows.columns, vec!["a", "b"]);
+        assert_eq!(rows.rows.len(), 3);
+        assert_eq!(rows.rows[2], vec![Cell::Int(3), Cell::Text("z".into())]);
+    }
+
+    #[test]
+    fn export_duckdb_default_table_name() {
+        let dir = tempdir().unwrap();
+        let engine = mount_three_row_csv(dir.path());
+        let target = dir.path().join("out.duckdb");
+
+        engine
+            .export_query(
+                "SELECT * FROM data",
+                &target,
+                ExportFormat::Duckdb,
+                ExportOptions::default(),
+            )
+            .unwrap();
+
+        assert_eq!(exported_table_names(&target), vec!["data"]);
+    }
+
+    #[test]
+    fn export_duckdb_invalid_table_name() {
         let dir = tempdir().unwrap();
         let engine = engine_with_export_dir(dir.path());
+        let target = dir.path().join("out.duckdb");
 
-        for format in [ExportFormat::Duckdb, ExportFormat::Markdown] {
-            let target = dir.path().join(format!("out.{}", format.as_str()));
+        for name in ["9bad", "bad-name", "", "bad name", "Bad"] {
+            let opts = ExportOptions {
+                table_name: Some(name.to_string()),
+                ..ExportOptions::default()
+            };
             let err = engine
-                .export_query("SELECT 1 AS a", &target, format, ExportOptions::default())
+                .export_query("SELECT 1 AS a", &target, ExportFormat::Duckdb, opts)
                 .unwrap_err();
-            assert!(matches!(err, DuckAnythingError::Export(_)), "{err:?}");
-            assert!(err.to_string().contains("not yet supported"), "{err}");
-            assert!(!target.exists());
+            assert!(
+                matches!(err, DuckAnythingError::Export(_)),
+                "{name}: {err:?}"
+            );
+            let msg = err.to_string();
+            assert!(msg.contains("[a-z0-9_]+"), "{name}: {msg}");
+            assert!(!target.exists(), "{name}: target must not be created");
         }
+    }
+
+    #[test]
+    fn export_duckdb_overwrite_fresh() {
+        let dir = tempdir().unwrap();
+        let engine = mount_three_row_csv(dir.path());
+        let target = dir.path().join("out.duckdb");
+
+        engine
+            .export_query(
+                "SELECT * FROM data",
+                &target,
+                ExportFormat::Duckdb,
+                ExportOptions {
+                    table_name: Some("old_table".to_string()),
+                    ..ExportOptions::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(exported_table_names(&target), vec!["old_table"]);
+
+        // Without overwrite the existing database file is protected.
+        let err = engine
+            .export_query(
+                "SELECT 1 AS a",
+                &target,
+                ExportFormat::Duckdb,
+                ExportOptions::default(),
+            )
+            .unwrap_err();
+        assert!(
+            matches!(err, DuckAnythingError::PathValidation(_)),
+            "{err:?}"
+        );
+        assert_eq!(exported_table_names(&target), vec!["old_table"]);
+
+        let result = engine
+            .export_query(
+                "SELECT 'fresh' AS a",
+                &target,
+                ExportFormat::Duckdb,
+                ExportOptions {
+                    overwrite: true,
+                    table_name: Some("new_table".to_string()),
+                    ..ExportOptions::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(result.rows_exported, 1);
+
+        // Overwrite starts from a virgin database: the stale table is gone.
+        assert_eq!(exported_table_names(&target), vec!["new_table"]);
+        assert_eq!(
+            exported_rows(&target, "new_table").rows,
+            vec![vec![Cell::Text("fresh".into())]]
+        );
+    }
+
+    #[test]
+    fn export_duckdb_ctas_failure_cleanup() {
+        let dir = tempdir().unwrap();
+        let engine = engine_with_export_dir(dir.path());
+        let target = dir.path().join("out.duckdb");
+
+        let err = engine
+            .export_query(
+                "SELECT FROM WHERE",
+                &target,
+                ExportFormat::Duckdb,
+                ExportOptions::default(),
+            )
+            .unwrap_err();
+        assert!(matches!(err, DuckAnythingError::Sql(_)), "{err:?}");
+        assert!(!target.exists(), "failed export must leave no target file");
+
+        // The target database was detached and the partial file removed, so
+        // the same path can be exported again (a still-attached alias would
+        // make this ATTACH fail).
+        let result = engine
+            .export_query(
+                "SELECT 1 AS a",
+                &target,
+                ExportFormat::Duckdb,
+                ExportOptions {
+                    overwrite: true,
+                    ..ExportOptions::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(result.rows_exported, 1);
+        assert_eq!(exported_rows(&target, "data").rows, vec![vec![Cell::Int(1)]]);
+    }
+
+    #[test]
+    fn export_duckdb_max_rows_rejected() {
+        let dir = tempdir().unwrap();
+        let engine = engine_with_export_dir(dir.path());
+        let target = dir.path().join("out.duckdb");
+
+        let opts = ExportOptions {
+            max_rows: Some(10),
+            ..ExportOptions::default()
+        };
+        let err = engine
+            .export_query("SELECT 1 AS a", &target, ExportFormat::Duckdb, opts)
+            .unwrap_err();
+        assert!(matches!(err, DuckAnythingError::Export(_)), "{err:?}");
+        assert!(err.to_string().contains("max_rows"), "{err}");
+        assert!(!target.exists());
+    }
+
+    #[test]
+    fn export_duckdb_timeout() {
+        let dir = tempdir().unwrap();
+        let big = dir.path().join("big.csv");
+        let mut content = String::from("a,b\n");
+        for i in 0..200_000 {
+            content.push_str(&format!("{i},{}\n", i % 1000));
+        }
+        fs::write(&big, content).unwrap();
+
+        let engine = engine_with_export_dir(dir.path());
+        engine.mount_file(&big, None).unwrap();
+        let target = dir.path().join("out.duckdb");
+        let opts = ExportOptions {
+            timeout_secs: Some(1),
+            ..ExportOptions::default()
+        };
+
+        let err = engine
+            .export_query(
+                "SELECT count(*), count(DISTINCT a), count(DISTINCT b) \
+                 FROM big CROSS JOIN range(10000000000) r",
+                &target,
+                ExportFormat::Duckdb,
+                opts,
+            )
+            .unwrap_err();
+        assert!(matches!(err, DuckAnythingError::Timeout(1)), "{err:?}");
+        assert!(!target.exists(), "partial export must be removed");
+
+        // The interrupted connection stays usable and the export alias was
+        // detached: a retry on the same target succeeds.
+        let rows = engine.run_query("SELECT count(*) FROM big").unwrap();
+        assert_eq!(rows.rows[0][0], Cell::Int(200_000));
+
+        let retry = engine
+            .export_query(
+                "SELECT * FROM big LIMIT 5",
+                &target,
+                ExportFormat::Duckdb,
+                ExportOptions {
+                    overwrite: true,
+                    ..ExportOptions::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(retry.rows_exported, 5);
+    }
+
+    #[test]
+    fn export_duckdb_outside_dir_rejected() {
+        let dir = tempdir().unwrap();
+        let export_dir = dir.path().join("exports");
+        fs::create_dir(&export_dir).unwrap();
+        let mut config = Config::default();
+        config.export_dir = Some(export_dir);
+        let engine = Engine::new(&config).unwrap();
+
+        let target = dir.path().join("out.duckdb");
+        let err = engine
+            .export_query(
+                "SELECT 1 AS a",
+                &target,
+                ExportFormat::Duckdb,
+                ExportOptions::default(),
+            )
+            .unwrap_err();
+        assert!(
+            matches!(err, DuckAnythingError::PathValidation(_)),
+            "{err:?}"
+        );
+        assert!(err.to_string().contains("outside"), "{err}");
+        assert!(!target.exists());
+    }
+
+    #[test]
+    fn export_markdown_placeholder() {
+        let dir = tempdir().unwrap();
+        let engine = engine_with_export_dir(dir.path());
+        let target = dir.path().join("out.markdown");
+
+        let err = engine
+            .export_query(
+                "SELECT 1 AS a",
+                &target,
+                ExportFormat::Markdown,
+                ExportOptions::default(),
+            )
+            .unwrap_err();
+        assert!(matches!(err, DuckAnythingError::Export(_)), "{err:?}");
+        assert!(err.to_string().contains("not yet supported"), "{err}");
+        assert!(!target.exists());
     }
 }

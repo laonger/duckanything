@@ -39,7 +39,7 @@ use duckdb::Connection;
 
 use crate::core::error::DuckAnythingError;
 use crate::core::export::{ExportFormat, ExportOptions, ExportResult};
-use crate::core::format::{Cell, QueryResult};
+use crate::core::format::{Cell, QueryResult, cell_to_string};
 use crate::core::security::{
     is_readonly_sql, validate_export_path, validate_identifier, validate_path, Config,
 };
@@ -122,6 +122,9 @@ struct EngineInner {
 pub struct Engine {
     inner: Mutex<EngineInner>,
     timeout_secs: u64,
+    /// Maximum row count for result-shaped exports (Markdown). CLI query
+    /// output uses its own formatting limit.
+    max_rows: usize,
     allow_dir: Option<PathBuf>,
     /// Directory exports are restricted to (`None` = engine default, resolved
     /// by `validate_export_path`).
@@ -141,6 +144,7 @@ impl Engine {
                 view_counter: 0,
             }),
             timeout_secs: config.timeout_secs,
+            max_rows: config.max_rows,
             allow_dir: config.allow_dir.clone(),
             export_dir: config.export_dir.clone(),
         })
@@ -271,9 +275,9 @@ impl Engine {
 
     /// Exports the result of a read-only query to `target`.
     ///
-    /// Channels: `COPY ... TO` for csv/json/parquet and `ATTACH` + `CREATE OR
-    /// REPLACE TABLE ... AS` for duckdb database files. Markdown is not
-    /// implemented yet.
+    /// Channels: `COPY ... TO` for csv/json/parquet, `ATTACH` + `CREATE OR
+    /// REPLACE TABLE ... AS` for duckdb database files, and an in-engine
+    /// renderer for GitHub-flavored Markdown tables (truncated to `max_rows`).
     ///
     /// Pipeline: read-only + single-statement checks → format-specific option
     /// checks → [`validate_export_path`] (export dir, collisions, overwrite) →
@@ -309,11 +313,6 @@ impl Engine {
                 "max_rows is only valid for the markdown format".to_string(),
             ));
         }
-        if format == ExportFormat::Markdown {
-            return Err(DuckAnythingError::Export(
-                "markdown export is not yet supported".to_string(),
-            ));
-        }
         // Export table names use the relaxed identifier rules (leading `_` is
         // fine) — deliberately not the stricter mount-alias validator.
         let table_name = if format == ExportFormat::Duckdb {
@@ -341,6 +340,11 @@ impl Engine {
         // A trailing semicolon is legal for `prepare` but not inside
         // `COPY (...) TO ...` or a parenthesized CTAS body, so strip it first.
         let inner_sql = sql.trim().trim_end_matches(';').trim_end();
+
+        if format == ExportFormat::Markdown {
+            let max_rows = opts.max_rows.unwrap_or(self.max_rows);
+            return self.export_markdown(inner_sql, target, max_rows, timeout);
+        }
 
         if let Some(table_name) = table_name {
             return self.export_duckdb(inner_sql, target, &table_name, opts.overwrite, timeout);
@@ -434,6 +438,43 @@ impl Engine {
         };
 
         finish_export(target, ExportFormat::Duckdb, rows_exported)
+    }
+
+    /// Markdown export channel: run the query through [`Engine::run_query_inner`]
+    /// (so readonly/multi-statement checks and the wall-clock timeout apply),
+    /// truncate to `max_rows`, render a GitHub-flavored table and write it.
+    ///
+    /// Rendering happens in memory after the (timeout-protected) query
+    /// completes; the final `fs::write` is plain IO and needs no worker.
+    fn export_markdown(
+        &self,
+        sql: &str,
+        target: &Path,
+        max_rows: usize,
+        timeout: u64,
+    ) -> Result<ExportResult, DuckAnythingError> {
+        let mut result = match self.run_query_inner(sql, timeout) {
+            Ok(result) => result,
+            Err(e) => {
+                remove_partial_export(target);
+                return Err(e);
+            }
+        };
+        if result.rows.len() > max_rows {
+            result.rows.truncate(max_rows);
+        }
+        let rows_exported = result.rows.len();
+
+        let markdown = render_markdown_table(&result);
+        if let Err(e) = fs::write(target, markdown) {
+            remove_partial_export(target);
+            return Err(DuckAnythingError::Export(format!(
+                "cannot write markdown export '{}': {e}",
+                target.display()
+            )));
+        }
+
+        finish_export(target, ExportFormat::Markdown, rows_exported)
     }
 
     /// Shared implementation of [`Engine::run_query`] /
@@ -702,6 +743,48 @@ fn finish_export(
         format,
         path: target.to_path_buf(),
     })
+}
+
+/// GitHub-flavored Markdown table for `result` (already truncated by the
+/// caller). Ends with exactly one newline.
+///
+/// Cells use the shared [`cell_to_string`] rendering; `|` is backslash-escaped
+/// and newlines become `<br>` so the table structure cannot be broken.
+fn render_markdown_table(result: &QueryResult) -> String {
+    let mut out = String::new();
+
+    out.push('|');
+    for col in &result.columns {
+        out.push(' ');
+        out.push_str(&markdown_escape(col));
+        out.push_str(" |");
+    }
+    out.push('\n');
+
+    out.push('|');
+    for _ in &result.columns {
+        out.push_str(" --- |");
+    }
+    out.push('\n');
+
+    for row in &result.rows {
+        out.push('|');
+        for cell in row {
+            out.push(' ');
+            out.push_str(&markdown_escape(&cell_to_string(cell)));
+            out.push_str(" |");
+        }
+        out.push('\n');
+    }
+
+    out
+}
+
+/// Escapes a value for one Markdown table cell: `|` → `\|`, CR/LF → `<br>`.
+fn markdown_escape(s: &str) -> String {
+    s.replace('|', "\\|")
+        .replace("\r\n", "<br>")
+        .replace(['\r', '\n'], "<br>")
 }
 
 /// Best-effort removal of a partially written export target. A missing file
@@ -2140,11 +2223,156 @@ mod tests {
         assert!(!target.exists());
     }
 
+    // -----------------------------------------------------------------------
+    // Export (Markdown) tests
+    // -----------------------------------------------------------------------
+
     #[test]
-    fn export_markdown_placeholder() {
+    fn export_markdown_happy() {
+        let dir = tempdir().unwrap();
+        let engine = mount_three_row_csv(dir.path());
+        let target = dir.path().join("out.md");
+
+        let result = engine
+            .export_query(
+                "SELECT * FROM data ORDER BY a",
+                &target,
+                ExportFormat::Markdown,
+                ExportOptions::default(),
+            )
+            .unwrap();
+
+        assert_eq!(result.format, ExportFormat::Markdown);
+        assert_eq!(result.path, target);
+        assert_eq!(result.rows_exported, 3);
+        assert_eq!(result.bytes_written, fs::metadata(&target).unwrap().len());
+
+        let content = fs::read_to_string(&target).unwrap();
+        assert_eq!(
+            content,
+            "| a | b |\n| --- | --- |\n| 1 | x |\n| 2 | y |\n| 3 | z |\n"
+        );
+    }
+
+    #[test]
+    fn export_markdown_truncates() {
+        let dir = tempdir().unwrap();
+        let f = dir.path().join("data.csv");
+        let mut csv = String::from("a\n");
+        for i in 0..10 {
+            csv.push_str(&format!("{i}\n"));
+        }
+        fs::write(&f, csv).unwrap();
+        let engine = engine_with_export_dir(dir.path());
+        engine.mount_file(&f, None).unwrap();
+        let target = dir.path().join("out.md");
+
+        let result = engine
+            .export_query(
+                "SELECT * FROM data ORDER BY a",
+                &target,
+                ExportFormat::Markdown,
+                ExportOptions {
+                    max_rows: Some(3),
+                    ..ExportOptions::default()
+                },
+            )
+            .unwrap();
+
+        assert_eq!(result.rows_exported, 3);
+        let content = fs::read_to_string(&target).unwrap();
+        assert_eq!(
+            content,
+            "| a |\n| --- |\n| 0 |\n| 1 |\n| 2 |\n"
+        );
+    }
+
+    #[test]
+    fn export_markdown_default_max_rows() {
+        let dir = tempdir().unwrap();
+        let f = dir.path().join("data.csv");
+        fs::write(&f, "a\n1\n2\n3\n4\n").unwrap();
+        let mut config = Config::default();
+        config.export_dir = Some(dir.path().to_path_buf());
+        config.max_rows = 2;
+        let engine = Engine::new(&config).unwrap();
+        engine.mount_file(&f, None).unwrap();
+        let target = dir.path().join("out.md");
+
+        let result = engine
+            .export_query(
+                "SELECT * FROM data ORDER BY a",
+                &target,
+                ExportFormat::Markdown,
+                ExportOptions::default(),
+            )
+            .unwrap();
+
+        assert_eq!(result.rows_exported, 2);
+        let content = fs::read_to_string(&target).unwrap();
+        assert_eq!(content, "| a |\n| --- |\n| 1 |\n| 2 |\n");
+    }
+
+    #[test]
+    fn export_markdown_pipe_escaping() {
         let dir = tempdir().unwrap();
         let engine = engine_with_export_dir(dir.path());
-        let target = dir.path().join("out.markdown");
+        let target = dir.path().join("out.md");
+
+        let result = engine
+            .export_query(
+                "SELECT 'a|b' AS c, 'line1' || chr(10) || 'line2' AS d",
+                &target,
+                ExportFormat::Markdown,
+                ExportOptions::default(),
+            )
+            .unwrap();
+
+        assert_eq!(result.rows_exported, 1);
+        let content = fs::read_to_string(&target).unwrap();
+        assert_eq!(
+            content,
+            "| c | d |\n| --- | --- |\n| a\\|b | line1<br>line2 |\n"
+        );
+    }
+
+    #[test]
+    fn export_markdown_overwrite() {
+        let dir = tempdir().unwrap();
+        let engine = engine_with_export_dir(dir.path());
+        let target = dir.path().join("out.md");
+
+        engine
+            .export_query(
+                "SELECT 'old_value' AS a",
+                &target,
+                ExportFormat::Markdown,
+                ExportOptions::default(),
+            )
+            .unwrap();
+        engine
+            .export_query(
+                "SELECT 'fresh' AS a",
+                &target,
+                ExportFormat::Markdown,
+                ExportOptions {
+                    overwrite: true,
+                    ..ExportOptions::default()
+                },
+            )
+            .unwrap();
+
+        let content = fs::read_to_string(&target).unwrap();
+        assert_eq!(content, "| a |\n| --- |\n| fresh |\n");
+        assert!(!content.contains("old_value"), "{content}");
+    }
+
+    #[test]
+    fn export_markdown_no_overwrite_rejected() {
+        let dir = tempdir().unwrap();
+        let engine = engine_with_export_dir(dir.path());
+        let target = dir.path().join("out.md");
+        fs::write(&target, "existing").unwrap();
 
         let err = engine
             .export_query(
@@ -2154,8 +2382,77 @@ mod tests {
                 ExportOptions::default(),
             )
             .unwrap_err();
+        assert!(
+            matches!(err, DuckAnythingError::PathValidation(_)),
+            "{err:?}"
+        );
+        assert!(err.to_string().contains("already exists"), "{err}");
+        assert_eq!(fs::read_to_string(&target).unwrap(), "existing");
+    }
+
+    #[test]
+    fn export_markdown_sql_error() {
+        let dir = tempdir().unwrap();
+        let engine = engine_with_export_dir(dir.path());
+        let target = dir.path().join("out.md");
+
+        let err = engine
+            .export_query(
+                "SELECT FROM WHERE",
+                &target,
+                ExportFormat::Markdown,
+                ExportOptions::default(),
+            )
+            .unwrap_err();
+        assert!(matches!(err, DuckAnythingError::Sql(_)), "{err:?}");
+        assert!(!target.exists(), "failed export must leave no target file");
+    }
+
+    #[test]
+    fn export_markdown_table_name_rejected() {
+        let dir = tempdir().unwrap();
+        let engine = engine_with_export_dir(dir.path());
+        let target = dir.path().join("out.md");
+
+        let err = engine
+            .export_query(
+                "SELECT 1 AS a",
+                &target,
+                ExportFormat::Markdown,
+                ExportOptions {
+                    table_name: Some("t".to_string()),
+                    ..ExportOptions::default()
+                },
+            )
+            .unwrap_err();
         assert!(matches!(err, DuckAnythingError::Export(_)), "{err:?}");
-        assert!(err.to_string().contains("not yet supported"), "{err}");
+        assert!(err.to_string().contains("table_name"), "{err}");
+        assert!(!target.exists());
+    }
+
+    #[test]
+    fn export_markdown_outside_dir_rejected() {
+        let dir = tempdir().unwrap();
+        let export_dir = dir.path().join("exports");
+        fs::create_dir(&export_dir).unwrap();
+        let mut config = Config::default();
+        config.export_dir = Some(export_dir);
+        let engine = Engine::new(&config).unwrap();
+
+        let target = dir.path().join("out.md");
+        let err = engine
+            .export_query(
+                "SELECT 1 AS a",
+                &target,
+                ExportFormat::Markdown,
+                ExportOptions::default(),
+            )
+            .unwrap_err();
+        assert!(
+            matches!(err, DuckAnythingError::PathValidation(_)),
+            "{err:?}"
+        );
+        assert!(err.to_string().contains("outside"), "{err}");
         assert!(!target.exists());
     }
 }

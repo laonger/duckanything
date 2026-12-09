@@ -1,8 +1,8 @@
 //! Wave 4 Lane A: MCP tool definitions and dispatch.
 //!
-//! Four tools are exposed to MCP clients — `load_file`, `describe`, `run_sql`
-//! and `list_files` — all backed by the synchronous [`Engine`] API. Every tool
-//! returns a uniform JSON envelope as its single text block:
+//! Five tools are exposed to MCP clients — `load_file`, `describe`, `run_sql`,
+//! `list_files` and `export_data` — all backed by the synchronous [`Engine`]
+//! API. Every tool returns a uniform JSON envelope as its single text block:
 //!
 //! ```json
 //! {"ok": true, "data": ..., "metadata": {...}}
@@ -32,6 +32,7 @@ use rust_mcp_sdk::tool_box;
 
 use crate::core::engine::{Engine, FileFormat};
 use crate::core::error::DuckAnythingError;
+use crate::core::export::{ExportFormat, ExportOptions};
 use crate::core::format::{format_result, Cell, Format};
 
 /// Default row limit for `run_sql` when the caller does not pass `max_rows`.
@@ -302,11 +303,164 @@ impl ListFilesTool {
     }
 }
 
+/// Export format tool parameter: a thin wrapper so the MCP `JsonSchema`
+/// derive has a schema hook (`json_schema`) for the custom type, while serde
+/// delegates parsing to [`ExportFormat::parse`] (ASCII case-insensitive, and
+/// its error message lists every supported format).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExportFormatParam(pub ExportFormat);
+
+impl ExportFormatParam {
+    /// Inherent schema used by the `JsonSchema` derive for custom field types.
+    pub fn json_schema() -> serde_json::Map<String, serde_json::Value> {
+        let mut map = serde_json::Map::new();
+        map.insert(
+            "type".to_string(),
+            serde_json::Value::String("string".to_string()),
+        );
+        map.insert(
+            "enum".to_string(),
+            serde_json::json!(["csv", "json", "parquet", "duckdb", "markdown"]),
+        );
+        map.insert(
+            "description".to_string(),
+            serde_json::Value::String(
+                "Export format; inferred from the target extension when omitted".to_string(),
+            ),
+        );
+        map
+    }
+}
+
+impl<'de> ::serde::Deserialize<'de> for ExportFormatParam {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: ::serde::Deserializer<'de>,
+    {
+        let raw = <String as ::serde::Deserialize>::deserialize(deserializer)?;
+        ExportFormat::parse(&raw)
+            .map(ExportFormatParam)
+            .map_err(::serde::de::Error::custom)
+    }
+}
+
+impl ::serde::Serialize for ExportFormatParam {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: ::serde::Serializer,
+    {
+        serializer.serialize_str(self.0.as_str())
+    }
+}
+
+/// Exports the result of a read-only SQL query to a file.
+#[mcp_tool(
+    name = "export_data",
+    description = "Exports the result of a read-only SQL query to a file. Formats: csv, json, parquet, duckdb (database file) and markdown (GFM table). The format is inferred from the target extension when omitted (csv/json/parquet/duckdb/db/md/markdown). Targets are confined to the export directory (DUCKANYTHING_EXPORT_DIR, default <system temp>/duckanything). Set overwrite to replace an existing target; table_name (duckdb only) names the created table (default data); max_rows (markdown only) truncates the table; timeout_secs overrides the query timeout",
+    title = "Export Data",
+    idempotent_hint = false,
+    destructive_hint = true,
+    open_world_hint = false,
+    read_only_hint = false,
+)]
+#[derive(Debug, ::serde::Deserialize, ::serde::Serialize, JsonSchema)]
+pub struct ExportDataTool {
+    /// The read-only SQL statement whose result is exported.
+    sql: String,
+    /// Target file path (including extension).
+    target: String,
+    /// Export format; inferred from `target`'s extension when omitted.
+    format: Option<ExportFormatParam>,
+    /// Replace an existing target file. Default: false.
+    overwrite: Option<bool>,
+    /// Name of the created table (duckdb format only; default `data`).
+    table_name: Option<String>,
+    /// Row limit for the markdown format (default: server max_rows).
+    ///
+    /// `u64` rather than `usize` (see `RunSqlTool::max_rows`).
+    max_rows: Option<u64>,
+    /// Max seconds the export query may run, overriding the server default.
+    timeout_secs: Option<u64>,
+}
+
+impl ExportDataTool {
+    pub async fn call_tool(&self, engine: &Arc<Engine>) -> CallToolResult {
+        let sql = self.sql.clone();
+        let target = std::path::PathBuf::from(&self.target);
+        let format = match self.format {
+            Some(param) => param.0,
+            None => match ExportFormat::infer_from_extension(&target) {
+                Some(format) => format,
+                None => {
+                    return envelope_err_msg(format!(
+                        "cannot infer export format from target '{}': unknown extension \
+                         (supported: csv, json, parquet, duckdb, markdown); pass `format` \
+                         explicitly or use a supported target extension",
+                        self.target
+                    ));
+                }
+            },
+        };
+        let opts = ExportOptions {
+            overwrite: self.overwrite.unwrap_or(false),
+            table_name: self.table_name.clone(),
+            // Same rationale as `RunSqlTool::max_rows`: `u64` in the JSON
+            // schema, `usize` in the plain-Rust engine options.
+            max_rows: self.max_rows.map(|n| n as usize),
+            // Same clamp semantics as `RunSqlTool::timeout_secs`.
+            timeout_secs: self
+                .timeout_secs
+                .filter(|&t| t > 0)
+                .map(|t| t.min(MAX_TOOL_TIMEOUT_SECS)),
+        };
+        let engine = Arc::clone(engine);
+        tokio::task::spawn_blocking(move || {
+            tracing::debug!(
+                tool = "export_data",
+                sql = %sql,
+                target = %target.display(),
+                format = format.as_str(),
+                "call_tool"
+            );
+            match engine.export_query(&sql, &target, format, opts) {
+                Ok(result) => {
+                    let data = serde_json::json!({
+                        "rows_exported": result.rows_exported,
+                        "bytes_written": result.bytes_written,
+                        "format": result.format.as_str(),
+                        "path": result.path.to_string_lossy(),
+                    });
+                    let metadata = serde_json::json!({
+                        "format": result.format.as_str(),
+                        "target": result.path.to_string_lossy(),
+                    });
+                    envelope_ok(data, metadata)
+                }
+                Err(err) => {
+                    tracing::warn!(tool = "export_data", error = %err, "call_tool failed");
+                    envelope_err(&err)
+                }
+            }
+        })
+        .await
+        .unwrap_or_else(|join_err| envelope_err_msg(format!("tool execution panicked: {join_err}")))
+    }
+}
+
 // Generates `pub enum DuckTools` with variants for each tool, plus
 // `DuckTools::tools()`, `DuckTools::tool_name()` and
 // `TryFrom<CallToolRequestParams>` (which reports argument-parsing failures as
 // `CallToolError`).
-tool_box!(DuckTools, [LoadFileTool, DescribeTool, RunSqlTool, ListFilesTool]);
+tool_box!(
+    DuckTools,
+    [
+        LoadFileTool,
+        DescribeTool,
+        RunSqlTool,
+        ListFilesTool,
+        ExportDataTool
+    ]
+);
 
 // ---------------------------------------------------------------------------
 // Envelope helpers
@@ -582,5 +736,278 @@ mod tests {
         let result = query.call_tool(&engine).await;
         let env = envelope(&result);
         assert_eq!(env["ok"], true, "run_sql failed: {env}");
+    }
+
+    // -----------------------------------------------------------------------
+    // export_data
+    // -----------------------------------------------------------------------
+
+    use rust_mcp_sdk::schema::{CallToolRequestParams, RequestMetaObject};
+
+    /// Builds a `tools/call` params object from a JSON argument object.
+    fn call_params(name: &str, args: serde_json::Value) -> CallToolRequestParams {
+        let arguments = match args {
+            serde_json::Value::Object(map) => map,
+            other => panic!("arguments must be a JSON object, got {other}"),
+        };
+        let mut params = CallToolRequestParams::new(name.to_string(), RequestMetaObject::default());
+        params.arguments = Some(arguments);
+        params
+    }
+
+    /// Parses params into a tool and invokes it, returning the JSON envelope.
+    async fn call_export(engine: &Arc<Engine>, args: serde_json::Value) -> serde_json::Value {
+        let tool: DuckTools = DuckTools::try_from(call_params("export_data", args))
+            .expect("export_data arguments should parse");
+        let DuckTools::ExportDataTool(tool) = tool else {
+            panic!("expected the export_data variant");
+        };
+        envelope(&tool.call_tool(engine).await)
+    }
+
+    /// Mounts `data.csv` (a,b / 1,2 / 3,4) and points exports at a fresh dir.
+    fn export_setup() -> (tempfile::TempDir, tempfile::TempDir, Arc<Engine>) {
+        let data_dir = tempdir().unwrap();
+        let csv = data_dir.path().join("data.csv");
+        fs::write(&csv, "a,b\n1,2\n3,4\n").unwrap();
+        let export_dir = tempdir().unwrap();
+        let config = Config {
+            export_dir: Some(export_dir.path().to_path_buf()),
+            ..Default::default()
+        };
+        let engine = Arc::new(Engine::new(&config).unwrap());
+        engine.mount_file(&csv, None).unwrap();
+        (data_dir, export_dir, engine)
+    }
+
+    #[test]
+    fn try_from_happy() {
+        let params = call_params(
+            "export_data",
+            serde_json::json!({
+                "sql": "SELECT * FROM data",
+                "target": "/tmp/out.parquet",
+                "format": "Parquet",
+                "overwrite": true,
+                "table_name": "sales",
+                "max_rows": 5,
+                "timeout_secs": 10,
+            }),
+        );
+        let tool = DuckTools::try_from(params).expect("arguments should parse");
+        match tool {
+            DuckTools::ExportDataTool(t) => {
+                assert_eq!(t.sql, "SELECT * FROM data");
+                assert_eq!(t.target, "/tmp/out.parquet");
+                assert_eq!(t.format.unwrap().0, ExportFormat::Parquet);
+                assert_eq!(t.overwrite, Some(true));
+                assert_eq!(t.table_name.as_deref(), Some("sales"));
+                assert_eq!(t.max_rows, Some(5));
+                assert_eq!(t.timeout_secs, Some(10));
+            }
+            other => panic!("unexpected variant: {other:?}"),
+        }
+
+        // Optional parameters default to None (format then inferred from target).
+        let params = call_params(
+            "export_data",
+            serde_json::json!({"sql": "SELECT 1", "target": "/tmp/out.csv"}),
+        );
+        let DuckTools::ExportDataTool(t) = DuckTools::try_from(params).unwrap() else {
+            panic!("expected the export_data variant");
+        };
+        assert_eq!(t.format, None);
+        assert_eq!(t.overwrite, None);
+        assert_eq!(t.table_name, None);
+        assert_eq!(t.max_rows, None);
+        assert_eq!(t.timeout_secs, None);
+    }
+
+    #[test]
+    fn try_from_missing_sql() {
+        let params = call_params("export_data", serde_json::json!({"target": "/tmp/out.csv"}));
+        let err = DuckTools::try_from(params).unwrap_err();
+        assert!(err.to_string().contains("sql"), "error: {err}");
+    }
+
+    #[test]
+    fn try_from_missing_target() {
+        let params = call_params("export_data", serde_json::json!({"sql": "SELECT 1"}));
+        let err = DuckTools::try_from(params).unwrap_err();
+        assert!(err.to_string().contains("target"), "error: {err}");
+    }
+
+    #[test]
+    fn try_from_unknown_format() {
+        let params = call_params(
+            "export_data",
+            serde_json::json!({
+                "sql": "SELECT 1",
+                "target": "/tmp/out.bin",
+                "format": "xlsx",
+            }),
+        );
+        let err = DuckTools::try_from(params).unwrap_err().to_string();
+        for format in ["csv", "json", "parquet", "duckdb", "markdown"] {
+            assert!(err.contains(format), "error '{err}' should mention {format}");
+        }
+    }
+
+    #[tokio::test]
+    async fn try_from_uninferrable_extension() {
+        let (_data_dir, export_dir, engine) = export_setup();
+        let target = export_dir.path().join("out.bin");
+        let env = call_export(
+            &engine,
+            serde_json::json!({
+                "sql": "SELECT * FROM data",
+                "target": target.to_string_lossy(),
+            }),
+        )
+        .await;
+        assert_eq!(env["ok"], false, "expected inference failure, got: {env}");
+        let err = env["error"].as_str().unwrap();
+        assert!(err.contains("format"), "error: {err}");
+        assert!(err.contains("csv"), "error: {err}");
+        assert!(!target.exists(), "no file should be written");
+    }
+
+    #[tokio::test]
+    async fn tool_export_csv_success() {
+        let (_data_dir, export_dir, engine) = export_setup();
+        let target = export_dir.path().join("out.csv");
+        let env = call_export(
+            &engine,
+            serde_json::json!({
+                "sql": "SELECT * FROM data ORDER BY a",
+                "target": target.to_string_lossy(),
+            }),
+        )
+        .await;
+        assert_eq!(env["ok"], true, "export failed: {env}");
+        assert_eq!(env["data"]["rows_exported"], 2_i64);
+        assert!(env["data"]["bytes_written"].as_u64().unwrap() > 0);
+        assert_eq!(env["data"]["format"], "csv");
+        assert_eq!(env["data"]["path"], target.to_string_lossy().as_ref());
+
+        let contents = fs::read_to_string(&target).unwrap();
+        assert_eq!(contents, "a,b\n1,2\n3,4\n");
+    }
+
+    #[tokio::test]
+    async fn tool_export_duckdb_with_table_name() {
+        let (_data_dir, export_dir, engine) = export_setup();
+        let target = export_dir.path().join("out.duckdb");
+        let env = call_export(
+            &engine,
+            serde_json::json!({
+                "sql": "SELECT * FROM data",
+                "target": target.to_string_lossy(),
+                "format": "duckdb",
+                "table_name": "sales",
+            }),
+        )
+        .await;
+        assert_eq!(env["ok"], true, "duckdb export failed: {env}");
+        assert_eq!(env["data"]["format"], "duckdb");
+        assert_eq!(env["data"]["rows_exported"], 2_i64);
+        assert!(target.is_file(), "duckdb file should exist");
+    }
+
+    #[tokio::test]
+    async fn tool_export_engine_error_passthrough() {
+        let (_data_dir, export_dir, engine) = export_setup();
+        let target = export_dir.path().join("out.csv");
+        let env = call_export(
+            &engine,
+            serde_json::json!({
+                "sql": "INSERT INTO data VALUES (5, 6)",
+                "target": target.to_string_lossy(),
+            }),
+        )
+        .await;
+        assert_eq!(env["ok"], false, "expected read-only failure, got: {env}");
+        let err = env["error"].as_str().unwrap();
+        assert!(err.contains("read-only"), "error: {err}");
+        assert!(!target.exists(), "failed export must not create the target");
+    }
+
+    #[tokio::test]
+    async fn tool_export_overwrite_flag() {
+        let (_data_dir, export_dir, engine) = export_setup();
+        let target = export_dir.path().join("out.csv");
+        let args = serde_json::json!({
+            "sql": "SELECT * FROM data",
+            "target": target.to_string_lossy(),
+        });
+
+        let env = call_export(&engine, args.clone()).await;
+        assert_eq!(env["ok"], true, "first export failed: {env}");
+
+        // No overwrite: the existing target is protected.
+        let env = call_export(&engine, args.clone()).await;
+        assert_eq!(env["ok"], false, "second export should fail: {env}");
+        let err = env["error"].as_str().unwrap();
+        assert!(err.contains("already exists"), "error: {err}");
+
+        // overwrite=true replaces it.
+        let env = call_export(
+            &engine,
+            serde_json::json!({
+                "sql": "SELECT * FROM data",
+                "target": target.to_string_lossy(),
+                "overwrite": true,
+            }),
+        )
+        .await;
+        assert_eq!(env["ok"], true, "overwrite export failed: {env}");
+        assert!(target.is_file());
+    }
+
+    #[test]
+    fn tools_list_includes_export_data() {
+        let tools = DuckTools::tools();
+        let tool = tools
+            .iter()
+            .find(|t| t.name == "export_data")
+            .expect("tools/list should include export_data");
+
+        let description = tool.description.as_deref().unwrap_or_default();
+        for format in ["csv", "json", "parquet", "duckdb", "markdown"] {
+            assert!(
+                description.contains(format),
+                "description should mention {format}: {description}"
+            );
+        }
+        assert!(description.contains("overwrite"), "description: {description}");
+        assert!(description.contains("DUCKANYTHING_EXPORT_DIR"), "description: {description}");
+
+        let extra = tool
+            .input_schema
+            .extra
+            .as_ref()
+            .expect("input schema should carry properties");
+        let properties = extra["properties"].as_object().unwrap();
+        for property in [
+            "sql",
+            "target",
+            "format",
+            "overwrite",
+            "table_name",
+            "max_rows",
+            "timeout_secs",
+        ] {
+            assert!(
+                properties.contains_key(property),
+                "schema should declare '{property}'"
+            );
+        }
+        let format_enum = properties["format"]["enum"].as_array().unwrap();
+        assert!(format_enum.contains(&serde_json::json!("csv")));
+
+        let required = extra["required"].as_array().unwrap();
+        assert!(required.contains(&serde_json::json!("sql")));
+        assert!(required.contains(&serde_json::json!("target")));
+        assert!(!required.contains(&serde_json::json!("format")));
     }
 }

@@ -60,6 +60,7 @@ impl ServerHandler for DuckServerHandler {
             DuckTools::DescribeTool(t) => t.call_tool(&self.engine).await,
             DuckTools::RunSqlTool(t) => t.call_tool(&self.engine).await,
             DuckTools::ListFilesTool(t) => t.call_tool(&self.engine).await,
+            DuckTools::ExportDataTool(t) => t.call_tool(&self.engine).await,
         };
         Ok(ServerResult::CallToolResult(result))
     }

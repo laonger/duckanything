@@ -2,19 +2,21 @@
 
 ## What this is
 
-`duckanything`: Rust CLI + MCP server that mounts local CSV/JSON/Parquet files as read-only DuckDB views and runs SQL against them. One binary, four subcommands: `serve` (MCP over stdio), `query`, `describe`.
+`duckanything`: Rust CLI + MCP server that mounts local CSV/JSON/Parquet files as read-only DuckDB views and runs SQL against them. One binary, five subcommands: `serve` (MCP over stdio/HTTP), `query`, `describe`, `export`.
 
 ## Commands
 
 ```sh
 cargo build
-cargo test            # 47 unit tests, fast, no external services needed
+cargo test            # unit tests, fast, no external services needed
 cargo run -- query <file> "SELECT ..."          # run one SQL query
 cargo run -- describe <file>                    # print schema
+cargo run -- export <file> "<sql>" <target> [--format csv|json|parquet|duckdb|markdown] [--overwrite] [--table-name NAME] [--max-rows N] [--timeout SECS]
 cargo run -- serve                              # MCP stdio server
 ```
 
 - Query output format: `--format json|table|markdown|csv` (default `table`).
+- Export format is inferred from the target extension when `--format` is omitted (`.db` → duckdb, `.md`/`.markdown` → markdown). Targets are confined to `DUCKANYTHING_EXPORT_DIR` (unset → auto-created `<temp>/duckanything/`).
 - The view name is the file stem: `/tmp/sales.csv` → `FROM sales` (not `FROM sales.csv`).
 - Unsupported extensions are rejected with a clear error listing supported formats.
 
@@ -34,9 +36,16 @@ Hard-earned findings from tracing the SDK source — these are not obvious from 
 - `ServerHandler` impls require `#[async_trait]` (hence the `async-trait` dep).
 - Tool handlers return `CallToolResult`; `handle_call_tool_request` must wrap them in `ServerResult::CallToolResult(...)` (compile error otherwise).
 
+## Export implementation gotchas
+
+- **`Statement::execute` returns 0 for `COPY`.** The affected-row count from `execute` is meaningless for csv/json/parquet exports; we run the COPY statement via `query_row` and read the `Count` column from the COPY result to get `rows_exported` (`src/core/engine.rs::execute_copy`).
+- The markdown channel has no COPY: it reuses `run_query_inner` to materialize the full result, then truncates to `max_rows` (default `Config::max_rows` = 100) itself before rendering a GFM table.
+- `export_query` has three channels: `COPY (...) TO` (csv with HEADER, json as ARRAY, parquet), `ATTACH` + `CREATE OR REPLACE TABLE` for duckdb (`table_name` defaults to `data`, validated as an identifier), and the markdown renderer. `ExportFormat` / `ExportOptions` / `ExportResult` live in `src/core/export.rs`; path policy in `src/core/security.rs::validate_export_path` (`DUCKANYTHING_EXPORT_DIR`, explicit dirs must exist, `overwrite` gate, never replaces a mounted source, parent dir must exist).
+- Every failure after the export is launched (timeout, SQL error, worker panic) removes the partially written target.
+
 ## Layout
 
 - `src/main.rs` — clap entrypoint dispatching subcommands.
-- `src/core/` — DuckDB engine, errors, output formatting, security config. Engine is sync; mount/query don't need tokio.
-- `src/mcp/` — MCP server assembly (`server.rs`) and tool enum (`tools.rs`). Tools convert from `CallToolRequestParams` via `TryFrom` and call into the shared `Engine`.
+- `src/core/` — DuckDB engine, errors, output formatting, security config, export types. `engine.rs::export_query` implements the three export channels (COPY / ATTACH-CTAS / markdown); `export.rs` holds `ExportFormat` (parsing + extension inference), `ExportOptions`, `ExportResult`; `security.rs::validate_export_path` enforces the export-directory whitelist and overwrite rules. Engine is sync; mount/query/export don't need tokio.
+- `src/mcp/` — MCP server assembly (`server.rs`) and tool enum (`tools.rs`, including `export_data`). Tools convert from `CallToolRequestParams` via `TryFrom` and call into the shared `Engine`.
 - Tests use `tempfile` for fixtures; MCP handler tests exercise the engine boundary, not the stdio wire.

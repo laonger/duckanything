@@ -18,6 +18,7 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 rust-mcp-axum = "2.0.0"
 axum = "0.8"
+rusqlite = { version = "0.43.0", features = ["bundled"] }
 
 [dev-dependencies]
 tempfile = "3"

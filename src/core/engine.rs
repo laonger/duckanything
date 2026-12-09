@@ -54,6 +54,8 @@ pub enum FileFormat {
     Csv,
     Json,
     Parquet,
+    /// SQLite database file, materialized into DuckDB tables at mount time.
+    Sqlite,
 }
 
 impl FileFormat {
@@ -63,7 +65,22 @@ impl FileFormat {
             FileFormat::Csv => "read_csv_auto",
             FileFormat::Json => "read_json_auto",
             FileFormat::Parquet => "read_parquet",
+            // SQLite files are materialized at mount time via rusqlite; they
+            // are never read through a DuckDB table function.
+            FileFormat::Sqlite => unreachable!("sqlite is materialized, not read via table fn"),
         }
+    }
+}
+
+#[cfg(test)]
+mod format_tests {
+    use super::*;
+
+    #[test]
+    fn sqlite_variant_exists_and_is_constructible() {
+        let f = FileFormat::Sqlite;
+        assert_eq!(f, FileFormat::Sqlite);
+        assert_ne!(f, FileFormat::Csv);
     }
 }
 

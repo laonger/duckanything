@@ -22,6 +22,9 @@ pub enum DuckAnythingError {
     ReadOnlyViolation(String),
     /// SQL execution failed in DuckDB.
     Sql(String),
+    /// SQLite file could not be opened/read (corrupt, locked, not a database, ...).
+    #[allow(dead_code)] // constructed by the sqlite read layer in a later step
+    Sqlite(String),
     /// Query exceeded the configured timeout.
     Timeout(u64),
     /// Configuration is invalid.
@@ -46,6 +49,7 @@ impl fmt::Display for DuckAnythingError {
                 write!(f, "read-only mode: '{stmt}' is not allowed; only SELECT/WITH/FROM queries")
             }
             DuckAnythingError::Sql(msg) => write!(f, "SQL error: {msg}"),
+            DuckAnythingError::Sqlite(msg) => write!(f, "sqlite error: {msg}"),
             DuckAnythingError::Timeout(secs) => write!(
                 f,
                 "query timed out after {secs}s; the scan was interrupted (partial results are discarded). \
@@ -109,6 +113,10 @@ mod tests {
             (DuckAnythingError::Sql("syntax".into()), "SQL error"),
             (DuckAnythingError::Export("x".into()), "export failed"),
             (DuckAnythingError::UnsupportedFormat("xlsx".into()), "duckdb"),
+            (
+                DuckAnythingError::Sqlite("file is not a database".into()),
+                "sqlite error: file is not a database",
+            ),
         ];
         for (err, fragment) in cases {
             let msg = err.to_string();

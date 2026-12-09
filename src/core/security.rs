@@ -81,6 +81,23 @@ pub fn validate_path(path: &Path, allow_dir: Option<&Path>) -> Result<(), DuckAn
     Ok(())
 }
 
+/// Validates an SQL identifier / view name: non-empty, `[a-z0-9_]+`, and not
+/// starting with an ASCII digit.
+pub fn validate_identifier(name: &str) -> Result<(), DuckAnythingError> {
+    let valid = !name.is_empty()
+        && !name.starts_with(|c: char| c.is_ascii_digit())
+        && name
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_');
+    if valid {
+        Ok(())
+    } else {
+        Err(DuckAnythingError::PathValidation(format!(
+            "identifier '{name}' is not valid (must match [a-z0-9_]+ and not start with a digit)"
+        )))
+    }
+}
+
 /// Layered runtime configuration.
 ///
 /// Precedence: built-in defaults < environment variables < CLI arguments.

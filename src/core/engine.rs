@@ -38,7 +38,7 @@ use duckdb::Connection;
 
 use crate::core::error::DuckAnythingError;
 use crate::core::format::{Cell, QueryResult};
-use crate::core::security::{is_readonly_sql, validate_path, Config};
+use crate::core::security::{is_readonly_sql, validate_identifier, validate_path, Config};
 
 /// How long to wait for a worker thread to unwind after `interrupt()` before
 /// declaring the connection stuck and rebuilding it.
@@ -668,18 +668,7 @@ fn derive_view_name(stem: &str, counter: &mut usize, mounted: &[MountedFile]) ->
 /// (`[a-z0-9_]+`, non-empty, not starting with a digit). Aliases are never
 /// silently cleaned.
 fn validate_alias(alias: &str) -> Result<(), DuckAnythingError> {
-    if alias.is_empty() {
-        return Err(DuckAnythingError::PathValidation(
-            "alias must not be empty".to_string(),
-        ));
-    }
-    if clean_view_name(alias) != alias || alias.starts_with(|c: char| c.is_ascii_digit()) {
-        return Err(DuckAnythingError::PathValidation(format!(
-            "alias '{alias}' is not a valid view name \
-             (must match [a-z0-9_]+ and not start with a digit)"
-        )));
-    }
-    Ok(())
+    validate_identifier(alias)
 }
 
 // ---------------------------------------------------------------------------

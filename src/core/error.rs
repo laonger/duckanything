@@ -26,6 +26,9 @@ pub enum DuckAnythingError {
     Timeout(u64),
     /// Configuration is invalid.
     Config(String),
+    /// Export failed (path validation, ATTACH/CTAS failure, cleanup, ...).
+    #[allow(dead_code)] // constructed by the export implementation in a later step
+    Export(String),
 }
 
 impl fmt::Display for DuckAnythingError {
@@ -34,7 +37,10 @@ impl fmt::Display for DuckAnythingError {
             DuckAnythingError::Io(e) => write!(f, "IO error: {e}"),
             DuckAnythingError::PathValidation(msg) => write!(f, "invalid path: {msg}"),
             DuckAnythingError::UnsupportedFormat(ext) => {
-                write!(f, "unsupported file format: '{ext}' (supported: csv, json, parquet)")
+                write!(
+                    f,
+                    "unsupported file format: '{ext}' (supported: csv, json, parquet, duckdb, markdown)"
+                )
             }
             DuckAnythingError::ReadOnlyViolation(stmt) => {
                 write!(f, "read-only mode: '{stmt}' is not allowed; only SELECT/WITH/FROM queries")
@@ -48,6 +54,7 @@ impl fmt::Display for DuckAnythingError {
                  prefer Parquet over CSV; or add WHERE to reduce scanned rows."
             ),
             DuckAnythingError::Config(msg) => write!(f, "invalid configuration: {msg}"),
+            DuckAnythingError::Export(msg) => write!(f, "export failed: {msg}"),
         }
     }
 }
@@ -100,6 +107,8 @@ mod tests {
                 "invalid configuration",
             ),
             (DuckAnythingError::Sql("syntax".into()), "SQL error"),
+            (DuckAnythingError::Export("x".into()), "export failed"),
+            (DuckAnythingError::UnsupportedFormat("xlsx".into()), "duckdb"),
         ];
         for (err, fragment) in cases {
             let msg = err.to_string();

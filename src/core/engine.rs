@@ -667,8 +667,20 @@ fn derive_view_name(stem: &str, counter: &mut usize, mounted: &[MountedFile]) ->
 /// Validates an explicit alias: it must already be in legal view-name form
 /// (`[a-z0-9_]+`, non-empty, not starting with a digit). Aliases are never
 /// silently cleaned.
+///
+/// Stricter than `validate_identifier`: the alias must equal its
+/// `clean_view_name` form, so leading/trailing/consecutive underscores and
+/// uppercase letters are rejected (historical behavior, kept for backward
+/// compatibility of mount aliases).
 fn validate_alias(alias: &str) -> Result<(), DuckAnythingError> {
-    validate_identifier(alias)
+    validate_identifier(alias)?;
+    if clean_view_name(alias) != alias {
+        return Err(DuckAnythingError::PathValidation(format!(
+            "alias '{alias}' is not a valid view name \
+             (must match [a-z0-9_]+ and not start with a digit)"
+        )));
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -1044,6 +1056,16 @@ mod tests {
         // An alias colliding with an existing view is rejected too.
         let err = engine.mount_file(&f, Some("my_data")).unwrap_err();
         assert!(matches!(err, DuckAnythingError::PathValidation(_)), "{err:?}");
+        // Leading/trailing underscores stay rejected for aliases
+        // (clean_view_name trims them), even though validate_identifier alone
+        // would accept them. Consecutive inner underscores are preserved by
+        // clean_view_name and thus legal.
+        for bad in ["_a", "a_"] {
+            let err = engine.mount_file(&f, Some(bad)).unwrap_err();
+            assert!(matches!(err, DuckAnythingError::PathValidation(_)), "{bad}: {err:?}");
+        }
+        let info = engine.mount_file(&f, Some("a__b")).unwrap();
+        assert_eq!(info.view_name, "a__b");
     }
 
     #[test]

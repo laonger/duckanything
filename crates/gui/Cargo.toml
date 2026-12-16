@@ -1,0 +1,14 @@
+[package]
+name = "duckanything-gui"
+version = "0.1.0"
+edition = "2024"
+description = "DuckAnything GUI — query local data files via DuckDB"
+license = "MIT"
+
+[[bin]]
+name = "DuckAnything"
+path = "src/main.rs"
+
+[dependencies]
+duckanything-core = { path = "../core" }
+gpui-kit = "1.0.0"

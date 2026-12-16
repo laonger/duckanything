@@ -676,6 +676,45 @@ impl Engine {
         self.inner.lock().unwrap().mounted.clone()
     }
 
+    /// Unmounts a previously mounted file by its primary view name.
+    ///
+    /// Drops every queryable view belonging to the mount record (for SQLite
+    /// mounts this is the whole `<prefix>_<table>` group) and removes the
+    /// record so `rebuild` no longer re-mounts it. Unknown view names are an
+    /// error; the file on disk is never touched.
+    pub fn unmount_file(&self, view_name: &str) -> Result<(), DuckAnythingError> {
+        let mut inner = self.inner.lock().unwrap();
+        let pos = {
+            let mounted = &inner.mounted;
+            mounted
+                .iter()
+                .position(|m| m.view_name == view_name)
+        };
+        let pos = pos.ok_or_else(|| {
+            DuckAnythingError::Sql(format!("view '{view_name}' is not mounted"))
+        })?;
+        let record = inner.mounted.remove(pos);
+        let views = record.views.clone();
+        let conn = inner.conn.as_mut().ok_or_else(|| {
+            DuckAnythingError::Sql("engine connection is unavailable".to_string())
+        })?;
+        for view in &views {
+            let quoted = quote_identifier(view);
+            // SQLite mounts are materialized as tables; everything else is a
+            // view. Try the view form first, then the table form.
+            let drop_sql = format!("DROP VIEW IF EXISTS {quoted}");
+            match conn.execute_batch(&drop_sql) {
+                Ok(()) => {}
+                Err(_) => conn
+                    .execute_batch(&format!("DROP TABLE IF EXISTS {quoted}"))
+                    .map_err(|e| DuckAnythingError::Sql(format!(
+                        "failed to drop view '{view}': {e}"
+                    )))?,
+            };
+        }
+        Ok(())
+    }
+
     /// Lists remote object paths matching a glob pattern (`s3://` or
     /// `http(s)://`), via DuckDB's `glob()` table function (httpfs).
     ///
@@ -2998,5 +3037,90 @@ mod tests {
         engine.rebuild().unwrap();
         let result = engine.run_query("SELECT name FROM shop_items").unwrap();
         assert_eq!(result.rows, vec![vec![Cell::Text("apple".into())]]);
+    }
+}
+
+#[cfg(test)]
+mod unmount_tests {
+    use super::*;
+    use tempfile::tempdir;
+    use std::fs;
+
+    fn csv(dir: &tempfile::TempDir, name: &str, body: &str) -> PathBuf {
+        let f = dir.path().join(name);
+        fs::write(&f, body).unwrap();
+        f
+    }
+
+    #[test]
+    fn unmount_removes_view() {
+        let dir = tempdir().unwrap();
+        let f = csv(&dir, "data.csv", "a\n1\n2\n");
+        let engine = Engine::new(&Config::default()).unwrap();
+        engine.mount_file(&f, None).unwrap();
+        assert_eq!(engine.list_views().len(), 1);
+
+        engine.unmount_file("data").unwrap();
+        assert!(engine.list_views().is_empty());
+        assert!(engine.run_query("SELECT * FROM data").is_err());
+    }
+
+    #[test]
+    fn unmount_removes_all_sqlite_derived_views() {
+        let dir = tempdir().unwrap();
+        let f = dir.path().join("shop.sqlite");
+        {
+            let conn = rusqlite::Connection::open(&f).unwrap();
+            conn.execute_batch("CREATE TABLE items (id INTEGER); INSERT INTO items VALUES (1),(2);
+                                CREATE TABLE orders (id INTEGER); INSERT INTO orders VALUES (3);")
+                .unwrap();
+        }
+        let engine = Engine::new(&Config::default()).unwrap();
+        engine.mount_file(&f, None).unwrap();
+        assert!(engine.list_views()[0].views.len() >= 2);
+
+        engine.unmount_file("shop").unwrap();
+        assert!(engine.list_views().is_empty());
+        assert!(engine.run_query("SELECT * FROM shop_items").is_err());
+        assert!(engine.run_query("SELECT * FROM shop_orders").is_err());
+    }
+
+    #[test]
+    fn unmount_unknown_view_errors() {
+        let engine = Engine::new(&Config::default()).unwrap();
+        assert!(engine.unmount_file("nope").is_err());
+    }
+
+    #[test]
+    fn unmount_then_remount_same_alias() {
+        let dir = tempdir().unwrap();
+        let f = csv(&dir, "data.csv", "a\n1\n");
+        let engine = Engine::new(&Config::default()).unwrap();
+        engine.mount_file(&f, Some("mydata".into())).unwrap();
+        engine.unmount_file("mydata").unwrap();
+        engine.mount_file(&f, Some("mydata".into())).unwrap();
+        let views = engine.list_views();
+        assert_eq!(views.len(), 1);
+        assert_eq!(views[0].view_name, "mydata");
+        assert!(engine.run_query("SELECT * FROM mydata").is_ok());
+    }
+
+    #[test]
+    fn unmount_survives_rebuild() {
+        let dir = tempdir().unwrap();
+        let f1 = csv(&dir, "one.csv", "a\n1\n");
+        let f2 = csv(&dir, "two.csv", "b\n2\n");
+        let engine = Engine::new(&Config::default()).unwrap();
+        engine.mount_file(&f1, None).unwrap();
+        engine.mount_file(&f2, None).unwrap();
+        engine.unmount_file("one").unwrap();
+
+        // Force a rebuild (same mechanism as the timeout path).
+        engine.rebuild().unwrap();
+
+        let names: Vec<String> = engine.list_views().iter().map(|v| v.view_name.clone()).collect();
+        assert_eq!(names, vec!["two".to_string()]);
+        assert!(engine.run_query("SELECT * FROM one").is_err());
+        assert!(engine.run_query("SELECT * FROM two").is_ok());
     }
 }

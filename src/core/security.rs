@@ -38,6 +38,16 @@ pub fn is_readonly_sql(sql: &str) -> bool {
     READONLY_PREFIXES.iter().any(|p| upper.starts_with(p))
 }
 
+/// Returns `true` when `path` is a remote URL (`s3://`, `http://`, or
+/// `https://`, matched case-insensitively).
+///
+/// Remote paths bypass [`validate_path`] (no local filesystem access) and are
+/// read through DuckDB's `httpfs` extension.
+pub fn is_remote_path(path: &Path) -> bool {
+    let lower = path.to_string_lossy().to_ascii_lowercase();
+    lower.starts_with("s3://") || lower.starts_with("http://") || lower.starts_with("https://")
+}
+
 /// Validates that `path` exists, is a regular file, and is readable.
 ///
 /// When `allow_dir` is `Some`, the canonicalized path must be inside the
@@ -702,6 +712,28 @@ mod tests {
         // `<export>/./sub/../x.csv` resolves to `<export>/x.csv`.
         let target = export.join(".").join("sub").join("..").join("x.csv");
         validate_export_path(&target, Some(&export), false, &[]).unwrap();
+    }
+
+    #[test]
+    fn remote_paths_are_detected() {
+        for p in [
+            "s3://bucket/data.csv",
+            "http://example.com/data.csv",
+            "https://example.com/data.csv",
+            "S3://bucket/data.csv",
+            "HTTPS://example.com/data.csv",
+        ] {
+            assert!(is_remote_path(Path::new(p)), "{p}");
+        }
+        for p in [
+            "/tmp/s3://data.csv",
+            "data.csv",
+            "./http.csv",
+            "s3:/bucket/data.csv",
+            "",
+        ] {
+            assert!(!is_remote_path(Path::new(p)), "{p}");
+        }
     }
 
     #[test]

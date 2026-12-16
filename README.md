@@ -55,6 +55,27 @@ west   20
 - 文件以**只读**方式挂载，SQL 仅允许 `SELECT` / `WITH` / `FROM`，写入与 DDL 会被拒绝
 - 视图名即文件名去扩展名（`/tmp/sales.csv` → `FROM sales`），挂载多个文件时用各自的名字查询
 
+## 远程文件（S3 / MinIO）
+
+`query` / `describe` / MCP 的 `load_file` 支持直接挂载 `s3://`、`http(s)://` 远程文件（通过 DuckDB 的 httpfs 扩展；首次访问远程路径时 DuckDB 会自动下载并缓存该扩展，需要网络），无需先下载到本地。连接参数通过环境变量配置，全部未设置时行为与纯本地模式完全一致：
+
+```sh
+export DUCKANYTHING_S3_ENDPOINT='127.0.0.1:9000'   # MinIO 地址（host:port）
+export DUCKANYTHING_S3_ACCESS_KEY_ID='minioadmin'
+export DUCKANYTHING_S3_SECRET_ACCESS_KEY='minioadmin'
+export DUCKANYTHING_S3_REGION='us-east-1'          # 默认 us-east-1
+export DUCKANYTHING_S3_USE_SSL='false'             # MinIO 本地通常关闭 TLS
+export DUCKANYTHING_S3_URL_STYLE='path'            # MinIO 需要 path-style（默认）
+
+duckanything query s3://mybucket/data.csv "SELECT region, sum(amount) FROM data GROUP BY region"
+```
+
+说明：
+
+- 视图名取对象键的文件名 stem（`s3://bucket/data.csv` → `FROM data`），`alias` 用法不变
+- httpfs 扩展在**第一次挂载远程路径时才加载**：`INSTALL` 需联网下载一次（DuckDB 校验扩展签名并缓存在 `~/.duckdb/extensions/`），之后 `LOAD` 离线可用；纯本地使用永远不会触发网络请求
+- 远程路径不支持 SQLite 挂载（SQLite 表提取需要本地文件）；导出目标也仍限本地目录
+
 ## 导出查询结果（export）
 
 `export` 子命令把只读 SQL 的结果写出到文件：
@@ -159,7 +180,7 @@ curl -s -X POST http://127.0.0.1:8080/mcp \
 | `load_file` | 挂载本地数据文件（CSV/JSON/Parquet）为只读视图 |
 | `describe` | 查看已挂载视图的列名、DuckDB 类型及每列最多三个样本值 |
 | `run_sql` | 对已挂载视图执行只读 SQL（SELECT/WITH/FROM） |
-| `list_files` | 列出当前已挂载的文件及其视图名 |
+| `list_files` | 无参数：列出当前已挂载的文件及其视图名；传 `path`（如 `s3://bucket/prefix/`，支持 `*` 通配符）：通过 httpfs 列举 S3/MinIO 中匹配的对象路径，`limit` 限制返回条数（默认 1000） |
 | `export_data` | 将只读 SQL 结果导出为 csv/json/parquet/duckdb/markdown 文件 |
 
 `export_data` 参数：

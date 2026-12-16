@@ -274,10 +274,10 @@ impl RunSqlTool {
     }
 }
 
-/// Lists all currently mounted data files and their view names.
+/// Lists mounted views, or the contents of a remote (S3/MinIO) prefix.
 #[mcp_tool(
     name = "list_files",
-    description = "Lists all currently mounted data files and their view names",
+    description = "Lists mounted views; or, when `path` is given, lists object paths matching a remote glob pattern (s3://bucket/prefix/ or with * wildcards) in an S3/MinIO bucket via DuckDB httpfs",
     title = "List Files",
     idempotent_hint = true,
     destructive_hint = false,
@@ -285,27 +285,59 @@ impl RunSqlTool {
     read_only_hint = true
 )]
 #[derive(Debug, ::serde::Deserialize, ::serde::Serialize, JsonSchema)]
-pub struct ListFilesTool {}
+pub struct ListFilesTool {
+    /// Optional remote glob pattern (`s3://bucket/prefix/` or with `*`/`**`
+    /// wildcards). When given, lists matching object paths in the S3/MinIO
+    /// bucket via DuckDB httpfs; a trailing `/` lists the prefix's immediate
+    /// children. When omitted, lists the currently mounted views instead.
+    path: Option<String>,
+    /// Maximum number of paths to return for a remote listing (default 1000).
+    /// Ignored when `path` is omitted.
+    limit: Option<u32>,
+}
 
 impl ListFilesTool {
     pub async fn call_tool(&self, engine: &Arc<Engine>) -> CallToolResult {
+        let path = self.path.clone();
+        let limit = self.limit.unwrap_or(1000) as usize;
         let engine = Arc::clone(engine);
-        tokio::task::spawn_blocking(move || {
-            tracing::debug!(tool = "list_files", "call_tool");
-            let views = engine.list_views();
-            let data = views
-                .iter()
-                .map(|m| {
-                    serde_json::json!({
-                        "view_name": m.view_name,
-                        "views": m.views,
-                        "file_path": m.file_path.to_string_lossy(),
-                        "format": format_str(&m.format),
+        tokio::task::spawn_blocking(move || match path {
+            Some(pattern) => {
+                tracing::debug!(tool = "list_files", pattern = %pattern, "call_tool");
+                match engine.list_remote_files(&pattern, limit) {
+                    Ok(paths) => {
+                        let metadata = serde_json::json!({
+                            "count": paths.len(),
+                            "truncated": paths.len() >= limit,
+                        });
+                        envelope_ok(
+                            serde_json::json!({ "path": pattern, "files": paths }),
+                            metadata,
+                        )
+                    }
+                    Err(err) => {
+                        tracing::warn!(tool = "list_files", error = %err, "call_tool failed");
+                        envelope_err(&err)
+                    }
+                }
+            }
+            None => {
+                tracing::debug!(tool = "list_files", "call_tool");
+                let views = engine.list_views();
+                let data = views
+                    .iter()
+                    .map(|m| {
+                        serde_json::json!({
+                            "view_name": m.view_name,
+                            "views": m.views,
+                            "file_path": m.file_path.to_string_lossy(),
+                            "format": format_str(&m.format),
+                        })
                     })
-                })
-                .collect::<Vec<_>>();
-            let metadata = serde_json::json!({ "count": data.len() });
-            envelope_ok(serde_json::Value::Array(data), metadata)
+                    .collect::<Vec<_>>();
+                let metadata = serde_json::json!({ "count": data.len() });
+                envelope_ok(serde_json::Value::Array(data), metadata)
+            }
         })
         .await
         .unwrap_or_else(|join_err| envelope_err_msg(format!("tool execution panicked: {join_err}")))
@@ -724,7 +756,12 @@ mod tests {
         assert_eq!(env["data"][0]["name"], "alice");
 
         // list_files reports the full view list.
-        let list = ListFilesTool {}.call_tool(&engine).await;
+        let list = ListFilesTool {
+            path: None,
+            limit: None,
+        }
+        .call_tool(&engine)
+        .await;
         let env = envelope(&list);
         assert_eq!(env["ok"], true, "list_files failed: {env}");
         let entry = &env["data"].as_array().unwrap()[0];
@@ -791,6 +828,35 @@ mod tests {
         let env = envelope(&result);
         assert_eq!(env["ok"], true, "run_sql failed: {env}");
         assert_eq!(env["data"][0]["1"], 1_i64);
+    }
+
+    #[tokio::test]
+    async fn list_files_remote_rejects_local_path() {
+        let engine = Arc::new(Engine::new(&Config::default()).unwrap());
+        let list = ListFilesTool {
+            path: Some("/tmp/some/dir/".to_string()),
+            limit: None,
+        }
+        .call_tool(&engine)
+        .await;
+        let env = envelope(&list);
+        assert_eq!(env["ok"], false, "local path must be rejected: {env}");
+        assert!(env["error"].as_str().unwrap().contains("not a remote path"));
+    }
+
+    #[tokio::test]
+    async fn list_files_remote_parses_optional_limit() {
+        let engine = Arc::new(Engine::new(&Config::default()).unwrap());
+        let tool: DuckTools = DuckTools::try_from(call_params(
+            "list_files",
+            serde_json::json!({ "path": "s3://bucket/data/", "limit": 5 }),
+        ))
+        .expect("list_files arguments should parse");
+        let DuckTools::ListFilesTool(tool) = tool else {
+            panic!("expected the list_files variant");
+        };
+        assert_eq!(tool.path.as_deref(), Some("s3://bucket/data/"));
+        assert_eq!(tool.limit, Some(5));
     }
 
     #[tokio::test]

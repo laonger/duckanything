@@ -170,7 +170,7 @@ main.rs → mcp/server.rs → mcp/tools.rs → core/engine.rs
 - ❌ HTTP/SSE transport（只做 stdio）
 - ❌ 写操作（INSERT/CREATE TABLE/UPDATE/DELETE 全拒绝）
 - ❌ 多文件 JOIN 之外的复杂会话管理（同一进程内多视图 JOIN 天然支持，无需额外设计）
-- ❌ 远程文件（http/s3 路径）——DuckDB 本身支持，但第一版只允许本地路径，减少安全审查面
+- ✅ 远程文件（`s3://` / `http(s)://` 路径）——通过惰性加载 DuckDB httpfs 扩展实现：仅在首次挂载远程路径时 `INSTALL/LOAD httpfs`（首次需联网下载，带签名校验，之后走本地缓存），纯本地模式永不触碰网络；S3 连接参数（endpoint、密钥、region 等）经 `DUCKANYTHING_S3_*` 环境变量配置，未设置时行为不变。远程路径不支持 SQLite 挂载与导出目标
 - ❌ 持久化 / db 文件 ATTACH
 - ❌ Excel 格式（需要动态加载扩展，二进制体积和兼容性问题多，后续加）
 - ❌ 认证、多租户

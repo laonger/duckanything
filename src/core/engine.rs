@@ -40,8 +40,10 @@ use duckdb::arrow::datatypes::{DataType, TimeUnit};
 use crate::core::error::DuckAnythingError;
 use crate::core::export::{ExportFormat, ExportOptions, ExportResult};
 use crate::core::format::{Cell, QueryResult, cell_to_string};
+use crate::core::s3::S3Config;
 use crate::core::security::{
-    Config, is_readonly_sql, validate_export_path, validate_identifier, validate_path,
+    Config, is_readonly_sql, is_remote_path, validate_export_path, validate_identifier,
+    validate_path,
 };
 use crate::core::sqlite::{SqliteReader, SqliteTableData, assign_view_names};
 
@@ -137,6 +139,9 @@ struct EngineInner {
     mounted: Vec<MountedFile>,
     /// Incrementing counter for `view_<N>` fallback names.
     view_counter: usize,
+    /// Whether the `httpfs` extension has been loaded on the current
+    /// connection (set on the first remote mount; reset by `rebuild`).
+    httpfs_loaded: bool,
 }
 
 /// DuckDB-backed query engine.
@@ -155,12 +160,18 @@ pub struct Engine {
     /// Directory exports are restricted to (`None` = engine default, resolved
     /// by `validate_export_path`).
     export_dir: Option<PathBuf>,
+    /// S3/httpfs settings applied to the connection (empty = local-only).
+    s3: S3Config,
 }
 
 impl Engine {
     /// Opens an in-memory DuckDB connection with the given configuration.
     pub fn new(config: &Config) -> Result<Self, DuckAnythingError> {
+        let s3 = S3Config::from_env()?;
         let conn = Connection::open_in_memory()?;
+        // S3 settings are applied lazily together with `LOAD httpfs` on the
+        // first remote mount: the `s3_*` settings only exist once httpfs is
+        // loaded, and a local-only engine must never touch the network.
         let interrupt = conn.interrupt_handle();
         Ok(Self {
             inner: Mutex::new(EngineInner {
@@ -168,11 +179,13 @@ impl Engine {
                 interrupt,
                 mounted: Vec::new(),
                 view_counter: 0,
+                httpfs_loaded: false,
             }),
             timeout_secs: config.timeout_secs,
             max_rows: config.max_rows,
             allow_dir: config.allow_dir.clone(),
             export_dir: config.export_dir.clone(),
+            s3,
         })
     }
 
@@ -211,7 +224,10 @@ impl Engine {
         path: &Path,
         alias: Option<&str>,
     ) -> Result<MountInfo, DuckAnythingError> {
-        validate_path(path, self.allow_dir.as_deref())?;
+        let remote = is_remote_path(path);
+        if !remote {
+            validate_path(path, self.allow_dir.as_deref())?;
+        }
         let ext = path
             .extension()
             .and_then(|e| e.to_str())
@@ -221,6 +237,12 @@ impl Engine {
             "csv" => FileFormat::Csv,
             "json" => FileFormat::Json,
             "parquet" => FileFormat::Parquet,
+            "sqlite" | "sqlite3" if remote => {
+                return Err(DuckAnythingError::PathValidation(format!(
+                    "'{}' is a remote path; SQLite files must be local",
+                    path.display()
+                )));
+            }
             "sqlite" | "sqlite3" => FileFormat::Sqlite,
             other => return Err(DuckAnythingError::UnsupportedFormat(other.to_string())),
         };
@@ -245,6 +267,7 @@ impl Engine {
                     interrupt: _,
                     mounted,
                     view_counter,
+                    httpfs_loaded: _,
                 } = &mut *guard;
                 derive_view_name(stem, view_counter, mounted)
             }
@@ -253,6 +276,18 @@ impl Engine {
         // View names are restricted to [a-z0-9_] so double-quoting is safe and
         // sidesteps DuckDB reserved words entirely (e.g. a `select.csv` file
         // mounts as view `select`).
+        if remote && !guard.httpfs_loaded {
+            // First remote mount: load httpfs (downloads the signed extension
+            // once, cached afterwards) and apply the S3 settings — the `s3_*`
+            // settings only exist once httpfs is loaded.
+            let conn = guard
+                .conn
+                .as_ref()
+                .ok_or_else(|| DuckAnythingError::Sql("engine connection is busy".to_string()))?;
+            crate::core::s3::ensure_httpfs(conn)?;
+            self.s3.apply(conn)?;
+            guard.httpfs_loaded = true;
+        }
         let conn = guard
             .conn
             .as_ref()
@@ -641,6 +676,66 @@ impl Engine {
         self.inner.lock().unwrap().mounted.clone()
     }
 
+    /// Lists remote object paths matching a glob pattern (`s3://` or
+    /// `http(s)://`), via DuckDB's `glob()` table function (httpfs).
+    ///
+    /// A pattern ending in `/` lists the immediate children of that prefix;
+    /// otherwise the pattern is used as-is (`*` / `**` wildcards allowed).
+    /// The result is capped at `limit` paths. Loads httpfs lazily on first
+    /// use, exactly like remote mounts.
+    pub fn list_remote_files(
+        &self,
+        pattern: &str,
+        limit: usize,
+    ) -> Result<Vec<String>, DuckAnythingError> {
+        if !is_remote_path(Path::new(pattern)) {
+            return Err(DuckAnythingError::PathValidation(format!(
+                "'{pattern}' is not a remote path; list_remote_files supports \
+                 s3:// and http(s):// patterns only"
+            )));
+        }
+        self.ensure_remote_ready()?;
+        let glob_pattern = if pattern.ends_with('/') {
+            format!("{pattern}*")
+        } else {
+            pattern.to_string()
+        };
+        let sql = format!(
+            "SELECT \"file\" FROM glob({}) LIMIT {}",
+            sql_string_literal(&glob_pattern),
+            limit
+        );
+        let result = self.run_query_inner(&sql, self.timeout_secs)?;
+        Ok(result
+            .rows
+            .into_iter()
+            .filter_map(|row| match row.into_iter().next() {
+                Some(Cell::Text(s)) => Some(s),
+                _ => None,
+            })
+            .collect())
+    }
+
+    /// Loads the httpfs extension and applies S3 settings on the current
+    /// connection if not done yet (no-op afterwards). Shared by remote mounts
+    /// and remote listings so both stay lazily initialized.
+    fn ensure_remote_ready(&self) -> Result<(), DuckAnythingError> {
+        let mut guard = self.inner.lock().unwrap();
+        if guard.httpfs_loaded {
+            return Ok(());
+        }
+        {
+            let conn = guard
+                .conn
+                .as_ref()
+                .ok_or_else(|| DuckAnythingError::Sql("engine connection is busy".to_string()))?;
+            crate::core::s3::ensure_httpfs(conn)?;
+            self.s3.apply(conn)?;
+        }
+        guard.httpfs_loaded = true;
+        Ok(())
+    }
+
     /// Discards the current connection and re-creates it with all mounted
     /// views re-mounted. Called when a timed-out query leaves the connection
     /// in an unrecoverable state.
@@ -655,6 +750,21 @@ impl Engine {
         };
         let interrupt = new_conn.interrupt_handle();
         let mounted = guard.mounted.clone();
+        // Re-load httpfs only when the previous connection actually had it
+        // (or a remote mount is pending): INSTALL/LOAD must not touch the
+        // network for a local-only engine.
+        let needs_httpfs =
+            guard.httpfs_loaded || mounted.iter().any(|m| is_remote_path(&m.file_path));
+        if needs_httpfs {
+            if let Err(e) = crate::core::s3::ensure_httpfs(&new_conn) {
+                tracing::warn!(error = %e, "rebuild failed: cannot load httpfs");
+                return Err(e);
+            }
+            if let Err(e) = self.s3.apply(&new_conn) {
+                tracing::warn!(error = %e, "rebuild failed: cannot apply S3 settings");
+                return Err(e);
+            }
+        }
         for m in &mounted {
             let result = match m.format {
                 FileFormat::Sqlite => {
@@ -679,6 +789,7 @@ impl Engine {
         }
         guard.conn = Some(new_conn);
         guard.interrupt = interrupt;
+        guard.httpfs_loaded = needs_httpfs;
         tracing::info!(views = mounted.len(), "engine connection rebuilt");
         Ok(())
     }
@@ -1296,7 +1407,7 @@ fn rest_is_empty_or_comment(rest: &[u8]) -> bool {
 // ---------------------------------------------------------------------------
 
 /// Wraps `s` in single quotes, doubling embedded quotes (SQL string literal).
-fn sql_string_literal(s: &str) -> String {
+pub(crate) fn sql_string_literal(s: &str) -> String {
     format!("'{}'", s.replace('\'', "''"))
 }
 
@@ -2811,6 +2922,65 @@ mod tests {
 
         let after = fs::read(&path).unwrap();
         assert_eq!(before, after, "source file must not be modified");
+    }
+
+    #[test]
+    fn mount_remote_sqlite_rejected() {
+        let engine = Engine::new(&Config::default()).unwrap();
+        let err = engine
+            .mount_file(Path::new("s3://bucket/shop.sqlite"), None)
+            .unwrap_err();
+        assert!(matches!(err, DuckAnythingError::PathValidation(_)), "{err:?}");
+        assert!(err.to_string().contains("local"), "{err}");
+    }
+
+    #[test]
+    fn list_remote_files_rejects_local_path() {
+        let engine = Engine::new(&Config::default()).unwrap();
+        let err = engine.list_remote_files("/tmp/some/dir/", 10).unwrap_err();
+        assert!(matches!(err, DuckAnythingError::PathValidation(_)), "{err:?}");
+        assert!(err.to_string().contains("not a remote path"), "{err}");
+    }
+
+    #[test]
+    fn list_remote_files_rejects_relative_path() {
+        let engine = Engine::new(&Config::default()).unwrap();
+        let err = engine.list_remote_files("data/*.csv", 10).unwrap_err();
+        assert!(matches!(err, DuckAnythingError::PathValidation(_)), "{err:?}");
+    }
+
+    /// Network-gated: downloads the httpfs extension on first run.
+    #[test]
+    #[ignore = "requires network access"]
+    fn list_remote_files_https_glob() {
+        let engine = Engine::new(&Config::default()).unwrap();
+        let files = engine
+            .list_remote_files(
+                "https://raw.githubusercontent.com/plotly/datasets/master/2011_february_aa_flight_paths.csv",
+                10,
+            )
+            .unwrap();
+        assert_eq!(files.len(), 1, "{files:?}");
+        assert!(files[0].ends_with("2011_february_aa_flight_paths.csv"));
+    }
+
+    /// E2E against a live S3/MinIO endpoint. Gated on env:
+    /// - `DUCKANYTHING_TEST_S3_PATTERN` — glob pattern to list (required)
+    /// - `DUCKANYTHING_S3_*` — endpoint/credentials read by `Engine::new`
+    #[test]
+    #[ignore = "requires a live S3 endpoint via DUCKANYTHING_S3_* env"]
+    fn list_remote_files_live_s3_e2e() {
+        let pattern = match std::env::var("DUCKANYTHING_TEST_S3_PATTERN") {
+            Ok(p) if !p.is_empty() => p,
+            _ => return, // not configured — skip silently
+        };
+        let engine = Engine::new(&Config::default()).unwrap();
+        let files = engine.list_remote_files(&pattern, 50).unwrap();
+        println!("glob({pattern}) → {} paths", files.len());
+        for f in files.iter().take(10) {
+            println!("  {f}");
+        }
+        assert!(!files.is_empty(), "expected at least one match");
     }
 
     #[test]

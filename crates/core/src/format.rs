@@ -11,7 +11,7 @@
 
 #![allow(dead_code)]
 
-use crate::core::error::{DuckAnythingError, RowLimitExceeded};
+use crate::error::{DuckAnythingError, RowLimitExceeded};
 
 /// Neutral row value representation (engine layer converts Arrow/DuckDB
 /// values into this).

@@ -10,7 +10,7 @@ use std::env;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
-use crate::core::error::DuckAnythingError;
+use crate::error::DuckAnythingError;
 
 /// Environment variable names for layered configuration.
 pub const ENV_MAX_ROWS: &str = "DUCKANYTHING_MAX_ROWS";

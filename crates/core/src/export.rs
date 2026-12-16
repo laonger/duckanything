@@ -9,7 +9,7 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::core::error::DuckAnythingError;
+use crate::error::DuckAnythingError;
 
 /// Target format for an export.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -97,7 +97,7 @@ pub struct ExportOptions {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::security::validate_identifier;
+    use crate::security::validate_identifier;
 
     #[test]
     fn parse_accepts_all_formats_case_insensitively() {

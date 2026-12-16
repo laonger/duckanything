@@ -37,15 +37,15 @@ use duckdb::arrow::array::types::{
 use duckdb::arrow::array::{Array, GenericListArray, OffsetSizeTrait};
 use duckdb::arrow::datatypes::{DataType, TimeUnit};
 
-use crate::core::error::DuckAnythingError;
-use crate::core::export::{ExportFormat, ExportOptions, ExportResult};
-use crate::core::format::{Cell, QueryResult, cell_to_string};
-use crate::core::s3::S3Config;
-use crate::core::security::{
+use crate::error::DuckAnythingError;
+use crate::export::{ExportFormat, ExportOptions, ExportResult};
+use crate::format::{Cell, QueryResult, cell_to_string};
+use crate::s3::S3Config;
+use crate::security::{
     Config, is_readonly_sql, is_remote_path, validate_export_path, validate_identifier,
     validate_path,
 };
-use crate::core::sqlite::{SqliteReader, SqliteTableData, assign_view_names};
+use crate::sqlite::{SqliteReader, SqliteTableData, assign_view_names};
 
 /// How long to wait for a worker thread to unwind after `interrupt()` before
 /// declaring the connection stuck and rebuilding it.
@@ -284,7 +284,7 @@ impl Engine {
                 .conn
                 .as_ref()
                 .ok_or_else(|| DuckAnythingError::Sql("engine connection is busy".to_string()))?;
-            crate::core::s3::ensure_httpfs(conn)?;
+            crate::s3::ensure_httpfs(conn)?;
             self.s3.apply(conn)?;
             guard.httpfs_loaded = true;
         }
@@ -729,7 +729,7 @@ impl Engine {
                 .conn
                 .as_ref()
                 .ok_or_else(|| DuckAnythingError::Sql("engine connection is busy".to_string()))?;
-            crate::core::s3::ensure_httpfs(conn)?;
+            crate::s3::ensure_httpfs(conn)?;
             self.s3.apply(conn)?;
         }
         guard.httpfs_loaded = true;
@@ -756,7 +756,7 @@ impl Engine {
         let needs_httpfs =
             guard.httpfs_loaded || mounted.iter().any(|m| is_remote_path(&m.file_path));
         if needs_httpfs {
-            if let Err(e) = crate::core::s3::ensure_httpfs(&new_conn) {
+            if let Err(e) = crate::s3::ensure_httpfs(&new_conn) {
                 tracing::warn!(error = %e, "rebuild failed: cannot load httpfs");
                 return Err(e);
             }
@@ -1286,7 +1286,7 @@ fn to_duckdb_value(v: &rusqlite::types::Value, column_type: &str) -> duckdb::typ
         (SV::Text(s), _) => duckdb::types::Value::Text(s.clone()),
         (SV::Integer(i), _) => duckdb::types::Value::Text(i.to_string()),
         (SV::Real(r), _) => duckdb::types::Value::Text(r.to_string()),
-        (SV::Blob(b), _) => duckdb::types::Value::Text(crate::core::format::to_hex(b)),
+        (SV::Blob(b), _) => duckdb::types::Value::Text(crate::format::to_hex(b)),
     }
 }
 

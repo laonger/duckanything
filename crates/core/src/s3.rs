@@ -12,8 +12,8 @@ use std::env;
 
 use duckdb::Connection;
 
-use crate::core::engine::sql_string_literal;
-use crate::core::error::DuckAnythingError;
+use crate::engine::sql_string_literal;
+use crate::error::DuckAnythingError;
 
 pub const ENV_S3_ENDPOINT: &str = "DUCKANYTHING_S3_ENDPOINT";
 pub const ENV_S3_ACCESS_KEY_ID: &str = "DUCKANYTHING_S3_ACCESS_KEY_ID";

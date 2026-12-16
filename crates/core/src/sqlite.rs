@@ -13,7 +13,7 @@ use std::path::Path;
 use rusqlite::OpenFlags;
 use rusqlite::types::Value as SqliteValue;
 
-use crate::core::error::DuckAnythingError;
+use crate::error::DuckAnythingError;
 
 /// Read-only handle over one SQLite file.
 #[derive(Debug)]

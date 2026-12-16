@@ -189,6 +189,41 @@ impl Engine {
         })
     }
 
+    /// Opens an in-memory DuckDB connection with an explicit S3/httpfs
+    /// configuration instead of reading the `DUCKANYTHING_S3_*` environment
+    /// variables.
+    ///
+    /// `None` clears the remote configuration entirely (local-only engine,
+    /// environment ignored). The settings are applied lazily together with
+    /// `LOAD httpfs` on the first remote mount, exactly like `new`.
+    pub fn new_with_s3(
+        config: &Config,
+        s3: Option<S3Config>,
+    ) -> Result<Self, DuckAnythingError> {
+        let s3 = s3.unwrap_or_default();
+        let conn = Connection::open_in_memory()?;
+        let interrupt = conn.interrupt_handle();
+        Ok(Self {
+            inner: Mutex::new(EngineInner {
+                conn: Some(conn),
+                interrupt,
+                mounted: Vec::new(),
+                view_counter: 0,
+                httpfs_loaded: false,
+            }),
+            timeout_secs: config.timeout_secs,
+            max_rows: config.max_rows,
+            allow_dir: config.allow_dir.clone(),
+            export_dir: config.export_dir.clone(),
+            s3,
+        })
+    }
+
+    /// The effective S3/httpfs configuration of this engine (empty = local-only).
+    pub fn s3_config(&self) -> &S3Config {
+        &self.s3
+    }
+
     /// Mounts a data file as a read-only view.
     ///
     /// `alias` (when given) must already be a legal view name
@@ -3122,5 +3157,66 @@ mod unmount_tests {
         assert_eq!(names, vec!["two".to_string()]);
         assert!(engine.run_query("SELECT * FROM one").is_err());
         assert!(engine.run_query("SELECT * FROM two").is_ok());
+    }
+}
+
+#[cfg(test)]
+mod new_with_s3_tests {
+    use super::*;
+    use tempfile::tempdir;
+    use std::fs;
+
+    #[test]
+    fn new_with_s3_none_mounts_local() {
+        let dir = tempdir().unwrap();
+        let f = dir.path().join("data.csv");
+        fs::write(&f, "a\n1\n").unwrap();
+        let engine = Engine::new_with_s3(&Config::default(), None).unwrap();
+        engine.mount_file(&f, None).unwrap();
+        assert!(engine.run_query("SELECT * FROM data").is_ok());
+    }
+
+    #[test]
+    fn new_with_s3_none_overrides_env() {
+        // Env vars must be ignored when an explicit config is given (None =
+        // "clear remote configuration").
+        let saved = std::env::var("DUCKANYTHING_S3_ENDPOINT").ok();
+        // SAFETY: test-only, single-threaded mutation of the process env.
+        unsafe { std::env::set_var("DUCKANYTHING_S3_ENDPOINT", "127.0.0.1:9000") };
+        let engine = Engine::new_with_s3(&Config::default(), None);
+        match saved {
+            Some(v) => unsafe { std::env::set_var("DUCKANYTHING_S3_ENDPOINT", v) },
+            None => unsafe { std::env::remove_var("DUCKANYTHING_S3_ENDPOINT") },
+        }
+        assert!(engine.is_ok());
+        assert_eq!(engine.unwrap().s3_config().endpoint, None);
+    }
+
+    #[test]
+    fn new_with_s3_some_config_stored() {
+        let cfg = S3Config {
+            endpoint: Some("127.0.0.1:9000".into()),
+            access_key_id: Some("ak".into()),
+            secret_access_key: Some("sk".into()),
+            region: None,
+            use_ssl: Some(false),
+            url_style: Some("path".into()),
+        };
+        let engine = Engine::new_with_s3(&Config::default(), Some(cfg.clone())).unwrap();
+        assert_eq!(engine.s3_config(), &cfg);
+    }
+
+    #[test]
+    fn new_with_s3_some_config_still_mounts_local() {
+        let dir = tempdir().unwrap();
+        let f = dir.path().join("data.csv");
+        fs::write(&f, "a\n1\n").unwrap();
+        let cfg = S3Config {
+            endpoint: Some("127.0.0.1:9000".into()),
+            ..S3Config::default()
+        };
+        let engine = Engine::new_with_s3(&Config::default(), Some(cfg)).unwrap();
+        engine.mount_file(&f, None).unwrap();
+        assert!(engine.run_query("SELECT * FROM data").is_ok());
     }
 }

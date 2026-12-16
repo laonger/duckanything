@@ -30,10 +30,10 @@ use rust_mcp_sdk::macros::{JsonSchema, mcp_tool};
 use rust_mcp_sdk::schema::{CallToolResult, TextContent};
 use rust_mcp_sdk::tool_box;
 
-use crate::core::engine::{Engine, FileFormat};
-use crate::core::error::DuckAnythingError;
-use crate::core::export::{ExportFormat, ExportOptions};
-use crate::core::format::{Cell, Format, format_result};
+use duckanything_core::engine::{Engine, FileFormat};
+use duckanything_core::error::DuckAnythingError;
+use duckanything_core::export::{ExportFormat, ExportOptions};
+use duckanything_core::format::{Cell, Format, format_result};
 
 /// Default row limit for `run_sql` when the caller does not pass `max_rows`.
 /// Mirrors `Config::default().max_rows` (the tool layer has no config access).
@@ -554,7 +554,7 @@ fn format_str(format: &FileFormat) -> &'static str {
 /// integers with |n| >= 2^53 become strings, floats become strings, blobs
 /// become lowercase hex, and lists/structs recurse.
 ///
-/// Note: `crate::core::format` has an identical private helper; it is not
+/// Note: `duckanything_core::format` has an identical private helper; it is not
 /// exported, so this module keeps its own copy.
 fn cell_to_json(cell: &Cell) -> serde_json::Value {
     match cell {
@@ -603,7 +603,7 @@ fn to_hex(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::security::Config;
+    use duckanything_core::security::Config;
     use std::fs;
     use tempfile::tempdir;
 

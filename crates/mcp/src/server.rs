@@ -14,10 +14,10 @@ use rust_mcp_sdk::{
     McpServer, RequestContext, ServerDetails, StdioTransport, ToMcpServerHandler, TransportOptions,
 };
 
-use crate::core::engine::Engine;
-use crate::core::error::DuckAnythingError;
-use crate::core::security::Config;
-use crate::mcp::tools::DuckTools;
+use duckanything_core::engine::Engine;
+use duckanything_core::error::DuckAnythingError;
+use duckanything_core::security::Config;
+use crate::tools::DuckTools;
 
 /// Handler bridging MCP requests to the shared [`Engine`].
 pub struct DuckServerHandler {
@@ -120,7 +120,7 @@ pub async fn run_server(config: &Config) -> Result<(), DuckAnythingError> {
 /// Uses the SDK's BYO-server assembly (`mcp_routes` + `McpHttpHandler`) instead
 /// of the turnkey `create_axum_server`, because the turnkey path exposes no
 /// middleware hook — we need one to auto-fill the SEP-2243 headers
-/// ([`crate::mcp::http_compat::MethodHeaderInjector`]). `enable_json_response`
+/// ([`crate::http_compat::MethodHeaderInjector`]). `enable_json_response`
 /// makes `POST /mcp` answer with plain JSON instead of an SSE stream.
 pub async fn run_http_server(
     config: &Config,
@@ -161,7 +161,7 @@ pub async fn run_http_server(
     if let Some(dns) = resolve_dns_middleware(&mut DnsRebindingOptions::default(), host, port) {
         middlewares.push(Arc::new(dns));
     }
-    middlewares.push(Arc::new(crate::mcp::http_compat::MethodHeaderInjector));
+    middlewares.push(Arc::new(crate::http_compat::MethodHeaderInjector));
 
     // No auth provider. The SDK `auth` feature is enabled transitively via
     // rust-mcp-axum's dependency, so the 3-arg `new` is the one that exists.
@@ -189,7 +189,7 @@ pub async fn run_http_server(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::format::Format;
+    use duckanything_core::format::Format;
 
     /// End-to-end smoke (MCP boundary excluded): mount CSV -> run_query -> json.
     #[tokio::test]
@@ -211,7 +211,7 @@ mod tests {
             vec!["region".to_string(), "amount".to_string()]
         );
         let mut result = result;
-        let json = crate::core::format::format_result(&mut result, Format::Json, 100).unwrap();
+        let json = duckanything_core::format::format_result(&mut result, Format::Json, 100).unwrap();
         let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
         assert_eq!(parsed[0]["region"], "east");
         assert_eq!(parsed[1]["amount"], 20);

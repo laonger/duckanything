@@ -1,0 +1,21 @@
+[package]
+name = "duckanything-mcp"
+version = "0.1.0"
+edition = "2024"
+description = "MCP server layer for DuckAnything (stdio and HTTP transports)"
+license = "MIT"
+
+[dependencies]
+duckanything-core = { path = "../core" }
+rust-mcp-sdk = { version = "2.0", default-features = false, features = ["server", "stdio", "macros"] }
+rust-mcp-axum = "2.0.0"
+rusqlite = { version = "0.43.0", features = ["bundled"] }
+axum = "0.8"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "io-std", "time", "sync", "net"] }
+async-trait = "0.1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tracing = "0.1"
+
+[dev-dependencies]
+tempfile = "3"

@@ -1,20 +1,18 @@
 mod cli;
-mod core;
-mod mcp;
 
 use std::path::Path;
 use std::sync::Arc;
 
 use clap::Parser as _;
 
-use core::error::DuckAnythingError;
-use core::export::{ExportFormat, ExportOptions, ExportResult};
-use core::format::Format as OutFormat;
-use core::security::Config;
-use core::{engine::Engine, format};
+use duckanything_core::error::DuckAnythingError;
+use duckanything_core::export::{ExportFormat, ExportOptions, ExportResult};
+use duckanything_core::format::Format as OutFormat;
+use duckanything_core::security::Config;
+use duckanything_core::{engine::Engine, format};
 
 fn main() {
-    core::logging::init();
+    duckanything_core::logging::init();
     let cli = cli::Cli::parse();
     let exit_code = match cli.command {
         cli::Command::Serve {
@@ -65,9 +63,9 @@ fn cmd_serve(http: bool, host: &str, port: u16) -> i32 {
         Err(e) => return fail(&DuckAnythingError::Io(std::io::Error::other(e))),
     };
     let result = if http {
-        runtime.block_on(mcp::server::run_http_server(&config, host, port))
+        runtime.block_on(duckanything_mcp::server::run_http_server(&config, host, port))
     } else {
-        runtime.block_on(mcp::server::run_server(&config))
+        runtime.block_on(duckanything_mcp::server::run_server(&config))
     };
     match result {
         Ok(()) => 0,

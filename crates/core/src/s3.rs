@@ -122,10 +122,13 @@ impl S3Config {
         })
     }
 
-    /// DuckDB `SET` statements for this configuration.
+    /// The DuckDB `CREATE OR REPLACE SECRET` statement for this configuration.
     ///
+    /// DuckDB 1.1 removed the legacy `SET s3_*` connection settings: they are
+    /// accepted but silently ignored (`current_setting('s3_access_key_id')`
+    /// returns NULL), so credentials must be registered as a named SECRET.
     /// Nothing is emitted when no variable is set. Otherwise every effective
-    /// value is set, falling back to the documented defaults for variables
+    /// value is included, falling back to the documented defaults for fields
     /// that were omitted, so e.g. setting only the endpoint still selects
     /// path-style access for MinIO. The endpoint is normalized via
     /// [`Self::normalized_endpoint`] before being handed to DuckDB.
@@ -133,36 +136,29 @@ impl S3Config {
         if !self.is_configured() {
             return Vec::new();
         }
-        let mut stmts = Vec::new();
-        if let Some(v) = self.normalized_endpoint() {
-            stmts.push(format!("SET s3_endpoint = {}", sql_string_literal(&v)));
-        }
+        let mut params = vec!["TYPE S3".to_string()];
         if let Some(v) = &self.access_key_id {
-            stmts.push(format!("SET s3_access_key_id = {}", sql_string_literal(v)));
+            params.push(format!("KEY_ID {}", sql_string_literal(v)));
         }
         if let Some(v) = &self.secret_access_key {
-            stmts.push(format!(
-                "SET s3_secret_access_key = {}",
-                sql_string_literal(v)
-            ));
+            params.push(format!("SECRET {}", sql_string_literal(v)));
         }
-        stmts.push(format!(
-            "SET s3_region = {}",
+        params.push(format!(
+            "REGION {}",
             sql_string_literal(self.region_or_default())
         ));
-        stmts.push(format!(
-            "SET s3_use_ssl = {}",
-            if self.use_ssl_or_default() {
-                "true"
-            } else {
-                "false"
-            }
-        ));
-        stmts.push(format!(
-            "SET s3_url_style = {}",
+        if let Some(v) = self.normalized_endpoint() {
+            params.push(format!("ENDPOINT {}", sql_string_literal(&v)));
+        }
+        params.push(format!("USE_SSL {}", self.use_ssl_or_default()));
+        params.push(format!(
+            "URL_STYLE {}",
             sql_string_literal(self.url_style_or_default())
         ));
-        stmts
+        vec![format!(
+            "CREATE OR REPLACE SECRET duckanything_s3 ({})",
+            params.join(", ")
+        )]
     }
 
     /// Applies the settings to a fresh DuckDB connection.
@@ -673,10 +669,13 @@ mod tests {
         assert!(cfg.use_ssl_or_default());
         assert_eq!(cfg.url_style_or_default(), "path");
         let stmts = cfg.set_statements().join("; ");
-        assert!(stmts.contains("s3_endpoint = '127.0.0.1:9000'"));
-        assert!(stmts.contains("s3_region = 'us-east-1'"));
-        assert!(stmts.contains("s3_use_ssl = true"));
-        assert!(stmts.contains("s3_url_style = 'path'"));
+        // No credentials configured — the secret omits KEY_ID/SECRET entirely
+        // (DuckDB then reads them from the environment/credential chain).
+        assert!(!stmts.contains("KEY_ID"), "{stmts}");
+        assert!(stmts.contains("REGION 'us-east-1'"), "{stmts}");
+        assert!(stmts.contains("USE_SSL true"), "{stmts}");
+        assert!(stmts.contains("URL_STYLE 'path'"), "{stmts}");
+        assert!(stmts.contains("ENDPOINT '127.0.0.1:9000'"), "{stmts}");
     }
 
     #[test]
@@ -691,10 +690,10 @@ mod tests {
         .unwrap();
         assert!(!cfg.use_ssl_or_default());
         let stmts = cfg.set_statements().join("; ");
-        assert!(stmts.contains("s3_secret_access_key = 'it''s-secret'"));
-        assert!(stmts.contains("s3_region = 'cn-north-1'"));
-        assert!(stmts.contains("s3_use_ssl = false"));
-        assert!(stmts.contains("s3_url_style = 'vhost'"));
+        assert!(stmts.contains("SECRET 'it''s-secret'"), "{stmts}");
+        assert!(stmts.contains("REGION 'cn-north-1'"), "{stmts}");
+        assert!(stmts.contains("USE_SSL false"), "{stmts}");
+        assert!(stmts.contains("URL_STYLE 'vhost'"), "{stmts}");
     }
 
     #[test]
@@ -710,7 +709,7 @@ mod tests {
         assert_eq!(cfg.normalized_endpoint().as_deref(), Some("127.0.0.1:9000"));
         let stmts = cfg.set_statements().join("; ");
         assert!(
-            stmts.contains("s3_endpoint = '127.0.0.1:9000'"),
+            stmts.contains("ENDPOINT '127.0.0.1:9000'"),
             "{stmts}"
         );
         assert!(!stmts.contains("http://"), "{stmts}");
@@ -742,7 +741,7 @@ mod tests {
         .unwrap();
         assert!(!cfg.use_ssl_or_default());
         let stmts = cfg.set_statements().join("; ");
-        assert!(stmts.contains("s3_use_ssl = false"), "{stmts}");
+        assert!(stmts.contains("USE_SSL false"), "{stmts}");
 
         let cfg = S3Config::from_lookup(lookup(&[(
             ENV_S3_ENDPOINT,
@@ -958,11 +957,15 @@ mod tests {
             _ => return, // not configured — skip silently
         };
         let config = S3Config::from_env().unwrap();
-        let listing = list_objects(&config, &bucket, "", "/", 10, 15).unwrap();
+        let prefix = std::env::var("DUCKANYTHING_TEST_S3_PREFIX").unwrap_or_default();
+        let delim = std::env::var("DUCKANYTHING_TEST_S3_DELIM").unwrap_or_else(|_| "/".into());
+        let listing = list_objects(&config, &bucket, &prefix, &delim, 10, 15).unwrap();
         println!(
-            "list_objects({bucket}) → {} keys, {} prefixes",
+            "list_objects({bucket}) → {} keys, {} prefixes\nkeys: {:#?}\nprefixes: {:#?}",
             listing.keys.len(),
-            listing.prefixes.len()
+            listing.prefixes.len(),
+            listing.keys,
+            listing.prefixes
         );
         assert!(
             !listing.keys.is_empty() || !listing.prefixes.is_empty(),

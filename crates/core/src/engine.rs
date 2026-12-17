@@ -495,6 +495,15 @@ impl Engine {
         // `COPY (...) TO ...` or a parenthesized CTAS body, so strip it first.
         let inner_sql = sql.trim().trim_end_matches(';').trim_end();
 
+        // Same remote-readiness guarantee as `run_query_inner`: exported SQL
+        // may read from `s3://` / `http(s)://` directly.
+        if inner_sql.contains("s3://")
+            || inner_sql.contains("http://")
+            || inner_sql.contains("https://")
+        {
+            self.ensure_remote_ready()?;
+        }
+
         if format == ExportFormat::Markdown {
             let max_rows = opts.max_rows.unwrap_or(self.max_rows);
             return self.export_markdown(inner_sql, target, max_rows, timeout);
@@ -645,6 +654,12 @@ impl Engine {
         }
 
         let sql = sql.to_string();
+        // Ad-hoc SQL may reference `s3://` / `http(s)://` directly without any
+        // remote mount having been created; make sure httpfs + the S3 secret
+        // are registered before the query runs (no-op when already loaded).
+        if sql.contains("s3://") || sql.contains("http://") || sql.contains("https://") {
+            self.ensure_remote_ready()?;
+        }
         self.run_on_worker(move |conn| execute_query(conn, &sql), timeout)
     }
 

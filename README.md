@@ -16,8 +16,10 @@
 ```sh
 git clone <repo-url>
 cd DuckAnything
-cargo build --release
-# 二进制位于 target/release/duckanything（若设置了 CARGO_TARGET_DIR 则在 $CARGO_TARGET_DIR/release/）
+cargo build --workspace --release
+# 二进制位于 target/release/（若设置了 CARGO_TARGET_DIR 则在 $CARGO_TARGET_DIR/release/）：
+#   duckanything      CLI / MCP server
+#   duckanything-gui  桌面 GUI
 ```
 
 ## 快速上手（CLI）
@@ -51,7 +53,7 @@ west   20
 
 说明：
 
-- 支持 `.csv` / `.json` / `.parquet` 三种扩展名，其他格式会报错并列出支持的格式
+- 支持 `.csv` / `.json` / `.parquet` 以及 SQLite（`.sqlite` / `.sqlite3` / `.db`，每个用户表物化为 `<文件名>_<表名>` 视图）；其他格式会报错并列出支持的格式
 - 文件以**只读**方式挂载，SQL 仅允许 `SELECT` / `WITH` / `FROM`，写入与 DDL 会被拒绝
 - 视图名即文件名去扩展名（`/tmp/sales.csv` → `FROM sales`），挂载多个文件时用各自的名字查询
 
@@ -177,7 +179,7 @@ curl -s -X POST http://127.0.0.1:8080/mcp \
 
 | 工具 | 说明 |
 |------|------|
-| `load_file` | 挂载本地数据文件（CSV/JSON/Parquet）为只读视图 |
+| `load_file` | 挂载本地数据文件（CSV/JSON/Parquet/SQLite）为只读视图 |
 | `describe` | 查看已挂载视图的列名、DuckDB 类型及每列最多三个样本值 |
 | `run_sql` | 对已挂载视图执行只读 SQL（SELECT/WITH/FROM） |
 | `list_files` | 无参数：列出当前已挂载的文件及其视图名；传 `path`（如 `s3://bucket/prefix/`，支持 `*` 通配符）：通过 httpfs 列举 S3/MinIO 中匹配的对象路径，`limit` 限制返回条数（默认 1000） |
@@ -206,9 +208,71 @@ curl -s -X POST http://127.0.0.1:8080/mcp \
 >
 > 旧版 MCP 客户端需升级到支持 2026-07-28 协议的版本。
 
-## 开发
+## GUI（duckanything-gui）
 
 ```sh
-cargo test          # 运行全部单元测试
-cargo run -- query demo.csv "SELECT 1"   # 本地调试 CLI
+duckanything-gui    # 无参数启动，窗口标题为 DuckAnything
+```
+
+主窗口三区：
+
+- **左侧窄侧栏**：已挂载数据源列表（可折叠，折叠状态写入配置文件）；点击条目把模板 SQL 插入编辑器，每项可编辑/移除；底部有「MCP 服务」按钮。启动时按配置文件顺序逐个恢复挂载，恢复失败的条目保留并标灰 + ⚠。
+- **MinIO 文件浏览器**：位于 SQL 编辑器左侧（可折叠），未配置 S3 时隐藏。前缀输入框 + 刷新/返回上级；目录单击进入、文件双击把 `'s3://…'` 插入编辑器光标处（列表走后台线程调用 `list_remote_files`）。
+- **主区**：SQL 编辑器 + 结果表 + 分页。`⌘⏎` 运行查询（执行中禁用防重复）；每页 100 行，翻页改写 `LIMIT/OFFSET` 重新查询。
+
+「添加数据源」对话框有「文件 / S3」两个标签：文件标签输入 `s3://` 起始的路径会自动切到 S3 标签；S3 标签同时编辑连接配置（endpoint/access key/secret key/region/use_ssl/url_style）。添加、编辑、移除成功后立即写入配置文件。
+
+### 配置文件
+
+固定路径 `~/.config/duckanything/data_sources.toml`（全平台一致），保存挂载列表（保序，`alias` 可省略）、S3 连接配置、MCP 服务设置与侧栏折叠状态：
+
+```toml
+sidebar_collapsed = false
+
+[[mounts]]
+path = "/tmp/sales.csv"
+alias = "sales"
+
+[[mounts]]
+path = "s3://mybucket/data.csv"
+
+[s3]
+endpoint = "127.0.0.1:9000"
+access_key_id = "minioadmin"
+secret_access_key = "minioadmin"
+region = "us-east-1"
+use_ssl = false
+url_style = "path"
+
+[mcp]
+host = "127.0.0.1"
+port = 8080
+log_level = "warn"
+```
+
+> **注意**：S3 的 secret key 以明文保存在该配置文件中（v1 接受此取舍）。
+
+### MCP 服务面板
+
+侧栏底部「MCP 服务」按钮打开设置对话框：配置 host/port 与日志级别，「启动/停止」拉起本机 HTTP 服务，状态就绪后展示 `/mcp`、`/sse`、`/health` 三个端点与 stdio 注册 JSON 片段，均可点击复制。
+
+面板与 CLI 的 `serve --http` 是同一实现：GUI 查找**与自身可执行文件同目录**的 `duckanything` 二进制，以 `duckanything serve --http --host <host> --port <port>` 启动子进程，并把当前 S3 配置与日志级别作为环境变量 `DUCKANYTHING_S3_*`、`DUCKANYTHING_LOG` 注入。启动后轮询 `/health` 确认就绪（约 5 秒超时），失败时提示子进程 stderr 尾部。找不到同目录的 `duckanything` 时会明确提示「未找到 serve 二进制：<路径>（请先构建 duckanything 并放在同一目录）」。GUI 退出时自动 kill 子进程。
+
+## 开发
+
+Cargo workspace 布局（`crates/`）：
+
+| Crate | 包 / 二进制 | 说明 |
+|-------|-------------|------|
+| `crates/core` | lib `duckanything-core` | DuckDB 引擎、导出、SQLite 表提取、S3 配置、错误与安全策略 |
+| `crates/mcp` | lib `duckanything-mcp` | MCP server（stdio / HTTP）与工具定义 |
+| `crates/cli` | bin `duckanything` | CLI 入口（`query` / `describe` / `export` / `serve`） |
+| `crates/gui` | bin `duckanything-gui` | 桌面 GUI（依赖 core） |
+
+依赖方向：`cli → mcp → core`，`gui → core`。
+
+```sh
+cargo test                                         # 运行 workspace 全部单元测试
+cargo run -p duckanything -- query demo.csv "SELECT 1"   # 本地调试 CLI
+cargo run -p duckanything-gui                      # 启动 GUI
 ```

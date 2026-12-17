@@ -302,3 +302,9 @@ GUI 自己负责保存与恢复：
    存 `~/.config/duckanything/data_sources.toml`；Engine 需支持显式传入 `S3Config`
    （不再只读环境变量），连接配置变更后重建 Engine 并恢复挂载
 5. ~~应用名/图标~~ → 已定：GUI 应用显示名 `DuckAnything`，二进制名 `duckanything-gui`（macOS 大小写不敏感与 CLI bin 冲突，见上），CLI 保持 `duckanything`
+
+## 6. 实现状态
+
+v1 全部落地：数据源面板（文件 / S3 双标签添加、编辑、移除、可折叠侧栏）、SQL 编辑器与分页结果（每页 100 行，⌘⏎ 运行）、MinIO 文件浏览器、MCP 服务面板（拉起并管理 `serve --http` 子进程）、挂载与配置持久化（`~/.config/duckanything/data_sources.toml`，启动按序重放，失败项标灰 + ⚠）。
+
+二进制采用设计预留的回退名 `duckanything-gui`，原因见 §3 架构（macOS 大小写不敏感文件系统下与 CLI 的 `duckanything` 冲突）；窗口标题仍为 DuckAnything。

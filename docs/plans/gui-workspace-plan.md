@@ -151,7 +151,7 @@ Linux/Windows 验证、secret 加密存储、MCP 鉴权/多实例管理。
 
 ## 步骤 4：GUI 功能
 
-### 4a：文件面板（Sidebar）
+### 4a：文件面板（Sidebar） ✅ 已完成
 
 #### 🔴 红 — 测试
 | # | 测试用例 | 简明描述 |
@@ -182,7 +182,7 @@ S3 保存：连接配置与当前一致 → 直接 mount；首次/有变 → 写
 #### 📦 提交
 `feat(gui): data source panel with tabbed file/s3 add dialog`
 
-### 4b：查询面板 + 分页
+### 4b：查询面板 + 分页 ✅ 已完成
 
 #### 🔴 红 — 测试
 | # | 测试用例 | 简明描述 |
@@ -202,7 +202,7 @@ Editor 多行 SQL + Run（**⌘⏎** 快捷键，执行中禁用防重复）；D
 #### 📦 提交
 `feat(gui): sql editor with paginated result table`
 
-### 4c：MinIO 文件浏览器面板
+### 4c：MinIO 文件浏览器面板 ✅ 已完成
 
 #### 🔴 红 — 测试
 | # | 测试用例 | 简明描述 |
@@ -222,7 +222,7 @@ SQL 编辑器左侧可折叠面板（~200px）：前缀输入 + 刷新按钮；�
 #### 📦 提交
 `feat(gui): minio file browser panel with path insertion`
 
-### 4d：MCP 服务设置面板
+### 4d：MCP 服务设置面板 ✅ 已完成
 
 #### 🔴 红 — 测试
 | # | 测试用例 | 简明描述 |
@@ -244,7 +244,7 @@ GUI 退出自动 kill；host/port/日志级别存 data_sources.toml。启动失�
 #### 📦 提交
 `feat(gui): mcp server settings dialog with serve child process`
 
-### 4e：文档与收尾
+### 4e：文档与收尾 ✅ 已完成
 
 | # | 测试用例 | 简明描述 |
 |---|---------|---------|

@@ -547,6 +547,7 @@ fn format_str(format: &FileFormat) -> &'static str {
         FileFormat::Json => "json",
         FileFormat::Parquet => "parquet",
         FileFormat::Sqlite => "sqlite",
+        FileFormat::DuckDb => "duckdb",
     }
 }
 

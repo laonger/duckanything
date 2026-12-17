@@ -53,7 +53,7 @@ west   20
 
 说明：
 
-- 支持 `.csv` / `.json` / `.parquet` 以及 SQLite（`.sqlite` / `.sqlite3` / `.db`，每个用户表物化为 `<文件名>_<表名>` 视图）；其他格式会报错并列出支持的格式
+- 支持 `.csv` / `.json` / `.parquet`，以及 SQLite（`.sqlite` / `.sqlite3`，每个用户表物化为 `<文件名>_<表名>` 视图）和数据库文件 `.db`（按文件头魔数自动识别 SQLite / DuckDB）、`.duckdb`（DuckDB 数据库，只读 ATTACH 后每个用户表建 `<文件名>_<表名>` 视图）；其他格式会报错并列出支持的格式
 - 文件以**只读**方式挂载，SQL 仅允许 `SELECT` / `WITH` / `FROM`，写入与 DDL 会被拒绝
 - 视图名即文件名去扩展名（`/tmp/sales.csv` → `FROM sales`），挂载多个文件时用各自的名字查询
 
@@ -76,7 +76,7 @@ duckanything query s3://mybucket/data.csv "SELECT region, sum(amount) FROM data 
 
 - 视图名取对象键的文件名 stem（`s3://bucket/data.csv` → `FROM data`），`alias` 用法不变
 - httpfs 扩展在**第一次挂载远程路径时才加载**：`INSTALL` 需联网下载一次（DuckDB 校验扩展签名并缓存在 `~/.duckdb/extensions/`），之后 `LOAD` 离线可用；纯本地使用永远不会触发网络请求
-- 远程路径不支持 SQLite 挂载（SQLite 表提取需要本地文件）；导出目标也仍限本地目录
+- 远程路径不支持数据库文件挂载（`.sqlite`/`.sqlite3`/`.db`/`.duckdb` 需本地文件：SQLite 表提取和只读 ATTACH 都基于本地路径）；导出目标也仍限本地目录
 
 ## 导出查询结果（export）
 
@@ -179,7 +179,7 @@ curl -s -X POST http://127.0.0.1:8080/mcp \
 
 | 工具 | 说明 |
 |------|------|
-| `load_file` | 挂载本地数据文件（CSV/JSON/Parquet/SQLite）为只读视图 |
+| `load_file` | 挂载本地数据文件（CSV/JSON/Parquet/SQLite/DuckDB `.db`/`.duckdb`）为只读视图 |
 | `describe` | 查看已挂载视图的列名、DuckDB 类型及每列最多三个样本值 |
 | `run_sql` | 对已挂载视图执行只读 SQL（SELECT/WITH/FROM） |
 | `list_files` | 无参数：列出当前已挂载的文件及其视图名；传 `path`（如 `s3://bucket/prefix/`，支持 `*` 通配符）：通过 httpfs 列举 S3/MinIO 中匹配的对象路径，`limit` 限制返回条数（默认 1000） |

@@ -41,7 +41,7 @@ impl fmt::Display for DuckAnythingError {
             DuckAnythingError::UnsupportedFormat(ext) => {
                 write!(
                     f,
-                    "unsupported file format: '{ext}' (supported: csv, json, parquet, sqlite; export-only: duckdb, markdown)"
+                    "unsupported file format: '{ext}' (supported: csv, json, parquet, sqlite, duckdb; export-only: markdown)"
                 )
             }
             DuckAnythingError::ReadOnlyViolation(stmt) => {

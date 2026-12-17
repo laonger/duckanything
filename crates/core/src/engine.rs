@@ -59,6 +59,9 @@ pub enum FileFormat {
     Parquet,
     /// SQLite database file, materialized into DuckDB tables at mount time.
     Sqlite,
+    /// DuckDB database file, ATTACHed read-only and exposed table-by-table
+    /// as views at mount time.
+    DuckDb,
 }
 
 impl FileFormat {
@@ -70,7 +73,9 @@ impl FileFormat {
             FileFormat::Parquet => "read_parquet",
             // SQLite files are materialized at mount time via rusqlite; they
             // are never read through a DuckDB table function.
-            FileFormat::Sqlite => unreachable!("sqlite is materialized, not read via table fn"),
+            FileFormat::Sqlite | FileFormat::DuckDb => {
+                unreachable!("database files are mounted via ATTACH/materialization, not table fn")
+            }
         }
     }
 }
@@ -92,7 +97,7 @@ mod format_tests {
 pub struct MountInfo {
     pub view_name: String,
     /// All queryable view names created by this mount: one for
-    /// CSV/JSON/Parquet, one per SQLite user table for SQLite.
+    /// CSV/JSON/Parquet, one per user table for SQLite/DuckDB mounts.
     pub views: Vec<String>,
     pub file_path: PathBuf,
     pub format: FileFormat,
@@ -101,11 +106,12 @@ pub struct MountInfo {
 /// A mounted file record kept by the engine (returned by [`Engine::list_views`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MountedFile {
-    /// Primary view name: for CSV/JSON/Parquet the (single) view; for SQLite
-    /// the prefix from which materialized table views are derived.
+    /// Primary view name: for CSV/JSON/Parquet the (single) view; for
+    /// SQLite/DuckDB the prefix from which the per-table views are derived.
+    /// For DuckDB it is also the ATTACH alias.
     pub view_name: String,
     /// All actual queryable view names for this mount. Exactly one element
-    /// for CSV/JSON/Parquet; one per SQLite user table for SQLite mounts.
+    /// for CSV/JSON/Parquet; one per user table for SQLite/DuckDB mounts.
     pub views: Vec<String>,
     pub file_path: PathBuf,
     pub format: FileFormat,
@@ -278,7 +284,14 @@ impl Engine {
                     path.display()
                 )));
             }
-            "sqlite" | "sqlite3" => FileFormat::Sqlite,
+            "sqlite" | "sqlite3" => sniff_database_format(path).unwrap_or(FileFormat::Sqlite),
+            "db" | "duckdb" if remote => {
+                return Err(DuckAnythingError::PathValidation(format!(
+                    "'{}' is a remote path; database files must be local",
+                    path.display()
+                )));
+            }
+            "db" | "duckdb" => sniff_database_format(path)?,
             other => return Err(DuckAnythingError::UnsupportedFormat(other.to_string())),
         };
 
@@ -329,6 +342,7 @@ impl Engine {
             .ok_or_else(|| DuckAnythingError::Sql("engine connection is busy".to_string()))?;
         let views = match format {
             FileFormat::Sqlite => materialize_sqlite(conn, path, &view_name)?,
+            FileFormat::DuckDb => mount_duckdb(conn, path, &view_name)?,
             _ => {
                 let sql = format!(
                     "CREATE VIEW \"{view_name}\" AS SELECT * FROM {}({})",
@@ -747,6 +761,15 @@ impl Engine {
                     )))?,
             };
         }
+        if record.format == FileFormat::DuckDb {
+            conn.execute_batch(&format!("DETACH {}", quote_identifier(&record.view_name)))
+                .map_err(|e| {
+                    DuckAnythingError::Sql(format!(
+                        "failed to detach database '{}': {e}",
+                        record.view_name
+                    ))
+                })?;
+        }
         Ok(())
     }
 
@@ -844,6 +867,9 @@ impl Engine {
                 FileFormat::Sqlite => {
                     materialize_sqlite(&new_conn, &m.file_path, &m.view_name).map(|_| ())
                 }
+                FileFormat::DuckDb => {
+                    mount_duckdb(&new_conn, &m.file_path, &m.view_name).map(|_| ())
+                }
                 _ => {
                     let sql = format!(
                         "CREATE VIEW \"{}\" AS SELECT * FROM {}({})",
@@ -867,6 +893,91 @@ impl Engine {
         tracing::info!(views = mounted.len(), "engine connection rebuilt");
         Ok(())
     }
+}
+
+/// SQLite file header magic (`SQLite format 3\0`).
+const SQLITE_MAGIC: &[u8; 16] = b"SQLite format 3\0";
+/// DuckDB storage header magic at byte offset 8 (v0.10+ layout: bytes 0-7 are
+/// a checksum, bytes 8-11 are `DUCK`).
+const DUCKDB_MAGIC: &[u8; 4] = b"DUCK";
+
+/// Sniffs the first 16 bytes of a database file to tell SQLite from DuckDB.
+fn sniff_database_format(path: &Path) -> Result<FileFormat, DuckAnythingError> {
+    use std::io::Read;
+    let mut file = std::fs::File::open(path)?;
+    let mut header = [0u8; 16];
+    let mut filled = 0;
+    while filled < header.len() {
+        match file.read(&mut header[filled..])? {
+            0 => break,
+            n => filled += n,
+        }
+    }
+    let header = &header[..filled];
+    if header == SQLITE_MAGIC.as_slice() {
+        Ok(FileFormat::Sqlite)
+    } else if header.len() >= 12 && &header[8..12] == DUCKDB_MAGIC.as_slice() {
+        Ok(FileFormat::DuckDb)
+    } else {
+        Err(DuckAnythingError::UnsupportedFormat(format!(
+            "unrecognized database file '{}' (neither SQLite nor DuckDB)",
+            path.display()
+        )))
+    }
+}
+
+/// ATTACHes a DuckDB database read-only as `prefix` and exposes each user
+/// table as a `{prefix}_{sanitized_table}` view. On failure the partial state
+/// (created views + attachment) is cleaned up best-effort.
+fn mount_duckdb(
+    conn: &Connection,
+    path: &Path,
+    prefix: &str,
+) -> Result<Vec<String>, DuckAnythingError> {
+    let quoted_prefix = quote_identifier(prefix);
+    conn.execute_batch(&format!(
+        "ATTACH {} AS {} (READ_ONLY)",
+        sql_string_literal(&path.to_string_lossy()),
+        quoted_prefix
+    ))?;
+    let mut created: Vec<String> = Vec::new();
+    let outcome = (|| -> Result<Vec<String>, DuckAnythingError> {
+        let list_sql = format!(
+            "SELECT table_name FROM duckdb_tables() \
+             WHERE database_name = {} AND internal = false ORDER BY table_name",
+            sql_string_literal(prefix)
+        );
+        let mut stmt = conn.prepare(&list_sql)?;
+        let tables: Vec<String> = stmt
+            .query_map([], |row| row.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        drop(stmt);
+        if tables.is_empty() {
+            return Err(DuckAnythingError::Sql(format!(
+                "no user tables found in '{}'; nothing to mount",
+                path.display()
+            )));
+        }
+        let mut views = Vec::new();
+        for (table, view_name) in assign_view_names(prefix, &tables) {
+            conn.execute_batch(&format!(
+                "CREATE VIEW {} AS SELECT * FROM {}.{}",
+                quote_identifier(&view_name),
+                quoted_prefix,
+                quote_identifier(&table)
+            ))?;
+            created.push(view_name.clone());
+            views.push(view_name);
+        }
+        Ok(views)
+    })();
+    if outcome.is_err() {
+        for view in &created {
+            let _ = conn.execute_batch(&format!("DROP VIEW IF EXISTS {}", quote_identifier(view)));
+        }
+        let _ = conn.execute_batch(&format!("DETACH {quoted_prefix}"));
+    }
+    outcome
 }
 
 /// Prepares and executes `sql`, converting the Arrow result into [`QueryResult`].
@@ -3218,5 +3329,250 @@ mod new_with_s3_tests {
         let engine = Engine::new_with_s3(&Config::default(), Some(cfg)).unwrap();
         engine.mount_file(&f, None).unwrap();
         assert!(engine.run_query("SELECT * FROM data").is_ok());
+    }
+}
+
+#[cfg(test)]
+mod database_format_tests {
+    use super::*;
+    use std::fs;
+    use std::io::Write;
+    use tempfile::tempdir;
+
+    fn write_bytes(path: &Path, bytes: &[u8]) {
+        let mut f = fs::File::create(path).unwrap();
+        f.write_all(bytes).unwrap();
+    }
+
+    fn write_sqlite(dir: &Path, name: &str, script: &str) -> PathBuf {
+        let path = dir.join(name);
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute_batch(script).unwrap();
+        path
+    }
+
+    fn write_duckdb(dir: &Path, name: &str, script: &str) -> PathBuf {
+        let path = dir.join(name);
+        let conn = duckdb::Connection::open(&path).unwrap();
+        conn.execute_batch(script).unwrap();
+        path
+    }
+
+    #[test]
+    fn sniff_sqlite_magic() {
+        let dir = tempdir().unwrap();
+        let f = dir.path().join("a.db");
+        let mut bytes = b"SQLite format 3\0".to_vec();
+        bytes.extend_from_slice(&[0u8; 8]);
+        write_bytes(&f, &bytes);
+        assert_eq!(sniff_database_format(&f).unwrap(), FileFormat::Sqlite);
+    }
+
+    #[test]
+    fn sniff_duckdb_magic() {
+        let dir = tempdir().unwrap();
+        let f = dir.path().join("a.duckdb");
+        let mut bytes = vec![0u8; 8]; // 0..8 checksum, unused
+        bytes.extend_from_slice(b"DUCK");
+        bytes.extend_from_slice(&[0u8; 16]);
+        write_bytes(&f, &bytes);
+        assert_eq!(sniff_database_format(&f).unwrap(), FileFormat::DuckDb);
+    }
+
+    #[test]
+    fn sniff_garbage_is_unrecognized_database_error() {
+        let dir = tempdir().unwrap();
+        let f = dir.path().join("junk.db");
+        write_bytes(&f, b"definitely not a database file");
+        let err = sniff_database_format(&f).unwrap_err();
+        assert!(
+            matches!(err, DuckAnythingError::UnsupportedFormat(_)),
+            "{err:?}"
+        );
+        let msg = err.to_string();
+        assert!(msg.contains("SQLite") && msg.contains("DuckDB"), "{msg}");
+    }
+
+    #[test]
+    fn mount_db_sqlite_file() {
+        let dir = tempdir().unwrap();
+        let f = write_sqlite(
+            dir.path(),
+            "shop.db",
+            "CREATE TABLE items (id INTEGER, name TEXT);
+             INSERT INTO items VALUES (1, 'apple'), (2, 'pear');",
+        );
+        let engine = Engine::new(&Config::default()).unwrap();
+        let info = engine.mount_file(&f, None).unwrap();
+        assert_eq!(info.view_name, "shop");
+        assert_eq!(info.format, FileFormat::Sqlite);
+        assert_eq!(info.views, vec!["shop_items".to_string()]);
+        let result = engine
+            .run_query("SELECT id, name FROM shop_items ORDER BY id")
+            .unwrap();
+        assert_eq!(
+            result.rows,
+            vec![
+                vec![Cell::Int(1), Cell::Text("apple".into())],
+                vec![Cell::Int(2), Cell::Text("pear".into())],
+            ]
+        );
+    }
+
+    #[test]
+    fn mount_duckdb_file_and_query() {
+        let dir = tempdir().unwrap();
+        let f = write_duckdb(
+            dir.path(),
+            "sales.duckdb",
+            "CREATE TABLE orders (id INTEGER, amount BIGINT);
+             INSERT INTO orders VALUES (1, 10), (2, 20);",
+        );
+        let engine = Engine::new(&Config::default()).unwrap();
+        let info = engine.mount_file(&f, None).unwrap();
+        assert_eq!(info.view_name, "sales");
+        assert_eq!(info.format, FileFormat::DuckDb);
+        assert_eq!(info.views, vec!["sales_orders".to_string()]);
+
+        let result = engine
+            .run_query("SELECT id, amount FROM sales_orders ORDER BY id")
+            .unwrap();
+        assert_eq!(result.columns, vec!["id", "amount"]);
+        assert_eq!(
+            result.rows,
+            vec![
+                vec![Cell::Int(1), Cell::Int(10)],
+                vec![Cell::Int(2), Cell::Int(20)],
+            ]
+        );
+    }
+
+    #[test]
+    fn mount_db_with_duckdb_magic() {
+        let dir = tempdir().unwrap();
+        let f = write_duckdb(
+            dir.path(),
+            "sales.db",
+            "CREATE TABLE items (id INTEGER);
+             INSERT INTO items VALUES (7);",
+        );
+        let engine = Engine::new(&Config::default()).unwrap();
+        let info = engine.mount_file(&f, None).unwrap();
+        assert_eq!(info.format, FileFormat::DuckDb);
+        let result = engine.run_query("SELECT id FROM sales_items").unwrap();
+        assert_eq!(result.rows, vec![vec![Cell::Int(7)]]);
+    }
+
+    #[test]
+    fn mount_db_garbage_rejected() {
+        let dir = tempdir().unwrap();
+        let f = dir.path().join("junk.db");
+        write_bytes(&f, b"not a database");
+        let engine = Engine::new(&Config::default()).unwrap();
+        let err = engine.mount_file(&f, None).unwrap_err();
+        assert!(
+            matches!(err, DuckAnythingError::UnsupportedFormat(_)),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    fn mount_duckdb_table_name_sanitized_and_deduped() {
+        let dir = tempdir().unwrap();
+        let f = write_duckdb(
+            dir.path(),
+            "mixed.duckdb",
+            "CREATE TABLE \"Mixed Tables\" (x INTEGER);
+             INSERT INTO \"Mixed Tables\" VALUES (5);",
+        );
+        let engine = Engine::new(&Config::default()).unwrap();
+        let info = engine.mount_file(&f, None).unwrap();
+        assert_eq!(info.views, vec!["mixed_mixed_tables".to_string()]);
+        let result = engine.run_query("SELECT x FROM mixed_mixed_tables").unwrap();
+        assert_eq!(result.rows, vec![vec![Cell::Int(5)]]);
+    }
+
+    #[test]
+    fn unmount_duckdb_detaches_then_remounts() {
+        let dir = tempdir().unwrap();
+        let f = write_duckdb(
+            dir.path(),
+            "sales.duckdb",
+            "CREATE TABLE orders (id INTEGER); INSERT INTO orders VALUES (1);",
+        );
+        let engine = Engine::new(&Config::default()).unwrap();
+        engine.mount_file(&f, None).unwrap();
+        engine.unmount_file("sales").unwrap();
+        assert!(engine.list_views().is_empty());
+        assert!(engine.run_query("SELECT * FROM sales_orders").is_err());
+
+        // The detached alias is gone from DuckDB's catalog as well.
+        let result = engine
+            .run_query("SELECT count(*) FROM duckdb_databases() WHERE database_name = 'sales'")
+            .unwrap();
+        assert_eq!(result.rows, vec![vec![Cell::Int(0)]]);
+
+        // Remounting the same alias must not hit "database already attached".
+        engine.mount_file(&f, Some("sales")).unwrap();
+        let result = engine.run_query("SELECT id FROM sales_orders").unwrap();
+        assert_eq!(result.rows, vec![vec![Cell::Int(1)]]);
+    }
+
+    #[test]
+    fn rebuild_remounts_duckdb() {
+        let dir = tempdir().unwrap();
+        let f = write_duckdb(
+            dir.path(),
+            "sales.duckdb",
+            "CREATE TABLE orders (id INTEGER); INSERT INTO orders VALUES (3);",
+        );
+        let engine = Engine::new(&Config::default()).unwrap();
+        engine.mount_file(&f, None).unwrap();
+        engine.rebuild().unwrap();
+        let result = engine.run_query("SELECT id FROM sales_orders").unwrap();
+        assert_eq!(result.rows, vec![vec![Cell::Int(3)]]);
+    }
+
+    #[test]
+    fn mount_remote_db_and_duckdb_rejected() {
+        let engine = Engine::new(&Config::default()).unwrap();
+        for remote in ["s3://bucket/shop.db", "s3://bucket/sales.duckdb"] {
+            let err = engine.mount_file(Path::new(remote), None).unwrap_err();
+            assert!(
+                matches!(err, DuckAnythingError::PathValidation(_)),
+                "{remote}: {err:?}"
+            );
+            assert!(err.to_string().contains("local"), "{remote}: {err}");
+        }
+    }
+
+    #[test]
+    fn export_rejects_overwriting_mounted_duckdb_source() {
+        let dir = tempdir().unwrap();
+        let f = write_duckdb(
+            dir.path(),
+            "sales.duckdb",
+            "CREATE TABLE orders (id INTEGER); INSERT INTO orders VALUES (1);",
+        );
+        let mut config = Config::default();
+        config.export_dir = Some(dir.path().to_path_buf());
+        let engine = Engine::new(&config).unwrap();
+        engine.mount_file(&f, None).unwrap();
+
+        let err = engine
+            .export_query(
+                "SELECT * FROM sales_orders",
+                &f,
+                ExportFormat::Markdown,
+                ExportOptions {
+                    overwrite: true,
+                    ..ExportOptions::default()
+                },
+            )
+            .unwrap_err();
+        assert!(
+            matches!(err, DuckAnythingError::PathValidation(_)),
+            "{err:?}"
+        );
     }
 }

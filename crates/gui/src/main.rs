@@ -26,7 +26,7 @@ use gpui_kit::{
 };
 
 use crate::browser::{
-    BrowserState, LIST_LIMIT, browser_visible, display_name, insert_at_cursor, is_bucket_root,
+    BrowserState, LIST_LIMIT, browser_visible, display_name, is_bucket_root, remote_query_sql,
     is_dir_entry,
 };
 use crate::ds::{
@@ -649,19 +649,6 @@ impl AppState {
         self.browser_prefix_input
             .update(cx, |state, cx| state.set_value(prefix.to_string(), window, cx));
         self.refresh_browser(cx);
-    }
-
-    /// Inserts a double-clicked remote file path as a quoted literal at the
-    /// SQL editor's cursor.
-    fn insert_remote_path(&mut self, path: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let existing = self.sql_input.read(cx).value().to_string();
-        let cursor = self.sql_input.read(cx).cursor();
-        let (text, new_cursor) = insert_at_cursor(&existing, cursor, path);
-        self.sql_input.update(cx, |state, cx| {
-            state.set_value(text, window, cx);
-            state.set_selected_range(new_cursor..new_cursor, cx);
-        });
-        cx.notify();
     }
 
     fn open_add_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1445,7 +1432,9 @@ impl AppState {
                                 this.open_browser_prefix(&prefix, window, cx);
                             }
                         } else if event.click_count() >= 2 {
-                            this.insert_remote_path(&click_entry, window, cx);
+                            let sql = remote_query_sql(&click_entry);
+                            this.set_sql(&sql, window, cx);
+                            this.run_current_query(cx);
                         }
                     })),
             );

@@ -2,30 +2,31 @@
 //!
 //! The panel is a pure state machine ([`BrowserState`]) plus a couple of
 //! helpers; the UI layer in `main.rs` feeds it entries returned by
-//! `engine.list_remote_files(prefix, limit)` on a background thread and applies
-//! [`insert_at_cursor`] when a file row is double-clicked.
+//! `engine.list_remote_files(prefix, limit)` on a background thread and runs
+//! [`remote_query_sql`] when a file row is double-clicked.
 
 use crate::ds::S3Section;
 
 /// Maximum number of entries requested per listing.
 pub const LIST_LIMIT: usize = 1000;
 
-/// Inserts `path` wrapped in single quotes (`'s3://bucket/key'`) at the UTF-8
-/// byte offset `cursor` in `existing`, returning the new text and the new
-/// cursor position (just after the inserted literal). `cursor` is clamped to
-/// the text length and snapped down to a character boundary.
-pub fn insert_at_cursor(existing: &str, cursor: usize, path: &str) -> (String, usize) {
-    let mut at = cursor.min(existing.len());
-    while at > 0 && !existing.is_char_boundary(at) {
-        at -= 1;
-    }
-    let literal = format!("'{path}'");
-    let mut out = String::with_capacity(existing.len() + literal.len());
-    out.push_str(&existing[..at]);
-    out.push_str(&literal);
-    out.push_str(&existing[at..]);
-    let new_cursor = at + literal.len();
-    (out, new_cursor)
+/// Preview SQL for a remote object: an extension-appropriate DuckDB reader
+/// wrapped in a 100-row `SELECT`. Unknown extensions fall back to
+/// `read_parquet` (the common data-lake default); read errors surface in the
+/// query result area as usual.
+pub fn remote_query_sql(path: &str) -> String {
+    let file_name = path.rsplit('/').next().unwrap_or(path);
+    let ext = file_name
+        .rsplit_once('.')
+        .map(|(_, e)| e.to_ascii_lowercase())
+        .unwrap_or_default();
+    let read_fn = match ext.as_str() {
+        "csv" | "tsv" => "read_csv_auto",
+        "json" | "ndjson" | "jsonl" => "read_json_auto",
+        _ => "read_parquet",
+    };
+    let escaped = path.replace('\'', "''");
+    format!("SELECT * FROM {read_fn}('{escaped}') LIMIT 100")
 }
 
 /// Whether the remote file browser panel is shown: only when an S3 section
@@ -164,29 +165,27 @@ mod tests {
         }
     }
 
-    /// Test 1: double-clicking a file inserts `'s3://bucket/key'` at the
-    /// editor cursor and returns the cursor just after the inserted literal.
+    /// Test 1: double-clicking a file produces preview SQL with an
+    /// extension-appropriate reader and a 100-row limit.
     #[test]
-    fn browser_double_click_inserts_path() {
-        // Empty editor.
-        let (text, cursor) = insert_at_cursor("", 0, "s3://bucket/key.csv");
-        assert_eq!(text, "'s3://bucket/key.csv'");
-        assert_eq!(cursor, text.len());
-
-        // Cursor in the middle of existing SQL.
-        let existing = "SELECT * FROM  LIMIT 10";
-        let at = existing.find(" LIMIT").unwrap();
-        let (text, cursor) = insert_at_cursor(existing, at, "s3://bucket/data/sales.parquet");
-        assert_eq!(text, "SELECT * FROM 's3://bucket/data/sales.parquet' LIMIT 10");
-        assert_eq!(&text[cursor..], " LIMIT 10");
-
-        // Cursor past the end is clamped; non-boundary offsets snap down.
-        let (text, cursor) = insert_at_cursor("SELECT 1", 99, "s3://b/k");
-        assert_eq!(text, "SELECT 1's3://b/k'");
-        assert_eq!(cursor, text.len());
-        let (text, cursor) = insert_at_cursor("a中b", 2, "s3://b/k");
-        assert_eq!(text, "a's3://b/k'中b");
-        assert_eq!(cursor, "a's3://b/k'".len());
+    fn remote_query_sql_matches_extension() {
+        assert_eq!(
+            remote_query_sql("s3://bucket/key.csv"),
+            "SELECT * FROM read_csv_auto('s3://bucket/key.csv') LIMIT 100"
+        );
+        assert_eq!(
+            remote_query_sql("s3://bucket/data/sales.parquet"),
+            "SELECT * FROM read_parquet('s3://bucket/data/sales.parquet') LIMIT 100"
+        );
+        assert_eq!(
+            remote_query_sql("s3://bucket/logs.jsonl"),
+            "SELECT * FROM read_json_auto('s3://bucket/logs.jsonl') LIMIT 100"
+        );
+        // Unknown extension falls back to read_parquet; quotes are escaped.
+        assert_eq!(
+            remote_query_sql("s3://b/it's a file.orc"),
+            "SELECT * FROM read_parquet('s3://b/it''s a file.orc') LIMIT 100"
+        );
     }
 
     /// Test 2: prefix navigation — directory clicks drill in, `go_up` walks

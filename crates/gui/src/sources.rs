@@ -384,7 +384,7 @@ mod tests {
     /// (missing file) is kept in the config and reported, not deleted.
     #[test]
     fn startup_restore_replays_mounts() {
-        let (_dir, base, csv, engine) = fixture();
+        let (_dir, base, csv, _engine) = fixture();
         let missing = csv.with_file_name("gone.csv");
         let cfg = DataSourcesConfig {
             mounts: vec![

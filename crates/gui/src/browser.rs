@@ -41,6 +41,14 @@ pub fn is_dir_entry(entry: &str) -> bool {
     entry.ends_with('/')
 }
 
+/// Whether `prefix` denotes the bucket root (no bucket selected): blank, or
+/// just a scheme such as `s3://` / `http://` / `https://`. At the root the UI
+/// lists buckets via `list_s3_buckets` instead of listing objects.
+pub fn is_bucket_root(prefix: &str) -> bool {
+    let trimmed = prefix.trim();
+    trimmed.is_empty() || trimmed.ends_with("://")
+}
+
 /// Short label shown in the list: the entry with the current prefix stripped.
 pub fn display_name<'a>(prefix: &str, entry: &'a str) -> &'a str {
     let trimmed = entry.strip_prefix(prefix).unwrap_or(entry);
@@ -242,6 +250,43 @@ mod tests {
         assert!(!browser_visible(&Some(s3(Some("")))));
         assert!(!browser_visible(&Some(s3(Some("   ")))));
         assert!(browser_visible(&Some(s3(Some("http://127.0.0.1:9000")))));
+    }
+
+    /// Test 4: bucket-root detection and root listing mapping.
+    #[test]
+    fn bucket_root_detection_and_listing() {
+        assert!(is_bucket_root(""));
+        assert!(is_bucket_root("   "));
+        assert!(is_bucket_root("s3://"));
+        assert!(is_bucket_root(" http:// "));
+        assert!(is_bucket_root("https://"));
+        assert!(!is_bucket_root("s3://bucket/"));
+        assert!(!is_bucket_root("s3:"));
+        assert!(!is_bucket_root("bucket/"));
+
+        // Root listing: bucket names become s3://<name>/ directory entries.
+        let mut state = BrowserState::default();
+        let prefix = state.navigate("");
+        assert!(is_bucket_root(&prefix));
+        let entries: Vec<String> = ["alpha", "beta"]
+            .iter()
+            .map(|n| format!("s3://{n}/"))
+            .collect();
+        state.set_entries(entries);
+        assert!(state.entries.iter().all(|e| is_dir_entry(e)));
+        // Empty prefix: display_name falls back to the full entry path.
+        assert_eq!(display_name(&state.prefix, "s3://alpha/"), "s3://alpha/");
+
+        // Entering a bucket leaves the root; a bare scheme stays at the root.
+        let next = state.enter_dir("s3://alpha/");
+        assert_eq!(next, "s3://alpha/");
+        assert!(!is_bucket_root(&next));
+
+        let mut state = BrowserState::default();
+        assert_eq!(state.navigate("s3://"), "s3://");
+        assert!(is_bucket_root(&state.prefix));
+        assert_eq!(display_name(&state.prefix, "s3://alpha/"), "alpha/");
+        assert_eq!(display_name(&state.prefix, "s3://beta/"), "beta/");
     }
 
     impl BrowserState {

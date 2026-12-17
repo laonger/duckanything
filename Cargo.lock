@@ -1777,13 +1777,16 @@ name = "duckanything-core"
 version = "0.1.0"
 dependencies = [
  "duckdb",
+ "hmac",
  "rusqlite",
  "serde",
  "serde_json",
+ "sha2",
  "tempfile",
  "thiserror 2.0.20",
  "tracing",
  "tracing-subscriber",
+ "ureq",
 ]
 
 [[package]]

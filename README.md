@@ -77,6 +77,7 @@ duckanything query s3://mybucket/data.csv "SELECT region, sum(amount) FROM data 
 - 视图名取对象键的文件名 stem（`s3://bucket/data.csv` → `FROM data`），`alias` 用法不变
 - httpfs 扩展在**第一次挂载远程路径时才加载**：`INSTALL` 需联网下载一次（DuckDB 校验扩展签名并缓存在 `~/.duckdb/extensions/`），之后 `LOAD` 离线可用；纯本地使用永远不会触发网络请求
 - 远程路径不支持数据库文件挂载（`.sqlite`/`.sqlite3`/`.db`/`.duckdb` 需本地文件：SQLite 表提取和只读 ATTACH 都基于本地路径）；导出目标也仍限本地目录
+- GUI 文件浏览器根目录（前缀留空或只填 `s3://`）通过 S3 ListBuckets API（SigV4 签名，`GET /`）列出所有 bucket；MCP 的 `list_files` 仍走 httpfs glob，需指定 bucket 前缀
 
 ## 导出查询结果（export）
 
@@ -217,7 +218,7 @@ duckanything-gui    # 无参数启动，窗口标题为 DuckAnything
 主窗口三区：
 
 - **左侧窄侧栏**：已挂载数据源列表（可折叠，折叠状态写入配置文件）；点击条目把模板 SQL 插入编辑器，每项可编辑/移除；底部有「MCP 服务」按钮。启动时按配置文件顺序逐个恢复挂载，恢复失败的条目保留并标灰 + ⚠。
-- **MinIO 文件浏览器**：位于 SQL 编辑器左侧（可折叠），未配置 S3 时隐藏。前缀输入框 + 刷新/返回上级；目录单击进入、文件双击把 `'s3://…'` 插入编辑器光标处（列表走后台线程调用 `list_remote_files`）。
+- **MinIO 文件浏览器**：位于 SQL 编辑器左侧（可折叠），未配置 S3 时隐藏。前缀输入框 + 刷新/返回上级；根目录（前缀留空或只填 `s3://`）会列出所有 bucket（通过 S3 ListBuckets API，SigV4 签名），单击 bucket 进入后列出对象；目录单击进入、文件双击把 `'s3://…'` 插入编辑器光标处（对象列表走后台线程调用 `list_remote_files`）。
 - **主区**：SQL 编辑器 + 结果表 + 分页。`⌘⏎` 运行查询（执行中禁用防重复）；每页 100 行，翻页改写 `LIMIT/OFFSET` 重新查询。
 
 「添加数据源」对话框有「文件 / S3」两个标签：文件标签输入 `s3://` 起始的路径会自动切到 S3 标签；S3 标签同时编辑连接配置（endpoint/access key/secret key/region/use_ssl/url_style）。添加、编辑、移除成功后立即写入配置文件。

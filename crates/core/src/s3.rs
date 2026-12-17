@@ -9,8 +9,11 @@
 #![allow(dead_code)]
 
 use std::env;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use duckdb::Connection;
+use hmac::{Hmac, KeyInit, Mac};
+use sha2::{Digest, Sha256};
 
 use crate::engine::sql_string_literal;
 use crate::error::DuckAnythingError;
@@ -160,6 +163,217 @@ pub fn ensure_httpfs(conn: &Connection) -> Result<(), DuckAnythingError> {
     }
 }
 
+type HmacSha256 = Hmac<Sha256>;
+
+/// SHA-256 of an empty request body (hex).
+const EMPTY_PAYLOAD_SHA256: &str =
+    "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+
+fn hex_encode(bytes: &[u8]) -> String {
+    use std::fmt::Write;
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        let _ = write!(out, "{b:02x}");
+    }
+    out
+}
+
+fn sha256_hex(data: &[u8]) -> String {
+    let digest = Sha256::digest(data);
+    hex_encode(&digest)
+}
+
+fn hmac_sha256(key: &[u8], data: &[u8]) -> Vec<u8> {
+    let mut mac =
+        <HmacSha256 as KeyInit>::new_from_slice(key).expect("HMAC accepts any key length");
+    mac.update(data);
+    mac.finalize().into_bytes().to_vec()
+}
+
+fn signing_key(secret_key: &str, date_stamp: &str, region: &str, service: &str) -> Vec<u8> {
+    let k_date = hmac_sha256(format!("AWS4{secret_key}").as_bytes(), date_stamp.as_bytes());
+    let k_region = hmac_sha256(&k_date, region.as_bytes());
+    let k_service = hmac_sha256(&k_region, service.as_bytes());
+    hmac_sha256(&k_service, b"aws4_request")
+}
+
+/// Signs a SigV4 request and returns the `Authorization` header value.
+///
+/// `canonical_headers` holds one `name:value\n` line per signed header (in the
+/// same order as `signed_headers`, lower-case names); `payload_hash` is the
+/// hex SHA-256 of the request body. `amz_date` is `YYYYMMDD'T'HHMMSS'Z'`.
+#[allow(clippy::too_many_arguments)]
+pub fn sign_request(
+    method: &str,
+    canonical_uri: &str,
+    canonical_query: &str,
+    canonical_headers: &str,
+    signed_headers: &str,
+    payload_hash: &str,
+    region: &str,
+    service: &str,
+    access_key: &str,
+    secret_key: &str,
+    amz_date: &str,
+) -> String {
+    let date_stamp = &amz_date[..amz_date.len().min(8)];
+    let canonical_request = format!(
+        "{method}\n{canonical_uri}\n{canonical_query}\n{canonical_headers}\n{signed_headers}\n{payload_hash}"
+    );
+    let credential_scope = format!("{date_stamp}/{region}/{service}/aws4_request");
+    let string_to_sign = format!(
+        "AWS4-HMAC-SHA256\n{amz_date}\n{credential_scope}\n{}",
+        sha256_hex(canonical_request.as_bytes())
+    );
+    let key = signing_key(secret_key, date_stamp, region, service);
+    let signature = hex_encode(&hmac_sha256(&key, string_to_sign.as_bytes()));
+    format!(
+        "AWS4-HMAC-SHA256 Credential={access_key}/{credential_scope}, SignedHeaders={signed_headers}, Signature={signature}"
+    )
+}
+
+/// Converts days since 1970-01-01 to a proleptic Gregorian `(year, month, day)`
+/// (Howard Hinnant's `civil_from_days`).
+fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    (if m <= 2 { y + 1 } else { y }, m, d)
+}
+
+/// Returns `(amz_date, date_stamp)` in UTC: `YYYYMMDD'T'HHMMSS'Z'` and
+/// `YYYYMMDD`.
+fn utc_timestamps(now: SystemTime) -> (String, String) {
+    let secs = now
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let days = (secs / 86_400) as i64;
+    let rem = secs % 86_400;
+    let (h, m, s) = (rem / 3_600, (rem % 3_600) / 60, rem % 60);
+    let (y, mo, d) = civil_from_days(days);
+    let date_stamp = format!("{y:04}{mo:02}{d:02}");
+    let amz_date = format!("{date_stamp}T{h:02}{m:02}{s:02}Z");
+    (amz_date, date_stamp)
+}
+
+/// Extracts `<Name>...</Name>` values (bucket names) from a ListBuckets XML
+/// response by plain string scanning (no XML parser dependency).
+pub fn parse_bucket_names(xml: &str) -> Vec<String> {
+    const OPEN: &str = "<Name>";
+    const CLOSE: &str = "</Name>";
+    let mut names = Vec::new();
+    let mut rest = xml;
+    while let Some(start) = rest.find(OPEN) {
+        let after = &rest[start + OPEN.len()..];
+        let Some(end) = after.find(CLOSE) else { break };
+        let name = after[..end].trim();
+        if !name.is_empty() {
+            names.push(name.to_string());
+        }
+        rest = &after[end + CLOSE.len()..];
+    }
+    names
+}
+
+/// Resolves the endpoint into `(host[:port], scheme)`. An explicit scheme in
+/// the endpoint (`http://` / `https://`) wins; otherwise `use_ssl` selects it.
+fn endpoint_host_and_scheme(config: &S3Config) -> Result<(String, String), DuckAnythingError> {
+    let endpoint = config
+        .endpoint
+        .as_deref()
+        .map(str::trim)
+        .filter(|e| !e.is_empty())
+        .ok_or_else(|| {
+            DuckAnythingError::Config("未配置 S3（DUCKANYTHING_S3_ENDPOINT 为空）".to_string())
+        })?;
+    let endpoint = endpoint.trim_end_matches('/');
+    let (scheme, host) = if let Some(rest) = endpoint.strip_prefix("https://") {
+        ("https", rest)
+    } else if let Some(rest) = endpoint.strip_prefix("http://") {
+        ("http", rest)
+    } else if config.use_ssl_or_default() {
+        ("https", endpoint)
+    } else {
+        ("http", endpoint)
+    };
+    let host = host.split('/').next().unwrap_or(host).trim().to_string();
+    if host.is_empty() {
+        return Err(DuckAnythingError::Config(format!(
+            "invalid S3 endpoint '{endpoint}'"
+        )));
+    }
+    Ok((host, scheme.to_string()))
+}
+
+/// Lists all buckets via the S3 ListBuckets API (`GET /`, SigV4 signed).
+///
+/// Works with S3 and MinIO; the endpoint host is used path-style regardless of
+/// `url_style`. Returns bucket names (without the `s3://` scheme).
+pub fn list_buckets(
+    config: &S3Config,
+    timeout_secs: u64,
+) -> Result<Vec<String>, DuckAnythingError> {
+    let (host, scheme) = endpoint_host_and_scheme(config)?;
+    let region = config.region_or_default();
+    let access_key = config.access_key_id.as_deref().unwrap_or("");
+    let secret_key = config.secret_access_key.as_deref().unwrap_or("");
+    let (amz_date, _) = utc_timestamps(SystemTime::now());
+    let canonical_headers = format!(
+        "host:{host}\nx-amz-content-sha256:{EMPTY_PAYLOAD_SHA256}\nx-amz-date:{amz_date}\n"
+    );
+    let signed_headers = "host;x-amz-content-sha256;x-amz-date";
+    let authorization = sign_request(
+        "GET",
+        "/",
+        "",
+        &canonical_headers,
+        signed_headers,
+        EMPTY_PAYLOAD_SHA256,
+        region,
+        "s3",
+        access_key,
+        secret_key,
+        &amz_date,
+    );
+    let url = format!("{scheme}://{host}/");
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs(timeout_secs.max(1))))
+        .http_status_as_error(false)
+        .build()
+        .into();
+    let mut response = agent
+        .get(&url)
+        .header("Authorization", &authorization)
+        .header("x-amz-content-sha256", EMPTY_PAYLOAD_SHA256)
+        .header("x-amz-date", &amz_date)
+        .call()
+        .map_err(|e| {
+            DuckAnythingError::PathValidation(format!(
+                "list buckets request to {url} failed: {e}"
+            ))
+        })?;
+    let status = response.status().as_u16();
+    let body = response.body_mut().read_to_string().map_err(|e| {
+        DuckAnythingError::PathValidation(format!(
+            "list buckets response from {url} could not be read: {e}"
+        ))
+    })?;
+    if !(200..300).contains(&status) {
+        let snippet: String = body.trim().chars().take(300).collect();
+        return Err(DuckAnythingError::PathValidation(format!(
+            "list buckets failed with HTTP {status}: {snippet}"
+        )));
+    }
+    Ok(parse_bucket_names(&body))
+}
+
 fn parse_bool(name: &str, raw: &str) -> Result<bool, DuckAnythingError> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "true" | "1" => Ok(true),
@@ -241,5 +455,82 @@ mod tests {
         .unwrap();
         assert!(!cfg.is_configured());
         assert!(cfg.set_statements().is_empty());
+    }
+
+    #[test]
+    fn sigv4_matches_aws_get_object_test_vector() {
+        // AWS SigV4 documentation example: GET object with a Range header.
+        let headers = format!(
+            "host:examplebucket.s3.amazonaws.com\nrange:bytes=0-9\nx-amz-content-sha256:{}x-amz-date:20130524T000000Z\n",
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\n"
+        );
+        let auth = sign_request(
+            "GET",
+            "/test.txt",
+            "",
+            &headers,
+            "host;range;x-amz-content-sha256;x-amz-date",
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            "us-east-1",
+            "s3",
+            "AKIAIOSFODNN7EXAMPLE",
+            "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+            "20130524T000000Z",
+        );
+        assert_eq!(
+            auth,
+            "AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20130524/us-east-1/s3/aws4_request, SignedHeaders=host;range;x-amz-content-sha256;x-amz-date, Signature=f0e8bdb87c964420e857bd35b5d6ed310bd44f0170aba48dd91039c6036bdb41"
+        );
+    }
+
+    #[test]
+    fn utc_timestamps_format_dates() {
+        assert_eq!(
+            utc_timestamps(UNIX_EPOCH),
+            ("19700101T000000Z".to_string(), "19700101".to_string())
+        );
+        let epoch_2013 = UNIX_EPOCH + std::time::Duration::from_secs(1_369_353_600);
+        assert_eq!(
+            utc_timestamps(epoch_2013),
+            ("20130524T000000Z".to_string(), "20130524".to_string())
+        );
+    }
+
+    #[test]
+    fn parse_bucket_names_extracts_names_and_handles_empty() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<ListAllMyBucketsResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
+  <Owner><ID>owner-id</ID><DisplayName>owner</DisplayName></Owner>
+  <Buckets>
+    <Bucket><Name>alpha</Name><CreationDate>2024-01-01T00:00:00.000Z</CreationDate></Bucket>
+    <Bucket><Name>beta</Name><CreationDate>2024-01-02T00:00:00.000Z</CreationDate></Bucket>
+  </Buckets>
+</ListAllMyBucketsResult>"#;
+        assert_eq!(parse_bucket_names(xml), vec!["alpha", "beta"]);
+        assert!(parse_bucket_names("").is_empty());
+        assert!(parse_bucket_names("<Buckets></Buckets>").is_empty());
+    }
+
+    #[test]
+    fn endpoint_scheme_prefers_explicit_scheme() {
+        let mut cfg = S3Config {
+            endpoint: Some("http://127.0.0.1:9000/".into()),
+            use_ssl: Some(true),
+            ..S3Config::default()
+        };
+        assert_eq!(
+            endpoint_host_and_scheme(&cfg).unwrap(),
+            ("127.0.0.1:9000".to_string(), "http".to_string())
+        );
+        cfg.endpoint = Some("minio.local:9000".into());
+        assert_eq!(
+            endpoint_host_and_scheme(&cfg).unwrap(),
+            ("minio.local:9000".to_string(), "https".to_string())
+        );
+        cfg.use_ssl = Some(false);
+        assert_eq!(
+            endpoint_host_and_scheme(&cfg).unwrap(),
+            ("minio.local:9000".to_string(), "http".to_string())
+        );
     }
 }

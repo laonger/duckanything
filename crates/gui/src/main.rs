@@ -26,7 +26,8 @@ use gpui_kit::{
 };
 
 use crate::browser::{
-    BrowserState, LIST_LIMIT, browser_visible, display_name, insert_at_cursor, is_dir_entry,
+    BrowserState, LIST_LIMIT, browser_visible, display_name, insert_at_cursor, is_bucket_root,
+    is_dir_entry,
 };
 use crate::ds::{
     DataSourcesConfig, MountRecord, S3Section, s3_config_to_section, s3_section_to_config,
@@ -293,7 +294,7 @@ impl AppState {
         });
         let browser_prefix_input = cx.new(|cx| InputState::new(window, cx));
         browser_prefix_input.update(cx, |state, cx| {
-            state.set_placeholder("s3://bucket/（回车列出）", window, cx)
+            state.set_placeholder("留空列出 bucket，或 s3://bucket/（回车）", window, cx)
         });
 
         let table = cx.new(|cx| {
@@ -569,8 +570,11 @@ impl AppState {
     }
 
     /// Lists the prefix typed in the browser panel (or the current prefix when
-    /// the input is empty) with `engine.list_remote_files` on a background
-    /// thread. The result (or the error) is shown inside the panel.
+    /// the input is empty). At the bucket root (blank or a bare scheme like
+    /// `s3://`) it lists buckets via `engine.list_s3_buckets` and maps names to
+    /// `s3://<name>/` directory entries; otherwise it lists objects via
+    /// `engine.list_remote_files`. Runs on a background thread; the result (or
+    /// the error) is shown inside the panel.
     fn refresh_browser(&mut self, cx: &mut Context<Self>) {
         if !browser_visible(&self.config.s3) {
             return;
@@ -581,19 +585,23 @@ impl AppState {
         } else {
             typed
         };
-        if raw.is_empty() {
-            self.browser
-                .fail("请输入 S3 前缀（例如 s3://bucket/）".to_string());
-            cx.notify();
-            return;
-        }
         let prefix = self.browser.navigate(&raw);
+        let at_bucket_root = is_bucket_root(&prefix);
         self.browser_loading = true;
         self.browser_generation += 1;
         let generation = self.browser_generation;
         let engine = Arc::clone(&self.engine);
         let task = cx.background_spawn(async move {
-            engine.list_remote_files(&prefix, LIST_LIMIT)
+            if at_bucket_root {
+                engine.list_s3_buckets().map(|names| {
+                    names
+                        .into_iter()
+                        .map(|name| format!("s3://{name}/"))
+                        .collect::<Vec<_>>()
+                })
+            } else {
+                engine.list_remote_files(&prefix, LIST_LIMIT)
+            }
         });
         cx.spawn(async move |this, cx| {
             let result = task.await;

@@ -813,6 +813,25 @@ impl Engine {
             .collect())
     }
 
+    /// Lists all buckets on the configured S3/MinIO endpoint via the S3
+    /// ListBuckets API (SigV4 signed). Returns bucket names without the
+    /// `s3://` scheme. Requires `DUCKANYTHING_S3_ENDPOINT` (or an explicit
+    /// `S3Config` with an endpoint).
+    pub fn list_s3_buckets(&self) -> Result<Vec<String>, DuckAnythingError> {
+        let configured = self
+            .s3
+            .endpoint
+            .as_deref()
+            .map(|e| !e.trim().is_empty())
+            .unwrap_or(false);
+        if !configured {
+            return Err(DuckAnythingError::Config(
+                "未配置 S3：请设置 DUCKANYTHING_S3_ENDPOINT".to_string(),
+            ));
+        }
+        crate::s3::list_buckets(&self.s3, self.timeout_secs)
+    }
+
     /// Loads the httpfs extension and applies S3 settings on the current
     /// connection if not done yet (no-op afterwards). Shared by remote mounts
     /// and remote listings so both stay lazily initialized.
@@ -3132,6 +3151,35 @@ mod tests {
         let engine = Engine::new(&Config::default()).unwrap();
         let err = engine.list_remote_files("data/*.csv", 10).unwrap_err();
         assert!(matches!(err, DuckAnythingError::PathValidation(_)), "{err:?}");
+    }
+
+    #[test]
+    fn list_s3_buckets_unconfigured_errors() {
+        let engine = Engine::new_with_s3(&Config::default(), None).unwrap();
+        let err = engine.list_s3_buckets().unwrap_err();
+        assert!(matches!(err, DuckAnythingError::Config(_)), "{err:?}");
+        assert!(err.to_string().contains("未配置 S3"), "{err}");
+    }
+
+    /// E2E against a live S3/MinIO endpoint. Gated on env:
+    /// - `DUCKANYTHING_S3_*` — endpoint/credentials read by `Engine::new`
+    #[test]
+    #[ignore = "requires network access"]
+    fn list_buckets_live_minio_e2e() {
+        let configured = std::env::var("DUCKANYTHING_S3_ENDPOINT")
+            .map(|v| !v.trim().is_empty())
+            .unwrap_or(false);
+        if !configured {
+            return; // not configured — skip silently
+        }
+        let engine = Engine::new(&Config::default()).unwrap();
+        let buckets = engine.list_s3_buckets().unwrap();
+        println!("list_buckets → {} buckets", buckets.len());
+        for b in buckets.iter().take(10) {
+            println!("  {b}");
+        }
+        assert!(!buckets.is_empty(), "expected at least one bucket");
+        assert!(buckets.iter().all(|b| !b.trim().is_empty()));
     }
 
     /// Network-gated: downloads the httpfs extension on first run.

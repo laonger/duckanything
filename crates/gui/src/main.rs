@@ -188,8 +188,10 @@ struct AppState {
     browser: BrowserState,
     /// Prefix input at the top of the browser panel.
     browser_prefix_input: Entity<InputState>,
-    /// Whether the browser panel is collapsed to a narrow strip.
-    browser_collapsed: bool,
+    /// Whether the browser panel is open. It only appears after the user
+    /// clicks the S3 source row (or drills into a bucket) and disappears —
+    /// not collapses — when they close it or pick another file source.
+    browser_open: bool,
     /// A `list_remote_files` call is in flight.
     browser_loading: bool,
     /// Bumped per listing so stale background results are ignored.
@@ -500,7 +502,7 @@ impl AppState {
             },
             browser: BrowserState::default(),
             browser_prefix_input,
-            browser_collapsed: false,
+            browser_open: false,
             browser_loading: false,
             browser_generation: 0,
             mcp_dialog_open: false,
@@ -1189,6 +1191,9 @@ impl AppState {
                 .on_click(cx.listener(move |this, _, window, cx| {
                     let sql = template_sql(&click_view);
                     this.set_sql(&sql, window, cx);
+                    // Picking a local file source is unrelated to the S3
+                    // browser: hide the panel so it does not linger.
+                    this.browser_open = false;
                     if click_ok {
                         this.run_current_query(cx);
                     } else {
@@ -1274,7 +1279,7 @@ impl AppState {
                 .cursor_pointer()
                 .hover(|style| style.bg(rgb(BG_ROW_HOVER)))
                 .on_click(cx.listener(|this, _, window, cx| {
-                    this.browser_collapsed = false;
+                    this.browser_open = true;
                     this.open_browser_prefix("s3://", window, cx);
                 }))
                 .child(
@@ -1614,33 +1619,12 @@ impl AppState {
             .into_any_element()
     }
 
-    /// MinIO/S3 file browser panel: shown between the sidebar and the SQL
-    /// editor only when an S3 endpoint is configured. Collapses to a narrow
-    /// strip via the ◂ button. Directory rows drill in on click; file rows
-    /// insert their quoted `s3://` path into the editor on double-click.
+    /// MinIO/S3 file browser panel: appears between the sidebar and the SQL
+    /// editor only after the user opens it via the S3 source row, and
+    /// disappears entirely via the ◂ button (no collapsed strip). Directory
+    /// rows drill in on click; file rows insert their quoted `s3://` path
+    /// into the editor on double-click.
     fn render_browser(&self, cx: &Context<Self>) -> AnyElement {
-        if self.browser_collapsed {
-            return div()
-                .w(px(28.0))
-                .h_full()
-                .flex()
-                .flex_col()
-                .items_center()
-                .py_2()
-                .bg(rgb(BG_PANEL))
-                .child(
-                    Button::new("browser-expand")
-                        .label("▸")
-                        .ghost()
-                        .compact()
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.browser_collapsed = false;
-                            cx.notify();
-                        })),
-                )
-                .into_any_element();
-        }
-
         let mut rows = Vec::new();
         for (idx, entry) in self.browser.entries.iter().enumerate() {
             let is_dir = is_dir_entry(entry);
@@ -1726,7 +1710,19 @@ impl AppState {
                     .flex_row()
                     .items_center()
                     .justify_between()
-                    .child(div().text_sm().text_color(rgb(TEXT)).child("MinIO 文件"))
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(rgb(TEXT))
+                            .truncate()
+                            .child(format!(
+                                "{} 文件",
+                                alias_or_fallback(
+                                    self.config.s3.as_ref().and_then(|s| s.alias.as_deref()),
+                                    "S3",
+                                )
+                            )),
+                    )
                     .child(
                         div()
                             .flex()
@@ -1760,7 +1756,7 @@ impl AppState {
                                     .ghost()
                                     .compact()
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        this.browser_collapsed = true;
+                                        this.browser_open = false;
                                         cx.notify();
                                     })),
                             ),
@@ -2288,7 +2284,8 @@ impl Render for AppState {
                     .min_h_0()
                     .child(self.render_sidebar(cx))
                     .children(
-                        browser_visible(&self.config.s3).then(|| self.render_browser(cx)),
+                        (self.browser_open && browser_visible(&self.config.s3))
+                            .then(|| self.render_browser(cx)),
                     )
                     .child(self.render_main(cx))
                     .children(self.detail_open.then(|| self.render_detail_panel(cx))),

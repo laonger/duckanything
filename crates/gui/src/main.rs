@@ -6,20 +6,28 @@
 //! "add data source" dialog (file / S3).
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Instant;
 
 use duckanything_core::engine::Engine;
+use duckanything_core::format::{QueryResult, cell_to_string};
 use duckanything_core::security::Config;
 use duckanything_core::s3::S3Config;
+use gpui_kit::component::Disableable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
-use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
+use gpui_kit::component::table::{Column, DataTable, TableDelegate, TableState};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, AppContext, Entity, Subscription, Window, WindowOptions, div, px, rgb, rgba,
+    AnyElement, App, AppContext, Entity, Subscription, Window, WindowOptions, div, px, rgb, rgba,
 };
 
 use crate::ds::{
     DataSourcesConfig, MountRecord, S3Section, s3_config_to_section, s3_section_to_config,
+};
+use crate::query::{
+    PAGE_SIZE, Pagination, count_query, count_value, is_count_query, rewrite_pagination,
 };
 use crate::sources::{
     RestoreOutcome, SourceError, add_mount, apply_s3_change, edit_mount, needs_rebuild,
@@ -56,13 +64,101 @@ struct AddDialog {
     url_style: Entity<InputState>,
 }
 
+/// Backing delegate for the result `DataTable`: dynamic columns and
+/// pre-formatted cell text from the current `QueryResult`.
+struct ResultsDelegate {
+    columns: Vec<String>,
+    rows: Vec<Vec<String>>,
+}
+
+impl ResultsDelegate {
+    fn set(&mut self, result: QueryResult) {
+        self.columns = result.columns;
+        self.rows = result
+            .rows
+            .iter()
+            .map(|row| row.iter().map(cell_to_string).collect())
+            .collect();
+    }
+
+    fn clear(&mut self) {
+        self.columns.clear();
+        self.rows.clear();
+    }
+}
+
+impl TableDelegate for ResultsDelegate {
+    fn columns_count(&self, _: &App) -> usize {
+        self.columns.len()
+    }
+
+    fn rows_count(&self, _: &App) -> usize {
+        self.rows.len()
+    }
+
+    fn column(&self, col_ix: usize, _: &App) -> Column {
+        let name = self.columns.get(col_ix).cloned().unwrap_or_default();
+        let header_chars = name.chars().count();
+        let cell_chars = self
+            .rows
+            .iter()
+            .filter_map(|row| row.get(col_ix))
+            .map(|text| text.chars().count())
+            .max()
+            .unwrap_or(0);
+        let chars = header_chars.max(cell_chars).clamp(4, 32);
+        let width = chars as f32 * 8.0 + 24.0;
+        Column::new(name.clone(), name).width(px(width))
+    }
+
+    fn render_td(
+        &mut self,
+        row_ix: usize,
+        col_ix: usize,
+        _: &mut Window,
+        _: &mut Context<TableState<Self>>,
+    ) -> impl IntoElement {
+        let text = self
+            .rows
+            .get(row_ix)
+            .and_then(|row| row.get(col_ix))
+            .cloned()
+            .unwrap_or_default();
+        div().px_2().truncate().child(text)
+    }
+
+    fn cell_text(&self, row_ix: usize, col_ix: usize, _: &App) -> String {
+        self.rows
+            .get(row_ix)
+            .and_then(|row| row.get(col_ix))
+            .cloned()
+            .unwrap_or_default()
+    }
+}
+
 /// Application state held by the single gpui entity.
 struct AppState {
-    engine: Engine,
+    engine: Arc<Engine>,
     config: DataSourcesConfig,
     base: PathBuf,
     outcomes: Vec<RestoreOutcome>,
-    sql_text: String,
+    /// Multi-line SQL editor state.
+    sql_input: Entity<TextareaState>,
+    /// A page query (or its background `count(*)`) is in flight.
+    running: bool,
+    /// Page position of the result shown in `table`.
+    pagination: Pagination,
+    /// Remaining rows of the last query, plus elapsed time (status bar).
+    result_rows: usize,
+    elapsed_ms: Option<u128>,
+    /// Set when the engine truncated the result at `max_rows`.
+    truncated: bool,
+    /// The SQL the user ran (before pagination rewriting); paging reuses it.
+    last_base_sql: Option<String>,
+    /// SQL execution error shown in place of results / in the status bar.
+    query_error: Option<String>,
+    /// Result grid backed by the gpui-component `DataTable`.
+    table: Entity<TableState<ResultsDelegate>>,
     /// Non-dialog error/status message shown in the status bar.
     notice: Option<String>,
     dialog: AddDialog,
@@ -125,7 +221,7 @@ impl AppState {
     fn new(
         window: &mut Window,
         cx: &mut Context<Self>,
-        engine: Engine,
+        engine: Arc<Engine>,
         config: DataSourcesConfig,
         base: PathBuf,
         outcomes: Vec<RestoreOutcome>,
@@ -138,6 +234,26 @@ impl AppState {
         let secret_key = cx.new(|cx| InputState::new(window, cx).masked(true));
         let region = cx.new(|cx| InputState::new(window, cx).default_value("us-east-1"));
         let url_style = cx.new(|cx| InputState::new(window, cx).default_value("path"));
+
+        let sql_input = cx.new(|cx| TextareaState::new(window, cx));
+        sql_input.update(cx, |state, cx| {
+            state.set_placeholder(
+                "输入 SQL，⌘⏎ 执行（点击左侧数据源插入模板）",
+                window,
+                cx,
+            )
+        });
+
+        let table = cx.new(|cx| {
+            TableState::new(
+                ResultsDelegate {
+                    columns: Vec::new(),
+                    rows: Vec::new(),
+                },
+                window,
+                cx,
+            )
+        });
 
         // Typing an `s3://` path in the file tab switches to the S3 tab
         // instead of reporting a validation error (§4.0).
@@ -153,12 +269,28 @@ impl AppState {
             }
         });
 
+        // ⌘⏎ (Ctrl+Enter on other platforms) in the editor runs the SQL.
+        let run_subscription =
+            cx.subscribe(&sql_input, |this: &mut AppState, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::PressEnter { secondary: true, .. }) {
+                    this.run_current_query(cx);
+                }
+            });
+
         Self {
             engine,
             config,
             base,
             outcomes,
-            sql_text: String::new(),
+            sql_input,
+            running: false,
+            pagination: Pagination::new(PAGE_SIZE),
+            result_rows: 0,
+            elapsed_ms: None,
+            truncated: false,
+            last_base_sql: None,
+            query_error: None,
+            table,
             notice,
             dialog: AddDialog {
                 open: false,
@@ -174,8 +306,125 @@ impl AppState {
                 region,
                 url_style,
             },
-            _subscriptions: vec![subscription],
+            _subscriptions: vec![subscription, run_subscription],
         }
+    }
+
+    /// Reads the editor text and starts a fresh query from page 0.
+    fn run_current_query(&mut self, cx: &mut Context<Self>) {
+        if self.running {
+            return;
+        }
+        let sql = self.sql_input.read(cx).value().trim().to_string();
+        if sql.is_empty() {
+            self.query_error = Some("SQL 不能为空".to_string());
+            cx.notify();
+            return;
+        }
+        self.start_query(sql, 0, true, cx);
+    }
+
+    /// Rewrites the editor SQL for `page` and runs it off the UI thread.
+    fn start_query(&mut self, base_sql: String, page: u64, new_query: bool, cx: &mut Context<Self>) {
+        if self.running {
+            return;
+        }
+        if new_query {
+            self.pagination.page_size = PAGE_SIZE;
+            self.pagination.reset();
+            self.last_base_sql = Some(base_sql.clone());
+            self.truncated = false;
+        }
+        self.pagination.page = page;
+        self.query_error = None;
+        self.running = true;
+        cx.notify();
+
+        let page_size = self.pagination.page_size;
+        let paged_sql = rewrite_pagination(&base_sql, self.pagination.page, page_size);
+        let engine = Arc::clone(&self.engine);
+        let want_count = new_query && !is_count_query(&base_sql);
+        let task = cx.background_spawn(async move {
+            let started = Instant::now();
+            let result = engine.run_query(&paged_sql);
+            let elapsed_ms = started.elapsed().as_millis();
+            let total = match &result {
+                Ok(_) if want_count => engine
+                    .run_query(&count_query(&base_sql))
+                    .ok()
+                    .and_then(|r| count_value(&r)),
+                _ => None,
+            };
+            (result, elapsed_ms, total)
+        });
+        cx.spawn(async move |this, cx| {
+            let (result, elapsed_ms, total) = task.await;
+            let _ = this.update(cx, |this, cx| {
+                this.running = false;
+                match result {
+                    Ok(query_result) => {
+                        let rows = query_result.rows.len();
+                        this.result_rows = rows;
+                        this.elapsed_ms = Some(elapsed_ms);
+                        this.truncated = query_result.truncated.is_some();
+                        // A short page means the end of the result set: it
+                        // bounds the total when count(*) did not run.
+                        if this.pagination.total_rows.is_none()
+                            && rows < page_size as usize
+                        {
+                            this.pagination.total_rows =
+                                Some(this.pagination.offset() + rows as u64);
+                        }
+                        if let Some(total) = total {
+                            this.pagination.total_rows = Some(total);
+                        }
+                        this.table.update(cx, |state, cx| {
+                            state.delegate_mut().set(query_result);
+                            state.refresh(cx);
+                        });
+                    }
+                    Err(e) => {
+                        this.query_error = Some(e.to_string());
+                        this.elapsed_ms = None;
+                        this.result_rows = 0;
+                        this.table.update(cx, |state, cx| {
+                            state.delegate_mut().clear();
+                            state.refresh(cx);
+                        });
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Moves to the previous/next page using the last executed query.
+    fn goto_page(&mut self, prev: bool, cx: &mut Context<Self>) {
+        if self.running {
+            return;
+        }
+        let Some(base) = self.last_base_sql.clone() else {
+            return;
+        };
+        if prev {
+            if !self.pagination.can_prev() {
+                return;
+            }
+            self.pagination.prev();
+        } else {
+            if !self.pagination.can_next() {
+                return;
+            }
+            self.pagination.next();
+        }
+        let page = self.pagination.page;
+        self.start_query(base, page, false, cx);
+    }
+
+    fn set_sql(&mut self, sql: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.sql_input
+            .update(cx, |state, cx| state.set_value(sql.to_string(), window, cx));
     }
 
     /// Prefills the S3 tab from the engine's current S3 configuration.
@@ -384,7 +633,7 @@ impl AppState {
 
         match apply_s3_change(&Config::default(), &self.base, &mut self.config, &section) {
             Ok((engine, outcomes)) => {
-                self.engine = engine;
+                self.engine = Arc::new(engine);
                 self.outcomes = outcomes;
                 self.dialog.open = false;
                 self.dialog.error = None;
@@ -467,6 +716,7 @@ impl AppState {
             let group = format!("source-row-{idx}");
 
             let click_view = view_name.clone();
+            let click_ok = !failed;
             let edit_path = path.clone();
             let edit_alias = outcome.record.alias.clone();
             let remove_path = path.clone();
@@ -484,9 +734,14 @@ impl AppState {
                 .rounded(px(4.0))
                 .cursor_pointer()
                 .hover(|style| style.bg(rgb(BG_ROW_HOVER)))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.sql_text = template_sql(&click_view);
-                    cx.notify();
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    let sql = template_sql(&click_view);
+                    this.set_sql(&sql, window, cx);
+                    if click_ok {
+                        this.run_current_query(cx);
+                    } else {
+                        cx.notify();
+                    }
                 }))
                 .child(
                     div()
@@ -586,47 +841,141 @@ impl AppState {
             .into_any_element()
     }
 
-    fn render_main(&self) -> AnyElement {
-        let editor_text = if self.sql_text.is_empty() {
-            "点击左侧已挂载的数据源插入查询模板".to_string()
+    fn render_main(&self, cx: &Context<Self>) -> AnyElement {
+        let run_label = if self.running { "执行中…" } else { "▶ 运行 ⌘⏎" };
+        let toolbar = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(TEXT_MUTED))
+                    .child("SQL Editor"),
+            )
+            .child(
+                Button::new("run-query")
+                    .label(run_label)
+                    .primary()
+                    .compact()
+                    .disabled(self.running)
+                    .on_click(cx.listener(|this, _, _, cx| this.run_current_query(cx))),
+            );
+
+        let editor = div().w_full().rounded(px(6.0)).bg(rgb(BG_EDITOR)).p_2().child(
+            Textarea::new(&self.sql_input)
+                .aria_label("SQL 编辑器")
+                .h(px(120.0))
+                .w_full(),
+        );
+
+        let has_columns = !self.table.read(cx).delegate().columns.is_empty();
+        let results: AnyElement = if has_columns {
+            div()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .rounded(px(6.0))
+                .overflow_hidden()
+                .child(DataTable::new(&self.table).stripe(true).bordered(true))
+                .into_any_element()
         } else {
-            self.sql_text.clone()
+            let (hint, color) = match &self.query_error {
+                Some(error) => (error.clone(), TEXT_ERROR),
+                None => ("运行查询后结果显示在这里".to_string(), TEXT_MUTED),
+            };
+            div()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .rounded(px(6.0))
+                .bg(rgb(BG_EDITOR))
+                .flex()
+                .items_center()
+                .justify_center()
+                .p_3()
+                .child(div().text_sm().text_color(rgb(color)).child(hint))
+                .into_any_element()
         };
+
+        let page_label = match self.pagination.page_count() {
+            Some(pages) => format!("第 {}/{} 页", self.pagination.page + 1, pages),
+            None => format!("第 {} 页", self.pagination.page + 1),
+        };
+        let can_prev = self.pagination.can_prev() && !self.running;
+        let can_next = self.pagination.can_next() && !self.running;
+        let pagination_bar = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_2()
+            .child(
+                Button::new("page-prev")
+                    .label("◀ 上一页")
+                    .compact()
+                    .disabled(!can_prev)
+                    .on_click(cx.listener(|this, _, _, cx| this.goto_page(true, cx))),
+            )
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(rgb(TEXT_MUTED))
+                    .child(page_label),
+            )
+            .child(
+                Button::new("page-next")
+                    .label("下一页 ▶")
+                    .compact()
+                    .disabled(!can_next)
+                    .on_click(cx.listener(|this, _, _, cx| this.goto_page(false, cx))),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(TEXT_MUTED))
+                    .child(format!("每页 {PAGE_SIZE} 行")),
+            );
+
         div()
             .flex()
             .flex_1()
             .h_full()
             .min_w_0()
+            .min_h_0()
             .flex()
             .flex_col()
             .gap_2()
             .p_4()
             .bg(rgb(BG_MAIN))
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(rgb(TEXT_MUTED))
-                    .child("SQL Editor / Results"),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .w_full()
-                    .rounded(px(6.0))
-                    .bg(rgb(BG_EDITOR))
-                    .p_3()
-                    .text_sm()
-                    .text_color(rgb(TEXT))
-                    .child(editor_text),
-            )
+            .child(toolbar)
+            .child(editor)
+            .child(results)
+            .child(pagination_bar)
             .into_any_element()
     }
 
     fn render_status_bar(&self) -> AnyElement {
-        let (text, color) = match &self.notice {
-            Some(error) => (error.clone(), TEXT_ERROR),
-            None => (
+        let (text, color) = match (&self.query_error, &self.notice) {
+            (Some(error), _) => (format!("✗ {error}"), TEXT_ERROR),
+            (None, Some(error)) => (error.clone(), TEXT_ERROR),
+            (None, None) if self.running => ("执行中…".to_string(), TEXT_MUTED),
+            (None, None) if self.last_base_sql.is_some() => {
+                let pages = match self.pagination.page_count() {
+                    Some(pages) => format!("{}/{}", self.pagination.page + 1, pages),
+                    None => format!("{}/?", self.pagination.page + 1),
+                };
+                let mut text = format!(
+                    "{} 行 · {} ms · 第 {pages} 页",
+                    self.result_rows,
+                    self.elapsed_ms.unwrap_or(0)
+                );
+                if self.truncated {
+                    text.push_str(" · 已截断");
+                }
+                (text, TEXT_MUTED)
+            }
+            _ => (
                 format!("就绪 · {} 个数据源", self.outcomes.len()),
                 TEXT_MUTED,
             ),
@@ -838,7 +1187,7 @@ impl Render for AppState {
                     .flex_1()
                     .min_h_0()
                     .child(self.render_sidebar(cx))
-                    .child(self.render_main()),
+                    .child(self.render_main(cx)),
             )
             .child(self.render_status_bar());
         if self.dialog.open {
@@ -883,7 +1232,7 @@ fn main() {
                         AppState::new(
                             window,
                             cx,
-                            engine,
+                            Arc::new(engine),
                             config,
                             base.clone(),
                             outcomes,
@@ -939,4 +1288,5 @@ mod tests {
 }
 
 mod ds;
+mod query;
 mod sources;

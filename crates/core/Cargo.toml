@@ -1,16 +1,14 @@
 [package]
 name = "duckanything-core"
-version = "0.1.0"
-edition = "2024"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
 description = "DuckDB-backed read-only query engine for CSV/JSON/Parquet/SQLite and remote files"
-license = "MIT"
 
 [dependencies]
 duckdb = { version = "1.1", features = ["bundled", "json", "parquet"] }
 rusqlite = { version = "0.43.0", features = ["bundled"] }
-serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-thiserror = "2"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 ureq = { version = "3", default-features = false, features = ["rustls"] }

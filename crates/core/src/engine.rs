@@ -995,11 +995,10 @@ impl Engine {
     fn s3_config_for_pattern(&self, pattern: &str) -> S3Config {
         if let Ok((bucket, _, _)) = split_s3_pattern(pattern) {
             let guard = self.inner.lock().unwrap();
-            if let Some(conn_id) = guard.s3_buckets.get(&bucket) {
-                if let Some((_, config)) = guard.s3_connections.iter().find(|(id, _)| id == conn_id)
-                {
-                    return config.clone();
-                }
+            if let Some(conn_id) = guard.s3_buckets.get(&bucket)
+                && let Some((_, config)) = guard.s3_connections.iter().find(|(id, _)| id == conn_id)
+            {
+                return config.clone();
             }
         }
         self.s3.clone()
@@ -1063,7 +1062,10 @@ impl Engine {
 
     /// Like [`Self::list_s3_buckets`], but for the named connection
     /// `connection_id`.
-    pub fn list_s3_buckets_for(&self, connection_id: &str) -> Result<Vec<String>, DuckAnythingError> {
+    pub fn list_s3_buckets_for(
+        &self,
+        connection_id: &str,
+    ) -> Result<Vec<String>, DuckAnythingError> {
         let config = self.s3_connection_config(connection_id).ok_or_else(|| {
             DuckAnythingError::Config(format!("unknown S3 connection '{connection_id}'"))
         })?;
@@ -1093,10 +1095,7 @@ impl Engine {
         self.ensure_remote_ready_inner(&mut guard)
     }
 
-    fn ensure_remote_ready_inner(
-        &self,
-        guard: &mut EngineInner,
-    ) -> Result<(), DuckAnythingError> {
+    fn ensure_remote_ready_inner(&self, guard: &mut EngineInner) -> Result<(), DuckAnythingError> {
         if guard.httpfs_loaded && !guard.s3_secrets_dirty {
             return Ok(());
         }
@@ -1134,9 +1133,7 @@ impl Engine {
                 continue;
             };
             if let Some((_, config)) = guard.s3_connections.iter().find(|(id, _)| id == conn_id) {
-                out.extend(crate::s3::scoped_secret_statements(
-                    conn_id, config, bucket,
-                ));
+                out.extend(crate::s3::scoped_secret_statements(conn_id, config, bucket));
             }
         }
         out
@@ -1171,11 +1168,11 @@ impl Engine {
                 return Err(e);
             }
             let scoped = self.scoped_secret_statements(&guard);
-            if !scoped.is_empty() {
-                if let Err(e) = new_conn.execute_batch(&scoped.join("; ")) {
-                    tracing::warn!(error = %e, "rebuild failed: cannot apply S3 secrets");
-                    return Err(e.into());
-                }
+            if !scoped.is_empty()
+                && let Err(e) = new_conn.execute_batch(&scoped.join("; "))
+            {
+                tracing::warn!(error = %e, "rebuild failed: cannot apply S3 secrets");
+                return Err(e.into());
             }
         }
         for m in &mounted {

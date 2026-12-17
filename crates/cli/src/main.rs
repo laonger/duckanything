@@ -63,7 +63,9 @@ fn cmd_serve(http: bool, host: &str, port: u16) -> i32 {
         Err(e) => return fail(&DuckAnythingError::Io(std::io::Error::other(e))),
     };
     let result = if http {
-        runtime.block_on(duckanything_mcp::server::run_http_server(&config, host, port))
+        runtime.block_on(duckanything_mcp::server::run_http_server(
+            &config, host, port,
+        ))
     } else {
         runtime.block_on(duckanything_mcp::server::run_server(&config))
     };

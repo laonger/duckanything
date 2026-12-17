@@ -94,7 +94,7 @@ pub fn find_by_path(engine: &Engine, path: &str) -> Option<MountedFile> {
     engine
         .list_views()
         .into_iter()
-        .find(|m| m.file_path == PathBuf::from(path))
+        .find(|m| m.file_path == *path)
 }
 
 /// Mounts `path` (with optional alias) and appends a record to the config,
@@ -267,6 +267,7 @@ pub fn restore_mounts(engine: &Engine, cfg: &DataSourcesConfig) -> Vec<RestoreOu
 
 /// Whether an S3 connection change requires an engine rebuild: true when the
 /// new effective config differs from the engine's current one.
+#[cfg(test)]
 pub fn needs_rebuild(current: &S3Config, next: Option<&S3Config>) -> bool {
     let empty = S3Config::default();
     match next {
@@ -585,18 +586,23 @@ mod tests {
             region: Some("eu-west-1".into()),
             ..Default::default()
         };
-        let (engine2, _) =
-            apply_s3_change(&Config::default(), &base, &mut cfg, &first).unwrap();
-        assert_eq!(engine2.s3_config().endpoint.as_deref(), Some("http://127.0.0.1:9000"));
-        let (engine2, _) =
-            apply_s3_change(&Config::default(), &base, &mut cfg, &second).unwrap();
+        let (engine2, _) = apply_s3_change(&Config::default(), &base, &mut cfg, &first).unwrap();
+        assert_eq!(
+            engine2.s3_config().endpoint.as_deref(),
+            Some("http://127.0.0.1:9000")
+        );
+        let (engine2, _) = apply_s3_change(&Config::default(), &base, &mut cfg, &second).unwrap();
         assert_eq!(cfg.s3_connections.len(), 2);
         assert_eq!(cfg.s3_connections[0].id(), Some("minio"));
         assert_eq!(cfg.s3_connections[1].id(), Some("aws"));
         // Both connections are registered on the engine; the first remains
         // the engine-wide default.
         assert_eq!(
-            engine2.s3_connection_config("aws").unwrap().endpoint.as_deref(),
+            engine2
+                .s3_connection_config("aws")
+                .unwrap()
+                .endpoint
+                .as_deref(),
             Some("https://s3.amazonaws.com")
         );
         assert_eq!(
@@ -625,8 +631,7 @@ mod tests {
             id: Some("aws".into()),
             ..Default::default()
         };
-        let (engine4, _) =
-            apply_s3_change(&Config::default(), &base, &mut cfg, &removed).unwrap();
+        let (engine4, _) = apply_s3_change(&Config::default(), &base, &mut cfg, &removed).unwrap();
         assert_eq!(cfg.s3_connections.len(), 1);
         assert_eq!(cfg.s3_connections[0].id(), Some("minio"));
         assert!(engine4.s3_connection_config("aws").is_none());

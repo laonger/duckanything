@@ -1,9 +1,9 @@
 [package]
 name = "duckanything-gui"
-version = "0.1.0"
-edition = "2024"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
 description = "DuckAnything GUI — query local data files via DuckDB"
-license = "MIT"
 
 # NOTE: bin name must differ from the CLI crate's `duckanything` beyond case:
 # macOS APFS is case-insensitive, so `DuckAnything` and `duckanything` would be

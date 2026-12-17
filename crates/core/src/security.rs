@@ -220,22 +220,19 @@ pub fn validate_export_path(
         }
     }
 
-    match fs::metadata(&canonical_target) {
-        Ok(meta) => {
-            if meta.is_dir() {
-                return Err(DuckAnythingError::PathValidation(format!(
-                    "export target '{}' is a directory",
-                    target.display()
-                )));
-            }
-            if !overwrite {
-                return Err(DuckAnythingError::PathValidation(format!(
-                    "export target '{}' already exists (pass overwrite to replace it)",
-                    target.display()
-                )));
-            }
+    if let Ok(meta) = fs::metadata(&canonical_target) {
+        if meta.is_dir() {
+            return Err(DuckAnythingError::PathValidation(format!(
+                "export target '{}' is a directory",
+                target.display()
+            )));
         }
-        Err(_) => {}
+        if !overwrite {
+            return Err(DuckAnythingError::PathValidation(format!(
+                "export target '{}' already exists (pass overwrite to replace it)",
+                target.display()
+            )));
+        }
     }
 
     Ok(())
@@ -350,15 +347,15 @@ fn read_env_partial() -> Result<ConfigPartial, DuckAnythingError> {
             ))
         })?);
     }
-    if let Ok(raw) = env::var(ENV_ALLOW_DIR) {
-        if !raw.trim().is_empty() {
-            partial.allow_dir = Some(PathBuf::from(raw));
-        }
+    if let Ok(raw) = env::var(ENV_ALLOW_DIR)
+        && !raw.trim().is_empty()
+    {
+        partial.allow_dir = Some(PathBuf::from(raw));
     }
-    if let Ok(raw) = env::var(ENV_EXPORT_DIR) {
-        if !raw.trim().is_empty() {
-            partial.export_dir = Some(PathBuf::from(raw));
-        }
+    if let Ok(raw) = env::var(ENV_EXPORT_DIR)
+        && !raw.trim().is_empty()
+    {
+        partial.export_dir = Some(PathBuf::from(raw));
     }
     Ok(partial)
 }

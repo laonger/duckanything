@@ -186,7 +186,7 @@ impl Pagination {
     /// Total number of pages, if the total row count is known.
     pub fn page_count(&self) -> Option<u64> {
         let total = self.total_rows?;
-        Some(((total + self.page_size - 1) / self.page_size).max(1))
+        Some(total.div_ceil(self.page_size).max(1))
     }
 
     pub fn offset(&self) -> u64 {

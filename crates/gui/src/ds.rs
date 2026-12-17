@@ -136,9 +136,7 @@ impl S3Section {
 
 /// Whether `path` is an `s3://` object path.
 pub fn is_s3_path(path: &str) -> bool {
-    path.trim_start()
-        .to_ascii_lowercase()
-        .starts_with("s3://")
+    path.trim_start().to_ascii_lowercase().starts_with("s3://")
 }
 
 fn unique_id_from_used(used: &[String], base: &str) -> String {
@@ -196,13 +194,13 @@ impl DataSourcesConfig {
             sidebar_collapsed: raw.sidebar_collapsed,
             mcp: raw.mcp,
         };
-        if cfg.s3_connections.is_empty() {
-            if let Some(legacy) = raw.s3 {
-                // An empty endpoint was treated as "no remote config" before
-                // the multi-connection format; drop such legacy sections.
-                if s3_section_to_config(&legacy).is_some() {
-                    cfg.s3_connections.push(legacy);
-                }
+        if cfg.s3_connections.is_empty()
+            && let Some(legacy) = raw.s3
+        {
+            // An empty endpoint was treated as "no remote config" before
+            // the multi-connection format; drop such legacy sections.
+            if s3_section_to_config(&legacy).is_some() {
+                cfg.s3_connections.push(legacy);
             }
         }
         cfg.normalize();
@@ -277,6 +275,7 @@ pub fn s3_section_to_config(section: &S3Section) -> Option<S3Config> {
 
 /// Converts the engine-level `S3Config` back into a TOML section (for
 /// pre-filling the S3 tab of the add dialog).
+#[cfg(test)]
 pub fn s3_config_to_section(config: &S3Config) -> S3Section {
     S3Section {
         id: None,

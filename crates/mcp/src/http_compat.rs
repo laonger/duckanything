@@ -58,10 +58,10 @@ impl Middleware for MethodHeaderInjector {
         // them is safe.
         if is_jsonrpc_notification(req.body()) {
             tracing::debug!("answering JSON-RPC notification with 202 Accepted");
-            return Ok(Response::builder()
+            return Response::builder()
                 .status(StatusCode::ACCEPTED)
                 .body(GenericBody::default())
-                .map_err(|err| McpHttpError::HttpError(err.to_string()))?);
+                .map_err(|err| McpHttpError::HttpError(err.to_string()));
         }
 
         // Streamable HTTP requires `Accept: application/json, text/event-stream`.
@@ -89,19 +89,18 @@ impl Middleware for MethodHeaderInjector {
             let headers = req.headers_mut();
             // HeaderMap lookups are case-insensitive, so this also matches an
             // explicit `Mcp-Method` / `Mcp-Name` sent by a strict client.
-            if !headers.contains_key("mcp-method") {
-                if let Ok(value) = HeaderValue::from_str(&method) {
-                    headers.insert(HeaderName::from_static("mcp-method"), value);
-                    tracing::debug!("injected missing Mcp-Method header: {method}");
-                }
+            if !headers.contains_key("mcp-method")
+                && let Ok(value) = HeaderValue::from_str(&method)
+            {
+                headers.insert(HeaderName::from_static("mcp-method"), value);
+                tracing::debug!("injected missing Mcp-Method header: {method}");
             }
-            if let Some(name) = name {
-                if !headers.contains_key("mcp-name") {
-                    if let Ok(value) = HeaderValue::from_str(&name) {
-                        headers.insert(HeaderName::from_static("mcp-name"), value);
-                        tracing::debug!("injected missing Mcp-Name header: {name}");
-                    }
-                }
+            if let Some(name) = name
+                && !headers.contains_key("mcp-name")
+                && let Ok(value) = HeaderValue::from_str(&name)
+            {
+                headers.insert(HeaderName::from_static("mcp-name"), value);
+                tracing::debug!("injected missing Mcp-Name header: {name}");
             }
         }
 
@@ -168,12 +167,8 @@ fn sep2243_headers_from_body(body: &str) -> Option<(String, Option<String>)> {
 /// required keys.
 fn inject_meta(body: &str) -> Option<String> {
     let mut value: serde_json::Value = serde_json::from_str(body).ok()?;
-    if value.get("method").and_then(|m| m.as_str()).is_none() {
-        return None;
-    }
-    if value.get("id").is_none() {
-        return None; // notification; the SEP-2575 gate ignores these
-    }
+    value.get("method").and_then(|m| m.as_str())?;
+    value.get("id")?;
     let obj = value.as_object_mut()?;
     let params = obj
         .entry("params")

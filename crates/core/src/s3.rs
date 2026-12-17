@@ -850,9 +850,7 @@ mod tests {
         .unwrap();
 
         // Unscoped named secret (custom name, no SCOPE clause).
-        let named = cfg
-            .set_statements_named("my_secret")
-            .join("; ");
+        let named = cfg.set_statements_named("my_secret").join("; ");
         assert!(
             named.starts_with("CREATE OR REPLACE SECRET my_secret (TYPE S3,"),
             "{named}"

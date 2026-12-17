@@ -12,8 +12,9 @@ use std::path::{Path, PathBuf};
 use crate::error::DuckAnythingError;
 
 /// Target format for an export.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ExportFormat {
+    #[default]
     Csv,
     Json,
     Parquet,
@@ -65,12 +66,6 @@ impl ExportFormat {
             ExportFormat::Duckdb => "duckdb",
             ExportFormat::Markdown => "markdown",
         }
-    }
-}
-
-impl Default for ExportFormat {
-    fn default() -> Self {
-        ExportFormat::Csv
     }
 }
 

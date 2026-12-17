@@ -32,7 +32,9 @@ use crate::browser::{
     BrowserState, LIST_LIMIT, browser_visible, display_name, is_bucket_root, is_dir_entry,
     remote_query_sql,
 };
-use crate::ds::{DataSourcesConfig, MountRecord, S3Section, s3_section_to_config, unique_connection_id};
+use crate::ds::{
+    DataSourcesConfig, MountRecord, S3Section, s3_section_to_config, unique_connection_id,
+};
 use crate::mcp_panel::{
     HEALTH_TIMEOUT, LOG_LEVELS, McpService, McpStatus, endpoint_urls, stdio_snippet,
     validate_host_port, wait_for_health,
@@ -677,17 +679,13 @@ impl AppState {
     /// `dialog.s3_connection_id`; a brand new connection starts blank with
     /// the MinIO-friendly defaults (us-east-1 / path style / no TLS).
     fn prefill_s3(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let section = self
-            .dialog
-            .s3_connection_id
-            .as_deref()
-            .and_then(|id| {
-                self.config
-                    .s3_connections
-                    .iter()
-                    .find(|s| s.id() == Some(id))
-                    .cloned()
-            });
+        let section = self.dialog.s3_connection_id.as_deref().and_then(|id| {
+            self.config
+                .s3_connections
+                .iter()
+                .find(|s| s.id() == Some(id))
+                .cloned()
+        });
         let has_config = section
             .as_ref()
             .is_some_and(|section| s3_section_to_config(section).is_some());
@@ -885,13 +883,13 @@ impl AppState {
 
     /// Opens the dialog on the S3 tab to edit the connection called `id`
     /// (clicked via the pencil button on a connection row in the sidebar).
-    fn open_edit_s3_connection(
-        &mut self,
-        id: String,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if !self.config.s3_connections.iter().any(|s| s.id() == Some(id.as_str())) {
+    fn open_edit_s3_connection(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
+        if !self
+            .config
+            .s3_connections
+            .iter()
+            .any(|s| s.id() == Some(id.as_str()))
+        {
             return;
         }
         self.dialog.open = true;
@@ -935,14 +933,14 @@ impl AppState {
             let result = receiver.await;
             let _ = this.update_in(cx, |this, window, cx| {
                 this.dialog.browsing = false;
-                if let Ok(Ok(Some(paths))) = result {
-                    if let Some(selected) = browsed_path_from_selection(&paths) {
-                        this.dialog.tab = selected.tab;
-                        this.dialog.error = None;
-                        this.dialog.file_path.update(cx, |state, cx| {
-                            state.set_value(selected.text.clone(), window, cx)
-                        });
-                    }
+                if let Ok(Ok(Some(paths))) = result
+                    && let Some(selected) = browsed_path_from_selection(&paths)
+                {
+                    this.dialog.tab = selected.tab;
+                    this.dialog.error = None;
+                    this.dialog.file_path.update(cx, |state, cx| {
+                        state.set_value(selected.text.clone(), window, cx)
+                    });
                 }
                 cx.notify();
             });
@@ -1106,9 +1104,14 @@ impl AppState {
                         alias,
                         None,
                     ),
-                    None => {
-                        add_mount(&self.engine, &self.base, &mut self.config, &path, alias, None)
-                    }
+                    None => add_mount(
+                        &self.engine,
+                        &self.base,
+                        &mut self.config,
+                        &path,
+                        alias,
+                        None,
+                    ),
                 };
                 self.handle_mount_result(result, path, alias, editing, cx);
             }
@@ -1161,10 +1164,7 @@ impl AppState {
     /// that mode the S3 tab's 别名 field renames the file source, not the
     /// S3 connection.
     fn editing_s3_file(&self) -> bool {
-        self.dialog
-            .editing_path
-            .as_deref()
-            .is_some_and(|p| is_s3_path(p))
+        self.dialog.editing_path.as_deref().is_some_and(is_s3_path)
     }
 
     fn submit_s3(&mut self, cx: &mut Context<Self>) {
@@ -1360,12 +1360,7 @@ impl AppState {
         cx.notify();
     }
 
-    fn remove_source(
-        &mut self,
-        path: &str,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn remove_source(&mut self, path: &str, window: &mut Window, cx: &mut Context<Self>) {
         // Capture the view name before removal: if the editor still holds a
         // query against this source (e.g. the auto-filled preview from a
         // double-click), clear it so the next run does not fail with
@@ -1379,8 +1374,7 @@ impl AppState {
                     let sql = self.sql_input.read(cx).value().to_string();
                     if sql.contains(&view) || sql.contains(path) {
                         self.set_sql("", window, cx);
-                        self.notice =
-                            Some(format!("已删除数据源 {path}，编辑器中的查询已清空"));
+                        self.notice = Some(format!("已删除数据源 {path}，编辑器中的查询已清空"));
                     }
                 }
             }
@@ -1665,9 +1659,7 @@ impl AppState {
                                         .compact()
                                         .on_click(cx.listener(move |this, _, window, cx| {
                                             this.remove_s3_connection_action(
-                                                &remove_id,
-                                                window,
-                                                cx,
+                                                &remove_id, window, cx,
                                             );
                                         })),
                                 ),

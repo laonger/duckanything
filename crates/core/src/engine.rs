@@ -221,6 +221,11 @@ impl Engine {
         // S3 settings are applied lazily together with `LOAD httpfs` on the
         // first remote mount: the `s3_*` settings only exist once httpfs is
         // loaded, and a local-only engine must never touch the network.
+        apply_file_access_lockdown(
+            &conn,
+            config.allow_dir.as_deref(),
+            config.export_dir.as_deref(),
+        )?;
         let interrupt = conn.interrupt_handle();
         Ok(Self {
             inner: Mutex::new(EngineInner {
@@ -251,6 +256,11 @@ impl Engine {
     pub fn new_with_s3(config: &Config, s3: Option<S3Config>) -> Result<Self, DuckAnythingError> {
         let s3 = s3.unwrap_or_default();
         let conn = Connection::open_in_memory()?;
+        apply_file_access_lockdown(
+            &conn,
+            config.allow_dir.as_deref(),
+            config.export_dir.as_deref(),
+        )?;
         let interrupt = conn.interrupt_handle();
         Ok(Self {
             inner: Mutex::new(EngineInner {
@@ -395,7 +405,9 @@ impl Engine {
         alias: Option<&str>,
     ) -> Result<MountInfo, DuckAnythingError> {
         let remote = is_remote_path(path);
-        if !remote {
+        if remote {
+            self.ensure_remote_allowed()?;
+        } else {
             validate_path(path, self.allow_dir.as_deref())?;
         }
         let ext = path
@@ -925,6 +937,7 @@ impl Engine {
                  s3:// and http(s):// patterns only"
             )));
         }
+        self.ensure_remote_allowed()?;
         if pattern.starts_with("s3://") {
             // A bucket bound to a named connection uses that connection;
             // otherwise fall back to the engine-wide default config.
@@ -955,6 +968,7 @@ impl Engine {
                  s3:// and http(s):// patterns only"
             )));
         }
+        self.ensure_remote_allowed()?;
         if pattern.starts_with("s3://") && config.is_configured() {
             return self.list_s3_remote_files_with(&config, pattern, limit);
         }
@@ -1073,6 +1087,7 @@ impl Engine {
     }
 
     fn list_s3_buckets_with(&self, config: &S3Config) -> Result<Vec<String>, DuckAnythingError> {
+        self.ensure_remote_allowed()?;
         let configured = config
             .endpoint
             .as_deref()
@@ -1091,8 +1106,24 @@ impl Engine {
     /// done yet. Shared by remote mounts and remote listings so both stay
     /// lazily initialized.
     fn ensure_remote_ready(&self) -> Result<(), DuckAnythingError> {
+        self.ensure_remote_allowed()?;
         let mut guard = self.inner.lock().unwrap();
         self.ensure_remote_ready_inner(&mut guard)
+    }
+
+    /// Rejects remote (`s3://` / `http(s)://`) access while the allow-dir
+    /// sandbox is enabled: `enable_external_access = false` keeps httpfs from
+    /// loading, so remote mounts/queries would fail deep inside DuckDB with
+    /// an opaque extension-load error. Fail here with an actionable message.
+    fn ensure_remote_allowed(&self) -> Result<(), DuckAnythingError> {
+        if self.allow_dir.is_some() {
+            return Err(DuckAnythingError::Config(
+                "已启用 allow_dir 沙箱：S3/https 远程访问不可用（httpfs 无法加载）。\
+                 请移除远程数据源，或取消设置 DUCKANYTHING_ALLOW_DIR"
+                    .to_string(),
+            ));
+        }
+        Ok(())
     }
 
     fn ensure_remote_ready_inner(&self, guard: &mut EngineInner) -> Result<(), DuckAnythingError> {
@@ -1144,6 +1175,14 @@ impl Engine {
     /// in an unrecoverable state.
     fn rebuild(&self) -> Result<(), DuckAnythingError> {
         let mut guard = self.inner.lock().unwrap();
+        // The allow-dir sandbox disables httpfs, so remote mounts cannot be
+        // replayed; fail with the actionable message instead of DuckDB's
+        // opaque extension-load error.
+        if self.allow_dir.is_some()
+            && guard.mounted.iter().any(|m| is_remote_path(&m.file_path))
+        {
+            return self.ensure_remote_allowed();
+        }
         let new_conn = match Connection::open_in_memory() {
             Ok(conn) => conn,
             Err(e) => {
@@ -1152,6 +1191,16 @@ impl Engine {
             }
         };
         let interrupt = new_conn.interrupt_handle();
+        // Re-apply the allow-dir lockdown: a rebuilt connection starts with
+        // DuckDB defaults again.
+        if let Err(e) = apply_file_access_lockdown(
+            &new_conn,
+            self.allow_dir.as_deref(),
+            self.export_dir.as_deref(),
+        ) {
+            tracing::warn!(error = %e, "rebuild failed: cannot apply file access lockdown");
+            return Err(e);
+        }
         let mounted = guard.mounted.clone();
         // Re-load httpfs only when the previous connection actually had it
         // (or a remote mount is pending): INSTALL/LOAD must not touch the
@@ -1911,6 +1960,76 @@ fn rest_is_empty_or_comment(rest: &[u8]) -> bool {
 /// Wraps `s` in single quotes, doubling embedded quotes (SQL string literal).
 pub(crate) fn sql_string_literal(s: &str) -> String {
     format!("'{}'", s.replace('\'', "''"))
+}
+
+/// Locks DuckDB-level file access down to the configured allow directory
+/// (security fix for PR #1).
+///
+/// [`crate::security::validate_path`] only gates explicit `load_file` calls;
+/// DuckDB table functions reachable through SQL (`read_csv`, `read_text`,
+/// `glob`, `ATTACH`, ...) could still read any host path. When
+/// `DUCKANYTHING_ALLOW_DIR` is set, the connection itself is restricted
+/// (approach from PR #1):
+///
+/// - `SET enable_external_access = false` is the **enabling** step: DuckDB's
+///   `DBConfig::CanAccessFile` returns `true` unconditionally while external
+///   access is on, so `allowed_directories` is never consulted without it.
+/// - `SET allowed_directories` limits every local file read *and* write
+///   (including `COPY ... TO`) to the allow dir plus the export dir (the
+///   resolved default when `export_dir` is unset, so exports keep working).
+///   Must be set *before* external access is disabled — the setter throws
+///   once `enable_external_access` is off.
+/// - `SET lock_configuration = true` stops SQL clients from re-widening the
+///   restriction with their own `SET`.
+///
+/// Trade-off (accepted, same as PR #1): with external access off, httpfs
+/// cannot be loaded (`Loading external extensions is disabled through
+/// configuration`), so S3/https mounts and queries are unavailable. Remote
+/// mounts are rejected up front with a clear error; SQL-level `s3://`/https
+/// reads fail with DuckDB's own message.
+///
+/// No-op when `allow_dir` is `None` (design final: no directory restriction).
+fn apply_file_access_lockdown(
+    conn: &Connection,
+    allow_dir: Option<&Path>,
+    export_dir: Option<&Path>,
+) -> Result<(), DuckAnythingError> {
+    let Some(dir) = allow_dir else {
+        return Ok(());
+    };
+    let mut dirs = vec![canonicalize_config_path(dir, "allow_dir")?];
+    let export = match export_dir {
+        Some(export) => canonicalize_config_path(export, "export_dir")?,
+        // Exports default to `<temp>/duckanything`; include it so `COPY TO`
+        // keeps working under the lockdown. `default_export_dir` creates the
+        // directory if needed.
+        None => crate::security::default_export_dir()?,
+    };
+    if !dirs.contains(&export) {
+        dirs.push(export);
+    }
+    let list = dirs
+        .iter()
+        .map(|d| sql_string_literal(&d.to_string_lossy()))
+        .collect::<Vec<_>>()
+        .join(", ");
+    conn.execute_batch(&format!(
+        "SET allowed_directories = [{list}]; \
+         SET enable_external_access = false; \
+         SET lock_configuration = true;"
+    ))?;
+    Ok(())
+}
+
+/// Canonicalizes a configuration path for the lockdown list, mapping the
+/// error to a config error with the path spelled out.
+fn canonicalize_config_path(path: &Path, what: &str) -> Result<PathBuf, DuckAnythingError> {
+    path.canonicalize().map_err(|e| {
+        DuckAnythingError::Config(format!(
+            "cannot canonicalize {what} '{}': {e}",
+            path.display()
+        ))
+    })
 }
 
 /// Double-quotes an identifier, doubling embedded quotes (defense in depth;
@@ -3615,6 +3734,22 @@ mod tests {
         let result = engine.run_query("SELECT name FROM shop_items").unwrap();
         assert_eq!(result.rows, vec![vec![Cell::Text("apple".into())]]);
     }
+
+    #[test]
+    fn allow_dir_locks_configuration_against_client_sets() {
+        let allowed = tempdir().unwrap();
+        let mut config = Config::default();
+        config.allow_dir = Some(allowed.path().to_path_buf());
+        let engine = Engine::new(&config).unwrap();
+
+        let err = engine
+            .execute_script("SET allowed_directories = '/tmp'")
+            .unwrap_err();
+        assert!(
+            err.to_string().to_lowercase().contains("lock"),
+            "unexpected error: {err}"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -3970,6 +4105,120 @@ mod database_format_tests {
         engine.rebuild().unwrap();
         let result = engine.run_query("SELECT id FROM sales_orders").unwrap();
         assert_eq!(result.rows, vec![vec![Cell::Int(3)]]);
+    }
+
+    #[test]
+    fn allow_dir_blocks_sql_table_functions_outside() {
+        let allowed = tempdir().unwrap();
+        let outside = tempdir().unwrap();
+        let ok_csv = allowed.path().join("ok.csv");
+        fs::write(&ok_csv, "a\n1\n").unwrap();
+        let secret_csv = outside.path().join("secret.csv");
+        fs::write(&secret_csv, "s\nleak\n").unwrap();
+
+        let mut config = Config::default();
+        config.allow_dir = Some(allowed.path().to_path_buf());
+        let engine = Engine::new(&config).unwrap();
+
+        // Mounting inside the allow dir still works.
+        engine.mount_file(&ok_csv, None).unwrap();
+        let result = engine.run_query("SELECT * FROM ok").unwrap();
+        assert_eq!(result.rows.len(), 1);
+
+        // SQL table functions cannot read host files outside the allow dir
+        // (PR #1: read_csv/read_text/glob bypass validate_path otherwise).
+        // With enable_external_access = false DuckDB rejects every FS op
+        // outside allowed_directories with this message.
+        let sql = format!("SELECT * FROM read_csv_auto('{}')", secret_csv.display());
+        let err = engine.run_query(&sql).unwrap_err();
+        assert!(
+            err.to_string().contains("file system operations are disabled"),
+            "unexpected error: {err}"
+        );
+        let sql = format!("SELECT count(*) FROM glob('{}')", secret_csv.display());
+        let err = engine.run_query(&sql).unwrap_err();
+        assert!(
+            err.to_string().contains("file system operations are disabled"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn allow_dir_rejects_remote_mounts_and_listings() {
+        let allowed = tempdir().unwrap();
+        let mut config = Config::default();
+        config.allow_dir = Some(allowed.path().to_path_buf());
+        let engine = Engine::new(&config).unwrap();
+
+        // Remote mounts are rejected up front (httpfs cannot load under the
+        // sandbox), with an actionable message instead of DuckDB's
+        // extension-load error.
+        let err = engine
+            .mount_file(Path::new("s3://bucket/data.parquet"), None)
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("allow_dir"),
+            "unexpected error: {err}"
+        );
+
+        // Remote listings are rejected too (both DuckDB glob and SigV4).
+        let err = engine.list_remote_files("s3://bucket/", 10).unwrap_err();
+        assert!(
+            err.to_string().contains("allow_dir"),
+            "unexpected error: {err}"
+        );
+        let err = engine.list_s3_buckets().unwrap_err();
+        assert!(
+            err.to_string().contains("allow_dir"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn allow_dir_still_allows_default_export_dir_writes() {
+        let allowed = tempdir().unwrap();
+        let mut config = Config::default();
+        config.allow_dir = Some(allowed.path().to_path_buf());
+        let engine = Engine::new(&config).unwrap();
+
+        let target = crate::security::default_export_dir()
+            .unwrap()
+            .join("allow_dir_export_test.csv");
+        let _ = fs::remove_file(&target);
+        engine
+            .export_query(
+                "SELECT 1 AS a",
+                &target,
+                ExportFormat::Csv,
+                ExportOptions::default(),
+            )
+            .unwrap();
+        assert!(target.exists());
+        let _ = fs::remove_file(&target);
+    }
+
+    #[test]
+    fn allow_dir_lockdown_survives_rebuild() {
+        let allowed = tempdir().unwrap();
+        let outside = tempdir().unwrap();
+        let ok_csv = allowed.path().join("ok.csv");
+        fs::write(&ok_csv, "a\n1\n").unwrap();
+        let secret_csv = outside.path().join("secret.csv");
+        fs::write(&secret_csv, "s\nleak\n").unwrap();
+
+        let mut config = Config::default();
+        config.allow_dir = Some(allowed.path().to_path_buf());
+        let engine = Engine::new(&config).unwrap();
+        engine.mount_file(&ok_csv, None).unwrap();
+        engine.rebuild().unwrap();
+
+        engine.run_query("SELECT * FROM ok").unwrap();
+        let sql = format!("SELECT * FROM read_csv_auto('{}')", secret_csv.display());
+        let err = engine.run_query(&sql).unwrap_err();
+        assert!(
+            err.to_string().contains("file system operations are disabled"),
+            "unexpected error: {err}"
+        );
     }
 
     #[test]

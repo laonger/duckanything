@@ -224,6 +224,13 @@ fn non_empty(value: &str) -> Option<String> {
     (!trimmed.is_empty()).then(|| trimmed.to_string())
 }
 
+/// Shared sidebar-label rule for both source kinds: use the alias when it is
+/// present and non-blank (trimmed), otherwise the kind-specific fallback
+/// (file stem / view name for files, "S3" for the S3 connection).
+fn alias_or_fallback(alias: Option<&str>, fallback: &str) -> String {
+    alias.and_then(non_empty).unwrap_or_else(|| fallback.to_string())
+}
+
 /// Converts the S3 tab form fields into the persisted `S3Section`.
 fn build_s3_section(
     alias: &str,
@@ -1055,10 +1062,13 @@ impl AppState {
                 .as_ref()
                 .map(|info| info.view_name.clone())
                 .unwrap_or_else(|| derived_view_label(&path));
+            // Same alias rule as the S3 row: user alias wins, then the
+            // engine-resolved view name / file stem.
+            let display = alias_or_fallback(outcome.record.alias.as_deref(), &view_name);
             let view_label = if failed {
-                format!("⚠ {view_name}")
+                format!("⚠ {display}")
             } else {
-                view_name.clone()
+                display.clone()
             };
             let file_text = file_label(&path);
             let group = format!("source-row-{idx}");
@@ -1150,13 +1160,10 @@ impl AppState {
         // mounted files: clicking it opens the MinIO browser at the bucket
         // root, the ✎ button opens the add-source dialog on the S3 tab.
         let s3_config = self.config.s3.as_ref().and_then(s3_section_to_config);
-        let s3_label = self
-            .config
-            .s3
-            .as_ref()
-            .and_then(|s| s.alias.clone())
-            .filter(|a| !a.trim().is_empty())
-            .unwrap_or_else(|| "S3".to_string());
+        let s3_label = alias_or_fallback(
+            self.config.s3.as_ref().and_then(|s| s.alias.as_deref()),
+            "S3",
+        );
         let s3_row = s3_config.map(|s3| {
             let endpoint = s3.normalized_endpoint().unwrap_or_default();
             div()
@@ -2122,6 +2129,17 @@ fn main() {
 mod tests {
     use super::*;
     use crate::ds::s3_section_to_config;
+
+    #[test]
+    fn alias_label_falls_back_when_blank_or_missing() {
+        // Alias wins (trimmed) for both source kinds.
+        assert_eq!(alias_or_fallback(Some(" sales "), "S3"), "sales");
+        assert_eq!(alias_or_fallback(Some("MinIO 测试"), "S3"), "MinIO 测试");
+        // Blank / missing alias → the kind-specific fallback.
+        assert_eq!(alias_or_fallback(Some("   "), "S3"), "S3");
+        assert_eq!(alias_or_fallback(None, "S3"), "S3");
+        assert_eq!(alias_or_fallback(None, "sales"), "sales");
+    }
 
     #[test]
     fn s3_form_builds_section_and_clears_empty_fields() {

@@ -13,6 +13,21 @@ license = "MIT"
 name = "duckanything-gui"
 path = "src/main.rs"
 
+# macOS .app bundling via `cargo packager --release -p duckanything-gui`
+# (cargo-packager). No sandbox entitlements on purpose: config lives in
+# ~/.config/duckanything and export targets in temp dirs.
+[package.metadata.packager]
+before-packaging-command = "cargo build --release -p duckanything-gui"
+# Only .app for now: the DMG step shells out to `create-dmg`, which
+# cargo-packager downloads from raw.githubusercontent.com at package time
+# (times out on this network). Install create-dmg locally to re-enable.
+formats = ["app"]
+product-name = "DuckAnything"
+identifier = "com.duckanything.app"
+category = "Developer Tools"
+description = "Query local CSV/JSON/Parquet/SQLite files via DuckDB"
+authors = ["laonger"]
+
 [dependencies]
 duckanything-core = { path = "../core" }
 duckanything-mcp = { path = "../mcp" }

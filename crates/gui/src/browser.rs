@@ -53,11 +53,7 @@ pub fn is_bucket_root(prefix: &str) -> bool {
 /// Short label shown in the list: the entry with the current prefix stripped.
 pub fn display_name<'a>(prefix: &str, entry: &'a str) -> &'a str {
     let trimmed = entry.strip_prefix(prefix).unwrap_or(entry);
-    if trimmed.is_empty() {
-        entry
-    } else {
-        trimmed
-    }
+    if trimmed.is_empty() { entry } else { trimmed }
 }
 
 /// Byte offset just past the `scheme://` part (0 when there is no scheme).
@@ -203,7 +199,10 @@ mod tests {
         assert_eq!(state.entries.len(), 2);
         assert!(is_dir_entry("s3://bucket/raw/"));
         assert!(!is_dir_entry("s3://bucket/sales.csv"));
-        assert_eq!(display_name(&state.prefix, "s3://bucket/sales.csv"), "sales.csv");
+        assert_eq!(
+            display_name(&state.prefix, "s3://bucket/sales.csv"),
+            "sales.csv"
+        );
         assert_eq!(display_name(&state.prefix, "s3://bucket/raw/"), "raw/");
 
         // Clicking a directory entry (full path) enters it.

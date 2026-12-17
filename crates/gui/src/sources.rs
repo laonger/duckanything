@@ -8,8 +8,8 @@
 use std::path::{Path, PathBuf};
 
 use duckanything_core::engine::{Engine, MountInfo, MountedFile};
-use duckanything_core::security::Config;
 use duckanything_core::s3::S3Config;
+use duckanything_core::security::Config;
 
 use crate::ds::{DataSourcesConfig, MountRecord, S3Section, s3_section_to_config};
 
@@ -193,19 +193,20 @@ pub fn restore_mounts(engine: &Engine, cfg: &DataSourcesConfig) -> Vec<RestoreOu
     cfg.mounts
         .iter()
         .cloned()
-        .map(|record| {
-            match engine.mount_file(
-                Path::new(&record.path),
-                record.alias.as_deref(),
-            ) {
-                Ok(info) => RestoreOutcome { record, mounted: Some(info), error: None },
+        .map(
+            |record| match engine.mount_file(Path::new(&record.path), record.alias.as_deref()) {
+                Ok(info) => RestoreOutcome {
+                    record,
+                    mounted: Some(info),
+                    error: None,
+                },
                 Err(e) => RestoreOutcome {
                     record,
                     mounted: None,
                     error: Some(e.to_string()),
                 },
-            }
-        })
+            },
+        )
         .collect()
 }
 
@@ -230,7 +231,11 @@ pub fn apply_s3_change(
     section: &S3Section,
 ) -> Result<(Engine, Vec<RestoreOutcome>), SourceError> {
     let s3 = s3_section_to_config(section);
-    cfg.s3 = if s3.is_some() { Some(section.clone()) } else { None };
+    cfg.s3 = if s3.is_some() {
+        Some(section.clone())
+    } else {
+        None
+    };
     cfg.save_to(base)?;
     let engine = Engine::new_with_s3(engine_config, s3).map_err(SourceError::Mount)?;
     let outcomes = restore_mounts(&engine, cfg);
@@ -261,7 +266,10 @@ mod tests {
             validate_path_field("   "),
             Err(SourceError::Invalid(_))
         ));
-        assert_eq!(validate_path_field("/tmp/sales.csv").unwrap(), PathKind::Local);
+        assert_eq!(
+            validate_path_field("/tmp/sales.csv").unwrap(),
+            PathKind::Local
+        );
         assert_eq!(validate_path_field("/tmp/sales.csv").unwrap().tab(), 0);
         assert_eq!(
             validate_path_field("https://example.com/data.csv").unwrap(),
@@ -271,7 +279,12 @@ mod tests {
             validate_path_field("S3://bucket/data.parquet").unwrap(),
             PathKind::S3
         );
-        assert_eq!(validate_path_field("s3://bucket/data.parquet").unwrap().tab(), 1);
+        assert_eq!(
+            validate_path_field("s3://bucket/data.parquet")
+                .unwrap()
+                .tab(),
+            1
+        );
         assert_eq!(template_sql("sales"), "SELECT * FROM sales LIMIT 100");
     }
 
@@ -282,8 +295,14 @@ mod tests {
         let (_dir, base, csv, engine) = fixture();
         let mut cfg = DataSourcesConfig::default();
 
-        let info = add_mount(&engine, &base, &mut cfg, csv.to_str().unwrap(), Some("sales"))
-            .unwrap();
+        let info = add_mount(
+            &engine,
+            &base,
+            &mut cfg,
+            csv.to_str().unwrap(),
+            Some("sales"),
+        )
+        .unwrap();
         assert_eq!(info.view_name, "sales");
         assert_eq!(cfg.mounts.len(), 1);
         // Written to disk immediately.
@@ -302,8 +321,11 @@ mod tests {
             Some("orders"),
         )
         .unwrap();
-        let views: Vec<String> =
-            engine.list_views().into_iter().map(|m| m.view_name).collect();
+        let views: Vec<String> = engine
+            .list_views()
+            .into_iter()
+            .map(|m| m.view_name)
+            .collect();
         assert_eq!(views, vec!["orders".to_string()]);
         assert_eq!(cfg.mounts[0].path, csv2_path.to_str().unwrap());
 
@@ -311,7 +333,12 @@ mod tests {
         remove_mount(&engine, &base, &mut cfg, csv2_path.to_str().unwrap()).unwrap();
         assert!(engine.list_views().is_empty());
         assert!(cfg.mounts.is_empty());
-        assert!(DataSourcesConfig::load_from(&base).unwrap().mounts.is_empty());
+        assert!(
+            DataSourcesConfig::load_from(&base)
+                .unwrap()
+                .mounts
+                .is_empty()
+        );
     }
 
     /// Test 4: S3 add decision — same/empty config reuses the engine (mount
@@ -334,15 +361,25 @@ mod tests {
         // First config / changed config → rebuild.
         assert!(needs_rebuild(&empty, Some(&minio)));
         assert!(needs_rebuild(&minio, None));
-        assert!(needs_rebuild(&minio, Some(&S3Config {
-            endpoint: Some("http://other:9000".into()),
-            ..minio.clone()
-        })));
+        assert!(needs_rebuild(
+            &minio,
+            Some(&S3Config {
+                endpoint: Some("http://other:9000".into()),
+                ..minio.clone()
+            })
+        ));
 
         // Full rebuild path: config persisted, new engine, mounts replayed.
         let (_dir, base, csv, engine) = fixture();
         let mut cfg = DataSourcesConfig::default();
-        add_mount(&engine, &base, &mut cfg, csv.to_str().unwrap(), Some("sales")).unwrap();
+        add_mount(
+            &engine,
+            &base,
+            &mut cfg,
+            csv.to_str().unwrap(),
+            Some("sales"),
+        )
+        .unwrap();
         let (engine2, outcomes) = apply_s3_change(
             &Config::default(),
             &base,
@@ -359,23 +396,25 @@ mod tests {
         )
         .unwrap();
         // The new engine picked up the S3 config and replayed the mounts.
-        assert_eq!(engine2.s3_config().endpoint.as_deref(), Some("http://127.0.0.1:9000"));
+        assert_eq!(
+            engine2.s3_config().endpoint.as_deref(),
+            Some("http://127.0.0.1:9000")
+        );
         assert!(outcomes.iter().all(|o| o.ok()));
         assert_eq!(
-            engine2.list_views().iter().map(|m| m.view_name.as_str()).collect::<Vec<_>>(),
+            engine2
+                .list_views()
+                .iter()
+                .map(|m| m.view_name.as_str())
+                .collect::<Vec<_>>(),
             vec!["sales"]
         );
         let persisted_s3 = DataSourcesConfig::load_from(&base).unwrap().s3.unwrap();
         assert_eq!(persisted_s3.alias.as_deref(), Some("测试 MinIO"));
 
         // Clearing the endpoint rebuilds a local-only engine.
-        let (engine3, _) = apply_s3_change(
-            &Config::default(),
-            &base,
-            &mut cfg,
-            &S3Section::default(),
-        )
-        .unwrap();
+        let (engine3, _) =
+            apply_s3_change(&Config::default(), &base, &mut cfg, &S3Section::default()).unwrap();
         assert_eq!(engine3.s3_config(), &S3Config::default());
         assert_eq!(DataSourcesConfig::load_from(&base).unwrap().s3, None);
     }
@@ -388,8 +427,14 @@ mod tests {
         let missing = csv.with_file_name("gone.csv");
         let cfg = DataSourcesConfig {
             mounts: vec![
-                MountRecord { path: missing.to_str().unwrap().into(), alias: None },
-                MountRecord { path: csv.to_str().unwrap().into(), alias: Some("sales".into()) },
+                MountRecord {
+                    path: missing.to_str().unwrap().into(),
+                    alias: None,
+                },
+                MountRecord {
+                    path: csv.to_str().unwrap().into(),
+                    alias: Some("sales".into()),
+                },
             ],
             s3: None,
             sidebar_collapsed: false,
@@ -406,10 +451,7 @@ mod tests {
         assert_eq!(outcomes[1].mounted.as_ref().unwrap().view_name, "sales");
         // Failure kept in the config (no auto-delete).
         assert_eq!(cfg.mounts.len(), 2);
-        assert_eq!(
-            DataSourcesConfig::load_from(&base).unwrap().mounts.len(),
-            2
-        );
+        assert_eq!(DataSourcesConfig::load_from(&base).unwrap().mounts.len(), 2);
         // The engine only has the successful mount.
         assert_eq!(engine.list_views().len(), 1);
     }

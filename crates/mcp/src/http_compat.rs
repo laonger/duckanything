@@ -15,9 +15,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use serde_json::json;
 
-use rust_mcp_sdk::mcp_http::http::{
-    HeaderName, HeaderValue, Request, Response, StatusCode,
-};
+use rust_mcp_sdk::mcp_http::http::{HeaderName, HeaderValue, Request, Response, StatusCode};
 use rust_mcp_sdk::mcp_http::{
     GenericBody, McpAppState, McpHttpError, McpHttpResult, Middleware, MiddlewareNext,
 };
@@ -81,10 +79,8 @@ impl Middleware for MethodHeaderInjector {
                 None => "application/json, text/event-stream".to_string(),
             };
             if let Ok(value) = HeaderValue::from_str(&merged) {
-                req.headers_mut().insert(
-                    HeaderName::from_static("accept"),
-                    value,
-                );
+                req.headers_mut()
+                    .insert(HeaderName::from_static("accept"), value);
                 tracing::debug!("injected Accept header for SEP-2243 compliance");
             }
         }
@@ -285,10 +281,12 @@ mod tests {
         let next: MiddlewareNext<'_> = Box::new(|req, _state| {
             Box::pin(async move {
                 // The request must reach the next layer untouched in shape.
-                assert!(serde_json::from_str::<serde_json::Value>(req.body())
-                    .unwrap()
-                    .get("id")
-                    .is_some());
+                assert!(
+                    serde_json::from_str::<serde_json::Value>(req.body())
+                        .unwrap()
+                        .get("id")
+                        .is_some()
+                );
                 Ok(Response::builder()
                     .status(StatusCode::OK)
                     .body(GenericBody::default())

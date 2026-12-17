@@ -11,8 +11,9 @@ use std::time::Instant;
 
 use duckanything_core::engine::Engine;
 use duckanything_core::format::{QueryResult, cell_to_string};
-use duckanything_core::security::Config;
 use duckanything_core::s3::S3Config;
+use duckanything_core::security::Config;
+use duckanything_mcp::server::EngineSlot;
 use gpui_kit::base::SelectableText;
 use gpui_kit::component::Disableable as _;
 use gpui_kit::component::Sizable as _;
@@ -24,13 +25,13 @@ use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::table::{Column, DataTable, TableDelegate, TableEvent, TableState};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, App, AppContext, ClipboardItem, ClickEvent, Entity, PathPromptOptions,
+    AnyElement, App, AppContext, ClickEvent, ClipboardItem, Entity, PathPromptOptions,
     Subscription, TextStyleRefinement, Window, WindowOptions, div, px, rems, rgb, rgba,
 };
 
 use crate::browser::{
-    BrowserState, LIST_LIMIT, browser_visible, display_name, is_bucket_root, remote_query_sql,
-    is_dir_entry,
+    BrowserState, LIST_LIMIT, browser_visible, display_name, is_bucket_root, is_dir_entry,
+    remote_query_sql,
 };
 use crate::ds::{
     DataSourcesConfig, MountRecord, S3Section, s3_config_to_section, s3_section_to_config,
@@ -298,7 +299,9 @@ fn detail_key_text_style() -> TextStyleRefinement {
 /// present and non-blank (trimmed), otherwise the kind-specific fallback
 /// (file stem / view name for files, "S3" for the S3 connection).
 fn alias_or_fallback(alias: Option<&str>, fallback: &str) -> String {
-    alias.and_then(non_empty).unwrap_or_else(|| fallback.to_string())
+    alias
+        .and_then(non_empty)
+        .unwrap_or_else(|| fallback.to_string())
 }
 
 /// Converts the S3 tab form fields into the persisted `S3Section`.
@@ -375,11 +378,7 @@ impl AppState {
 
         let sql_input = cx.new(|cx| TextareaState::new(window, cx));
         sql_input.update(cx, |state, cx| {
-            state.set_placeholder(
-                "输入 SQL，⌘⏎ 执行（点击左侧数据源插入模板）",
-                window,
-                cx,
-            )
+            state.set_placeholder("输入 SQL，⌘⏎ 执行（点击左侧数据源插入模板）", window, cx)
         });
         let browser_prefix_input = cx.new(|cx| InputState::new(window, cx));
         browser_prefix_input.update(cx, |state, cx| {
@@ -415,12 +414,20 @@ impl AppState {
         });
 
         // ⌘⏎ (Ctrl+Enter on other platforms) in the editor runs the SQL.
-        let run_subscription =
-            cx.subscribe(&sql_input, |this: &mut AppState, _, event: &InputEvent, cx| {
-                if matches!(event, InputEvent::PressEnter { secondary: true, .. }) {
+        let run_subscription = cx.subscribe(
+            &sql_input,
+            |this: &mut AppState, _, event: &InputEvent, cx| {
+                if matches!(
+                    event,
+                    InputEvent::PressEnter {
+                        secondary: true,
+                        ..
+                    }
+                ) {
                     this.run_current_query(cx);
                 }
-            });
+            },
+        );
         let browser_subscription = cx.subscribe(
             &browser_prefix_input,
             |this: &mut AppState, _, event: &InputEvent, cx| {
@@ -464,13 +471,12 @@ impl AppState {
 
         let mcp_host_init = config.mcp.host.clone();
         let mcp_port_init = config.mcp.port.to_string();
-        let mcp_host_input =
-            cx.new(|cx| InputState::new(window, cx).default_value(mcp_host_init));
-        let mcp_port_input =
-            cx.new(|cx| InputState::new(window, cx).default_value(mcp_port_init));
+        let mcp_host_input = cx.new(|cx| InputState::new(window, cx).default_value(mcp_host_init));
+        let mcp_port_input = cx.new(|cx| InputState::new(window, cx).default_value(mcp_port_init));
 
-        // Kill the serve child when the app quits (McpService::drop also covers
-        // any path where the entity is dropped without a quit callback).
+        // Stop the in-process MCP server when the app quits (McpService::drop
+        // also covers any path where the entity is dropped without a quit
+        // callback).
         let quit_subscription = cx.on_app_quit(|this: &mut AppState, _cx| {
             this.mcp.stop();
             async {}
@@ -549,7 +555,13 @@ impl AppState {
     }
 
     /// Rewrites the editor SQL for `page` and runs it off the UI thread.
-    fn start_query(&mut self, base_sql: String, page: u64, new_query: bool, cx: &mut Context<Self>) {
+    fn start_query(
+        &mut self,
+        base_sql: String,
+        page: u64,
+        new_query: bool,
+        cx: &mut Context<Self>,
+    ) {
         if self.running {
             return;
         }
@@ -593,9 +605,7 @@ impl AppState {
                         this.truncated = query_result.truncated.is_some();
                         // A short page means the end of the result set: it
                         // bounds the total when count(*) did not run.
-                        if this.pagination.total_rows.is_none()
-                            && rows < page_size as usize
-                        {
+                        if this.pagination.total_rows.is_none() && rows < page_size as usize {
                             this.pagination.total_rows =
                                 Some(this.pagination.offset() + rows as u64);
                         }
@@ -665,9 +675,7 @@ impl AppState {
         } else {
             "us-east-1".to_string()
         };
-        let url_style = section
-            .url_style
-            .unwrap_or_else(|| "path".to_string());
+        let url_style = section.url_style.unwrap_or_else(|| "path".to_string());
         self.dialog.use_ssl = section.use_ssl.unwrap_or(false);
         // The alias lives on the persisted section, not on the engine's
         // connection config — keep whatever the user saved before. While
@@ -746,7 +754,12 @@ impl AppState {
         if !browser_visible(&self.config.s3) {
             return;
         }
-        let typed = self.browser_prefix_input.read(cx).value().trim().to_string();
+        let typed = self
+            .browser_prefix_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
         let raw = if typed.is_empty() {
             self.browser.prefix.clone()
         } else {
@@ -790,8 +803,9 @@ impl AppState {
 
     /// Sets the browser prefix input to `prefix` and lists it.
     fn open_browser_prefix(&mut self, prefix: &str, window: &mut Window, cx: &mut Context<Self>) {
-        self.browser_prefix_input
-            .update(cx, |state, cx| state.set_value(prefix.to_string(), window, cx));
+        self.browser_prefix_input.update(cx, |state, cx| {
+            state.set_value(prefix.to_string(), window, cx)
+        });
         self.refresh_browser(cx);
     }
 
@@ -826,9 +840,9 @@ impl AppState {
         self.dialog
             .file_path
             .update(cx, |state, cx| state.set_value(path, window, cx));
-        self.dialog
-            .file_alias
-            .update(cx, |state, cx| state.set_value(alias.unwrap_or_default(), window, cx));
+        self.dialog.file_alias.update(cx, |state, cx| {
+            state.set_value(alias.unwrap_or_default(), window, cx)
+        });
         self.prefill_s3(window, cx);
         cx.notify();
     }
@@ -919,8 +933,9 @@ impl AppState {
         cx.notify();
     }
 
-    /// Validates host/port, spawns `duckanything serve --http` and polls
-    /// `/health` in the background for up to `HEALTH_TIMEOUT`.
+    /// Validates host/port, starts the in-process MCP HTTP server sharing
+    /// the GUI's engine and polls `/health` in the background for up to
+    /// `HEALTH_TIMEOUT`.
     fn start_mcp(&mut self, cx: &mut Context<Self>) {
         let host = self.mcp_host_input.read(cx).value().trim().to_string();
         let port_raw = self.mcp_port_input.read(cx).value().trim().to_string();
@@ -937,9 +952,10 @@ impl AppState {
         }
         self.save_mcp_settings(&host, port);
 
-        let log_level = self.config.mcp.log_level.clone();
-        let s3 = self.engine.s3_config().clone();
-        match self.mcp.start(&host, port, &log_level, Some(&s3)) {
+        match self
+            .mcp
+            .start(&host, port, EngineSlot::new(self.engine.clone()))
+        {
             Ok(generation) => {
                 let probe_host = host.clone();
                 let task = cx.background_spawn(async move {
@@ -956,15 +972,9 @@ impl AppState {
                             this.mcp.status = McpStatus::Running;
                             this.mcp.error = None;
                         } else {
+                            // fail_start surfaces the server thread's startup
+                            // error (e.g. port already in use) itself.
                             this.mcp.fail_start();
-                            let tail = this.mcp.stderr_tail();
-                            let mut msg = "MCP 服务启动失败：5 秒内 /health 未就绪".to_string();
-                            let tail = tail.trim();
-                            if !tail.is_empty() {
-                                msg.push('\n');
-                                msg.push_str(tail);
-                            }
-                            this.mcp.error = Some(msg);
                         }
                         cx.notify();
                     });
@@ -983,7 +993,10 @@ impl AppState {
 
     fn cycle_mcp_log_level(&mut self, cx: &mut Context<Self>) {
         let current = self.config.mcp.log_level.as_str();
-        let idx = LOG_LEVELS.iter().position(|level| *level == current).unwrap_or(0);
+        let idx = LOG_LEVELS
+            .iter()
+            .position(|level| *level == current)
+            .unwrap_or(0);
         let next = LOG_LEVELS[(idx + 1) % LOG_LEVELS.len()].to_string();
         self.config.mcp.log_level = next;
         if let Err(e) = self.config.save_to(&self.base) {
@@ -1033,13 +1046,7 @@ impl AppState {
                         &path,
                         alias,
                     ),
-                    None => add_mount(
-                        &self.engine,
-                        &self.base,
-                        &mut self.config,
-                        &path,
-                        alias,
-                    ),
+                    None => add_mount(&self.engine, &self.base, &mut self.config, &path, alias),
                 };
                 self.handle_mount_result(result, path, alias, editing, cx);
             }
@@ -1066,10 +1073,8 @@ impl AppState {
                 };
                 match editing_path {
                     Some(old_path) => {
-                        if let Some(slot) = self
-                            .outcomes
-                            .iter_mut()
-                            .find(|o| o.record.path == old_path)
+                        if let Some(slot) =
+                            self.outcomes.iter_mut().find(|o| o.record.path == old_path)
                         {
                             *slot = outcome;
                         } else {
@@ -1170,11 +1175,7 @@ impl AppState {
         } else {
             format!("s3://{raw}")
         };
-        let editing = self
-            .dialog
-            .editing_path
-            .clone()
-            .filter(|p| is_s3_path(p));
+        let editing = self.dialog.editing_path.clone().filter(|p| is_s3_path(p));
         // While editing an S3 file source the 别名 field renames the file
         // source; when adding, the field belongs to the S3 connection.
         let file_alias = editing.as_ref().map(|_| {
@@ -1204,10 +1205,8 @@ impl AppState {
                 };
                 match editing {
                     Some(old_path) => {
-                        if let Some(slot) = self
-                            .outcomes
-                            .iter_mut()
-                            .find(|o| o.record.path == old_path)
+                        if let Some(slot) =
+                            self.outcomes.iter_mut().find(|o| o.record.path == old_path)
                         {
                             *slot = outcome;
                         } else {
@@ -1534,7 +1533,8 @@ impl AppState {
             .map(|row_ix| format!("行 {}", self.pagination.offset() + row_ix as u64 + 1))
             .unwrap_or_default();
         let query = self.detail_search.read(cx).value();
-        let filtered = filter_record_fields(&self.detail_columns, &self.detail_values, query.as_str());
+        let filtered =
+            filter_record_fields(&self.detail_columns, &self.detail_values, query.as_str());
         let fields = filtered
             .into_iter()
             .enumerate()
@@ -1659,7 +1659,11 @@ impl AppState {
     }
 
     fn render_main(&self, cx: &Context<Self>) -> AnyElement {
-        let run_label = if self.running { "执行中…" } else { "▶ 运行 ⌘⏎" };
+        let run_label = if self.running {
+            "执行中…"
+        } else {
+            "▶ 运行 ⌘⏎"
+        };
         let toolbar = div()
             .flex()
             .flex_row()
@@ -1680,12 +1684,17 @@ impl AppState {
                     .on_click(cx.listener(|this, _, _, cx| this.run_current_query(cx))),
             );
 
-        let editor = div().w_full().rounded(px(6.0)).bg(rgb(BG_EDITOR)).p_2().child(
-            Textarea::new(&self.sql_input)
-                .aria_label("SQL 编辑器")
-                .h(px(120.0))
-                .w_full(),
-        );
+        let editor = div()
+            .w_full()
+            .rounded(px(6.0))
+            .bg(rgb(BG_EDITOR))
+            .p_2()
+            .child(
+                Textarea::new(&self.sql_input)
+                    .aria_label("SQL 编辑器")
+                    .h(px(120.0))
+                    .w_full(),
+            );
 
         let has_columns = !self.table.read(cx).delegate().columns.is_empty();
         let results: AnyElement = if has_columns {
@@ -1785,31 +1794,31 @@ impl AppState {
             let label = format!("{icon} {}", display_name(&self.browser.prefix, entry));
             let click_entry = entry.clone();
             let row = div()
-                    .id(format!("browser-entry-{idx}"))
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .px(px(6.0))
-                    .py(px(4.0))
-                    .rounded(px(4.0))
-                    .cursor_pointer()
-                    .hover(|style| style.bg(rgb(BG_ROW_HOVER)))
-                    .text_xs()
-                    .text_color(rgb(if is_dir { TEXT } else { TEXT_MUTED }))
-                    .overflow_hidden()
-                    .child(label)
-                    .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
-                        if is_dir {
-                            if event.click_count() == 1 {
-                                let prefix = this.browser.enter_dir(&click_entry);
-                                this.open_browser_prefix(&prefix, window, cx);
-                            }
-                        } else if event.click_count() >= 2 {
-                            let sql = remote_query_sql(&click_entry);
-                            this.set_sql(&sql, window, cx);
-                            this.run_current_query(cx);
+                .id(format!("browser-entry-{idx}"))
+                .flex()
+                .flex_row()
+                .items_center()
+                .px(px(6.0))
+                .py(px(4.0))
+                .rounded(px(4.0))
+                .cursor_pointer()
+                .hover(|style| style.bg(rgb(BG_ROW_HOVER)))
+                .text_xs()
+                .text_color(rgb(if is_dir { TEXT } else { TEXT_MUTED }))
+                .overflow_hidden()
+                .child(label)
+                .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                    if is_dir {
+                        if event.click_count() == 1 {
+                            let prefix = this.browser.enter_dir(&click_entry);
+                            this.open_browser_prefix(&prefix, window, cx);
                         }
-                    }));
+                    } else if event.click_count() >= 2 {
+                        let sql = remote_query_sql(&click_entry);
+                        this.set_sql(&sql, window, cx);
+                        this.run_current_query(cx);
+                    }
+                }));
             // File rows get a right-click menu to add the object as a data
             // source (dirs only drill in, so they get no menu).
             let row = if is_dir {
@@ -1820,13 +1829,13 @@ impl AppState {
                 row.context_menu(move |menu, _, _| {
                     let entry = menu_entry.clone();
                     let entity = entity.clone();
-                    menu.item(PopupMenuItem::new("添加到数据源").on_click(
-                        move |_, _, cx| {
+                    menu.item(
+                        PopupMenuItem::new("添加到数据源").on_click(move |_, _, cx| {
                             let entry = entry.clone();
                             let entity = entity.clone();
                             entity.update(cx, |this, cx| this.add_s3_source(entry, cx));
-                        },
-                    ))
+                        }),
+                    )
                 })
                 .into_any_element()
             };
@@ -1918,9 +1927,9 @@ impl AppState {
                                     .label("⟳")
                                     .ghost()
                                     .compact()
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.refresh_browser(cx)
-                                    })),
+                                    .on_click(
+                                        cx.listener(|this, _, _, cx| this.refresh_browser(cx)),
+                                    ),
                             )
                             .child(
                                 Button::new("browser-collapse")
@@ -2004,11 +2013,9 @@ impl AppState {
                             .flex_1(),
                     )
                     .child(
-                        Button::new("dialog-file-browse")
-                            .label("浏览…")
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.browse_file(window, cx)
-                            })),
+                        Button::new("dialog-file-browse").label("浏览…").on_click(
+                            cx.listener(|this, _, window, cx| this.browse_file(window, cx)),
+                        ),
                     ),
             )
             .child(field_label("别名（可选）"))
@@ -2115,28 +2122,25 @@ impl AppState {
             .trim()
             .parse::<u16>()
             .unwrap_or(self.config.mcp.port);
-        let endpoint_rows = endpoint_urls(&host_for_urls, port_for_urls).into_iter().map(|url| {
-            let copy = url.clone();
-            div()
-                .id(format!("mcp-endpoint-{url}"))
-                .flex()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .px(px(8.0))
-                .py(px(3.0))
-                .rounded(px(4.0))
-                .cursor_pointer()
-                .hover(|style| style.bg(rgb(BG_ROW_HOVER)))
-                .on_click(cx.listener(move |this, _, _, cx| this.copy_text(copy.clone(), cx)))
-                .child(div().text_xs().text_color(rgb(TEXT)).child(url))
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(rgb(TEXT_MUTED))
-                        .child("复制"),
-                )
-        });
+        let endpoint_rows = endpoint_urls(&host_for_urls, port_for_urls)
+            .into_iter()
+            .map(|url| {
+                let copy = url.clone();
+                div()
+                    .id(format!("mcp-endpoint-{url}"))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .px(px(8.0))
+                    .py(px(3.0))
+                    .rounded(px(4.0))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgb(BG_ROW_HOVER)))
+                    .on_click(cx.listener(move |this, _, _, cx| this.copy_text(copy.clone(), cx)))
+                    .child(div().text_xs().text_color(rgb(TEXT)).child(url))
+                    .child(div().text_xs().text_color(rgb(TEXT_MUTED)).child("复制"))
+            });
 
         let active = matches!(self.mcp.status, McpStatus::Starting | McpStatus::Running);
         let start_button = Button::new("mcp-start")
@@ -2155,7 +2159,7 @@ impl AppState {
             .ok()
             .and_then(|exe| exe.parent().map(|dir| dir.to_path_buf()))
             .unwrap_or_else(|| PathBuf::from("."));
-        let snippet = stdio_snippet(&exe_dir.to_string_lossy());
+        let snippet = stdio_snippet(&exe_dir.to_string_lossy(), Some(self.engine.s3_config()));
         let snippet_for_copy = snippet.clone();
 
         let log_level = self.config.mcp.log_level.clone();
@@ -2207,7 +2211,12 @@ impl AppState {
                             .on_click(cx.listener(|this, _, _, cx| this.close_mcp_dialog(cx))),
                     ),
             )
-            .child(div().text_sm().text_color(rgb(TEXT_MUTED)).child("HTTP 服务"))
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(rgb(TEXT_MUTED))
+                    .child("HTTP 服务"),
+            )
             .child(
                 div()
                     .flex()
@@ -2235,12 +2244,7 @@ impl AppState {
                             .flex_col()
                             .gap_1()
                             .flex_1()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(rgb(TEXT_MUTED))
-                                    .child("Host"),
-                            )
+                            .child(div().text_xs().text_color(rgb(TEXT_MUTED)).child("Host"))
                             .child(
                                 Input::new(&self.mcp_host_input)
                                     .id("mcp-host-input")
@@ -2254,12 +2258,7 @@ impl AppState {
                             .flex_col()
                             .gap_1()
                             .w(px(110.0))
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(rgb(TEXT_MUTED))
-                                    .child("端口"),
-                            )
+                            .child(div().text_xs().text_color(rgb(TEXT_MUTED)).child("端口"))
                             .child(
                                 Input::new(&self.mcp_port_input)
                                     .id("mcp-port-input")
@@ -2277,13 +2276,7 @@ impl AppState {
                     .child(start_button)
                     .child(stop_button),
             )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .children(endpoint_rows),
-            )
+            .child(div().flex().flex_col().gap_1().children(endpoint_rows))
             .child(div().h(px(1.0)).bg(rgb(BG_ROW_HOVER)))
             .child(
                 div()
@@ -2316,9 +2309,7 @@ impl AppState {
                         Button::new("mcp-log-level")
                             .label(format!("日志级别: {log_level}"))
                             .compact()
-                            .on_click(
-                                cx.listener(|this, _, _, cx| this.cycle_mcp_log_level(cx)),
-                            ),
+                            .on_click(cx.listener(|this, _, _, cx| this.cycle_mcp_log_level(cx))),
                     ),
             )
             .child(error_block)
@@ -2352,7 +2343,11 @@ impl AppState {
 
     fn render_dialog(&self, cx: &Context<Self>) -> AnyElement {
         let editing = self.dialog.editing_path.is_some();
-        let title = if editing { "编辑数据源" } else { "添加数据源" };
+        let title = if editing {
+            "编辑数据源"
+        } else {
+            "添加数据源"
+        };
         let tab = self.dialog.tab;
         let submit_label = match (tab, editing) {
             (0, true) => "保存",
@@ -2570,16 +2565,8 @@ mod tests {
 
     #[test]
     fn filter_record_fields_matches_key_or_value_case_insensitively() {
-        let columns = vec![
-            "id".to_string(),
-            "name".to_string(),
-            "city".to_string(),
-        ];
-        let values = vec![
-            "1".to_string(),
-            "Alice".to_string(),
-            "Berlin".to_string(),
-        ];
+        let columns = vec!["id".to_string(), "name".to_string(), "city".to_string()];
+        let values = vec!["1".to_string(), "Alice".to_string(), "Berlin".to_string()];
 
         // Empty query keeps every field in order.
         assert_eq!(
@@ -2653,7 +2640,10 @@ mod tests {
     #[test]
     fn sidebar_labels_use_file_stem_and_name() {
         assert_eq!(file_label("/Users/me/data/sales.csv"), "sales.csv");
-        assert_eq!(file_label("s3://bucket/data/orders.parquet"), "orders.parquet");
+        assert_eq!(
+            file_label("s3://bucket/data/orders.parquet"),
+            "orders.parquet"
+        );
         assert_eq!(derived_view_label("/tmp/shop.sqlite"), "shop");
     }
 

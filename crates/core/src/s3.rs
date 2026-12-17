@@ -216,7 +216,10 @@ fn hmac_sha256(key: &[u8], data: &[u8]) -> Vec<u8> {
 }
 
 fn signing_key(secret_key: &str, date_stamp: &str, region: &str, service: &str) -> Vec<u8> {
-    let k_date = hmac_sha256(format!("AWS4{secret_key}").as_bytes(), date_stamp.as_bytes());
+    let k_date = hmac_sha256(
+        format!("AWS4{secret_key}").as_bytes(),
+        date_stamp.as_bytes(),
+    );
     let k_region = hmac_sha256(&k_date, region.as_bytes());
     let k_service = hmac_sha256(&k_region, service.as_bytes());
     hmac_sha256(&k_service, b"aws4_request")
@@ -609,9 +612,7 @@ pub fn list_buckets(
         .header("x-amz-date", &amz_date)
         .call()
         .map_err(|e| {
-            DuckAnythingError::PathValidation(format!(
-                "list buckets request to {url} failed: {e}"
-            ))
+            DuckAnythingError::PathValidation(format!("list buckets request to {url} failed: {e}"))
         })?;
     let status = response.status().as_u16();
     let body = response.body_mut().read_to_string().map_err(|e| {
@@ -701,24 +702,15 @@ mod tests {
         // Scheme and trailing slashes must not reach DuckDB's s3_endpoint:
         // DuckDB joins `{proto}://{endpoint}/{bucket}` and would otherwise
         // request e.g. `http://127.0.0.1:9000//bucket/` (double slash).
-        let cfg = S3Config::from_lookup(lookup(&[(
-            ENV_S3_ENDPOINT,
-            "  http://127.0.0.1:9000/  ",
-        )]))
-        .unwrap();
+        let cfg = S3Config::from_lookup(lookup(&[(ENV_S3_ENDPOINT, "  http://127.0.0.1:9000/  ")]))
+            .unwrap();
         assert_eq!(cfg.normalized_endpoint().as_deref(), Some("127.0.0.1:9000"));
         let stmts = cfg.set_statements().join("; ");
-        assert!(
-            stmts.contains("ENDPOINT '127.0.0.1:9000'"),
-            "{stmts}"
-        );
+        assert!(stmts.contains("ENDPOINT '127.0.0.1:9000'"), "{stmts}");
         assert!(!stmts.contains("http://"), "{stmts}");
 
-        let cfg = S3Config::from_lookup(lookup(&[(
-            ENV_S3_ENDPOINT,
-            "https://minio.example.com",
-        )]))
-        .unwrap();
+        let cfg = S3Config::from_lookup(lookup(&[(ENV_S3_ENDPOINT, "https://minio.example.com")]))
+            .unwrap();
         assert_eq!(
             cfg.normalized_endpoint().as_deref(),
             Some("minio.example.com")
@@ -734,20 +726,14 @@ mod tests {
         // Plain-HTTP MinIO endpoints must not fall back to the TLS default,
         // otherwise DuckDB hangs on the HTTPS handshake and the query times
         // out.
-        let cfg = S3Config::from_lookup(lookup(&[(
-            ENV_S3_ENDPOINT,
-            "http://127.0.0.1:9000/",
-        )]))
-        .unwrap();
+        let cfg =
+            S3Config::from_lookup(lookup(&[(ENV_S3_ENDPOINT, "http://127.0.0.1:9000/")])).unwrap();
         assert!(!cfg.use_ssl_or_default());
         let stmts = cfg.set_statements().join("; ");
         assert!(stmts.contains("USE_SSL false"), "{stmts}");
 
-        let cfg = S3Config::from_lookup(lookup(&[(
-            ENV_S3_ENDPOINT,
-            "https://minio.example.com",
-        )]))
-        .unwrap();
+        let cfg = S3Config::from_lookup(lookup(&[(ENV_S3_ENDPOINT, "https://minio.example.com")]))
+            .unwrap();
         assert!(cfg.use_ssl_or_default());
 
         // Bare host:port keeps the documented default (TLS).
@@ -772,11 +758,8 @@ mod tests {
 
     #[test]
     fn blank_values_are_treated_as_unset() {
-        let cfg = S3Config::from_lookup(lookup(&[
-            (ENV_S3_ENDPOINT, "   "),
-            (ENV_S3_USE_SSL, ""),
-        ]))
-        .unwrap();
+        let cfg = S3Config::from_lookup(lookup(&[(ENV_S3_ENDPOINT, "   "), (ENV_S3_USE_SSL, "")]))
+            .unwrap();
         assert!(!cfg.is_configured());
         assert!(cfg.set_statements().is_empty());
     }

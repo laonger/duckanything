@@ -237,10 +237,7 @@ impl Engine {
     /// `None` clears the remote configuration entirely (local-only engine,
     /// environment ignored). The settings are applied lazily together with
     /// `LOAD httpfs` on the first remote mount, exactly like `new`.
-    pub fn new_with_s3(
-        config: &Config,
-        s3: Option<S3Config>,
-    ) -> Result<Self, DuckAnythingError> {
+    pub fn new_with_s3(config: &Config, s3: Option<S3Config>) -> Result<Self, DuckAnythingError> {
         let s3 = s3.unwrap_or_default();
         let conn = Connection::open_in_memory()?;
         let interrupt = conn.interrupt_handle();
@@ -785,13 +782,10 @@ impl Engine {
         let mut inner = self.inner.lock().unwrap();
         let pos = {
             let mounted = &inner.mounted;
-            mounted
-                .iter()
-                .position(|m| m.view_name == view_name)
+            mounted.iter().position(|m| m.view_name == view_name)
         };
-        let pos = pos.ok_or_else(|| {
-            DuckAnythingError::Sql(format!("view '{view_name}' is not mounted"))
-        })?;
+        let pos = pos
+            .ok_or_else(|| DuckAnythingError::Sql(format!("view '{view_name}' is not mounted")))?;
         let record = inner.mounted.remove(pos);
         let views = record.views.clone();
         let conn = inner.conn.as_mut().ok_or_else(|| {
@@ -806,9 +800,9 @@ impl Engine {
                 Ok(()) => {}
                 Err(_) => conn
                     .execute_batch(&format!("DROP TABLE IF EXISTS {quoted}"))
-                    .map_err(|e| DuckAnythingError::Sql(format!(
-                        "failed to drop view '{view}': {e}"
-                    )))?,
+                    .map_err(|e| {
+                        DuckAnythingError::Sql(format!("failed to drop view '{view}': {e}"))
+                    })?,
             };
         }
         if record.format == FileFormat::DuckDb {
@@ -900,14 +894,8 @@ impl Engine {
             out.truncate(limit);
             return Ok(out);
         }
-        let listing = crate::s3::list_objects(
-            &self.s3,
-            &bucket,
-            &prefix,
-            "",
-            1000,
-            self.timeout_secs,
-        )?;
+        let listing =
+            crate::s3::list_objects(&self.s3, &bucket, &prefix, "", 1000, self.timeout_secs)?;
         let full_pattern = format!("{prefix}{tail}");
         let keys = listing
             .keys
@@ -3240,17 +3228,17 @@ mod tests {
         let err = engine
             .mount_file(Path::new("s3://bucket/shop.sqlite"), None)
             .unwrap_err();
-        assert!(matches!(err, DuckAnythingError::PathValidation(_)), "{err:?}");
+        assert!(
+            matches!(err, DuckAnythingError::PathValidation(_)),
+            "{err:?}"
+        );
         assert!(err.to_string().contains("local"), "{err}");
     }
 
     #[test]
     fn split_s3_pattern_buckets_and_prefixes() {
         let split = |p: &str| split_s3_pattern(p).unwrap();
-        assert_eq!(
-            split("s3://b/"),
-            ("b".into(), "".into(), "".into())
-        );
+        assert_eq!(split("s3://b/"), ("b".into(), "".into(), "".into()));
         assert_eq!(split("s3://b"), ("b".into(), "".into(), "".into()));
         assert_eq!(
             split("s3://b/data/"),
@@ -3260,10 +3248,7 @@ mod tests {
             split("s3://b/data/*.parquet"),
             ("b".into(), "data/".into(), "*.parquet".into())
         );
-        assert_eq!(
-            split("s3://b/x/y"),
-            ("b".into(), "x/".into(), "y".into())
-        );
+        assert_eq!(split("s3://b/x/y"), ("b".into(), "x/".into(), "y".into()));
         assert_eq!(
             split("s3://b/x.parquet"),
             ("b".into(), "".into(), "x.parquet".into())
@@ -3279,7 +3264,10 @@ mod tests {
     fn list_remote_files_rejects_local_path() {
         let engine = Engine::new(&Config::default()).unwrap();
         let err = engine.list_remote_files("/tmp/some/dir/", 10).unwrap_err();
-        assert!(matches!(err, DuckAnythingError::PathValidation(_)), "{err:?}");
+        assert!(
+            matches!(err, DuckAnythingError::PathValidation(_)),
+            "{err:?}"
+        );
         assert!(err.to_string().contains("not a remote path"), "{err}");
     }
 
@@ -3287,7 +3275,10 @@ mod tests {
     fn list_remote_files_rejects_relative_path() {
         let engine = Engine::new(&Config::default()).unwrap();
         let err = engine.list_remote_files("data/*.csv", 10).unwrap_err();
-        assert!(matches!(err, DuckAnythingError::PathValidation(_)), "{err:?}");
+        assert!(
+            matches!(err, DuckAnythingError::PathValidation(_)),
+            "{err:?}"
+        );
     }
 
     #[test]
@@ -3374,8 +3365,8 @@ mod tests {
 #[cfg(test)]
 mod unmount_tests {
     use super::*;
-    use tempfile::tempdir;
     use std::fs;
+    use tempfile::tempdir;
 
     fn csv(dir: &tempfile::TempDir, name: &str, body: &str) -> PathBuf {
         let f = dir.path().join(name);
@@ -3402,9 +3393,11 @@ mod unmount_tests {
         let f = dir.path().join("shop.sqlite");
         {
             let conn = rusqlite::Connection::open(&f).unwrap();
-            conn.execute_batch("CREATE TABLE items (id INTEGER); INSERT INTO items VALUES (1),(2);
-                                CREATE TABLE orders (id INTEGER); INSERT INTO orders VALUES (3);")
-                .unwrap();
+            conn.execute_batch(
+                "CREATE TABLE items (id INTEGER); INSERT INTO items VALUES (1),(2);
+                                CREATE TABLE orders (id INTEGER); INSERT INTO orders VALUES (3);",
+            )
+            .unwrap();
         }
         let engine = Engine::new(&Config::default()).unwrap();
         engine.mount_file(&f, None).unwrap();
@@ -3449,7 +3442,11 @@ mod unmount_tests {
         // Force a rebuild (same mechanism as the timeout path).
         engine.rebuild().unwrap();
 
-        let names: Vec<String> = engine.list_views().iter().map(|v| v.view_name.clone()).collect();
+        let names: Vec<String> = engine
+            .list_views()
+            .iter()
+            .map(|v| v.view_name.clone())
+            .collect();
         assert_eq!(names, vec!["two".to_string()]);
         assert!(engine.run_query("SELECT * FROM one").is_err());
         assert!(engine.run_query("SELECT * FROM two").is_ok());
@@ -3459,8 +3456,8 @@ mod unmount_tests {
 #[cfg(test)]
 mod new_with_s3_tests {
     use super::*;
-    use tempfile::tempdir;
     use std::fs;
+    use tempfile::tempdir;
 
     #[test]
     fn new_with_s3_none_mounts_local() {
@@ -3673,7 +3670,9 @@ mod database_format_tests {
         let engine = Engine::new(&Config::default()).unwrap();
         let info = engine.mount_file(&f, None).unwrap();
         assert_eq!(info.views, vec!["mixed_mixed_tables".to_string()]);
-        let result = engine.run_query("SELECT x FROM mixed_mixed_tables").unwrap();
+        let result = engine
+            .run_query("SELECT x FROM mixed_mixed_tables")
+            .unwrap();
         assert_eq!(result.rows, vec![vec![Cell::Int(5)]]);
     }
 

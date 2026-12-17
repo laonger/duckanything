@@ -1,6 +1,10 @@
 //! MCP server assembly (Wave 4 Lane B): stdio transport + DuckTools.
+//!
+//! The HTTP assembly accepts an [`EngineSlot`] instead of a bare `Arc<Engine>`
+//! so the GUI can embed the server in-process and swap the engine underneath
+//! it (S3 connection changes rebuild the engine) without restarting the server.
 
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
 use async_trait::async_trait;
 
@@ -14,18 +18,50 @@ use rust_mcp_sdk::{
     McpServer, RequestContext, ServerDetails, StdioTransport, ToMcpServerHandler, TransportOptions,
 };
 
+use crate::tools::DuckTools;
 use duckanything_core::engine::Engine;
 use duckanything_core::error::DuckAnythingError;
 use duckanything_core::security::Config;
-use crate::tools::DuckTools;
 
-/// Handler bridging MCP requests to the shared [`Engine`].
+/// A swappable handle to the engine backing MCP tool calls.
+///
+/// Clones share the same slot: the owner (GUI) calls [`EngineSlot::set`] when
+/// it rebuilds the engine, and every subsequent tool call picks up the new
+/// instance. Reads snapshot the current `Arc<Engine>`, so a swap mid-request
+/// is safe (the request keeps its snapshot).
+#[derive(Clone)]
+pub struct EngineSlot(Arc<RwLock<Arc<Engine>>>);
+
+impl EngineSlot {
+    pub fn new(engine: Arc<Engine>) -> Self {
+        Self(Arc::new(RwLock::new(engine)))
+    }
+
+    /// Snapshot of the current engine.
+    pub fn get(&self) -> Arc<Engine> {
+        Arc::clone(&self.0.read().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    /// Replaces the engine; future tool calls use the new instance.
+    pub fn set(&self, engine: Arc<Engine>) {
+        *self.0.write().unwrap_or_else(|e| e.into_inner()) = engine;
+    }
+}
+
+/// Handler bridging MCP requests to the engine behind an [`EngineSlot`].
 pub struct DuckServerHandler {
-    engine: Arc<Engine>,
+    engine: EngineSlot,
 }
 
 impl DuckServerHandler {
     pub fn new(engine: Arc<Engine>) -> Self {
+        Self {
+            engine: EngineSlot::new(engine),
+        }
+    }
+
+    /// Handler bound to a caller-owned slot (GUI in-process server).
+    pub fn new_with_slot(engine: EngineSlot) -> Self {
         Self { engine }
     }
 }
@@ -55,12 +91,13 @@ impl ServerHandler for DuckServerHandler {
         _runtime: Arc<dyn McpServer>,
     ) -> Result<ServerResult, CallToolError> {
         let tool: DuckTools = DuckTools::try_from(params).map_err(CallToolError::new)?;
+        let engine = self.engine.get();
         let result = match tool {
-            DuckTools::LoadFileTool(t) => t.call_tool(&self.engine).await,
-            DuckTools::DescribeTool(t) => t.call_tool(&self.engine).await,
-            DuckTools::RunSqlTool(t) => t.call_tool(&self.engine).await,
-            DuckTools::ListFilesTool(t) => t.call_tool(&self.engine).await,
-            DuckTools::ExportDataTool(t) => t.call_tool(&self.engine).await,
+            DuckTools::LoadFileTool(t) => t.call_tool(&engine).await,
+            DuckTools::DescribeTool(t) => t.call_tool(&engine).await,
+            DuckTools::RunSqlTool(t) => t.call_tool(&engine).await,
+            DuckTools::ListFilesTool(t) => t.call_tool(&engine).await,
+            DuckTools::ExportDataTool(t) => t.call_tool(&engine).await,
         };
         Ok(ServerResult::CallToolResult(result))
     }
@@ -179,15 +216,35 @@ pub async fn run_server(config: &Config) -> Result<(), DuckAnythingError> {
 
 /// Build and run the MCP server over HTTP: Streamable HTTP at `/mcp` and SSE at `/sse`.
 ///
+/// Convenience wrapper that creates a fresh engine (standalone `serve` binary).
+/// The GUI embeds the server with [`run_http_server_with_engine`] instead.
+pub async fn run_http_server(
+    config: &Config,
+    host: &str,
+    port: u16,
+) -> Result<(), DuckAnythingError> {
+    let engine = Arc::new(Engine::new(config)?);
+    let slot = EngineSlot::new(engine);
+    // Never fires: the standalone server runs until the process exits.
+    let (_shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    run_http_server_with_engine(slot, host, port, shutdown_rx).await
+}
+
+/// Build and run the MCP HTTP server bound to a caller-owned [`EngineSlot`].
+///
+/// `shutdown_rx` flipped to `true` triggers axum's graceful shutdown; the GUI
+/// uses this to stop the in-process server from its own thread.
+///
 /// Uses the SDK's BYO-server assembly (`mcp_routes` + `McpHttpHandler`) instead
 /// of the turnkey `create_axum_server`, because the turnkey path exposes no
 /// middleware hook — we need one to auto-fill the SEP-2243 headers
 /// ([`crate::http_compat::MethodHeaderInjector`]). `enable_json_response`
 /// makes `POST /mcp` answer with plain JSON instead of an SSE stream.
-pub async fn run_http_server(
-    config: &Config,
+pub async fn run_http_server_with_engine(
+    engine: EngineSlot,
     host: &str,
     port: u16,
+    mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
 ) -> Result<(), DuckAnythingError> {
     use rust_mcp_sdk::TransportOptions;
     use rust_mcp_sdk::id_generator::{FastIdGenerator, UuidGenerator};
@@ -197,8 +254,7 @@ pub async fn run_http_server(
     };
     use std::time::Duration;
 
-    let engine = Arc::new(Engine::new(config)?);
-    let handler = DuckServerHandler::new(engine);
+    let handler = DuckServerHandler::new_with_slot(engine);
 
     tracing::info!(
         "MCP HTTP server listening on http://{host}:{port} (Streamable HTTP: http://{host}:{port}/mcp, SSE: http://{host}:{port}/sse)"
@@ -243,6 +299,10 @@ pub async fn run_http_server(
         .await
         .map_err(|e| DuckAnythingError::Io(std::io::Error::other(e.to_string())))?;
     axum::serve(listener, app)
+        .with_graceful_shutdown(async move {
+            // Resolves when the GUI flips the watch channel to `true`.
+            let _ = shutdown_rx.changed().await;
+        })
         .await
         .map_err(|e| DuckAnythingError::Io(std::io::Error::other(e.to_string())))?;
     Ok(())
@@ -273,7 +333,8 @@ mod tests {
             vec!["region".to_string(), "amount".to_string()]
         );
         let mut result = result;
-        let json = duckanything_core::format::format_result(&mut result, Format::Json, 100).unwrap();
+        let json =
+            duckanything_core::format::format_result(&mut result, Format::Json, 100).unwrap();
         let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
         assert_eq!(parsed[0]["region"], "east");
         assert_eq!(parsed[1]["amount"], 20);

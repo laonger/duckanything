@@ -1,13 +1,18 @@
 //! MCP server settings panel logic (W4d).
 //!
-//! Pure helpers for the registration snippet, child-process environment and
-//! host/port validation; the serve child-process lifecycle (`McpService`) and
-//! a tiny `/health` probe built on `std::net::TcpStream` (no HTTP client dep).
+//! Pure helpers for the registration snippet, environment assembly and
+//! host/port validation, plus the in-process MCP HTTP server lifecycle
+//! (`McpService`) and a tiny `/health` probe built on `std::net::TcpStream`
+//! (no HTTP client dep).
+//!
+//! The server runs **in-process** on a dedicated thread sharing the GUI's
+//! engine through an [`EngineSlot`], so MCP clients query exactly the data
+//! sources mounted in the GUI (including S3 secrets). No child process, no
+//! `duckanything serve` binary needed for HTTP mode.
 
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
-use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -16,24 +21,31 @@ use duckanything_core::s3::{
     ENV_S3_ACCESS_KEY_ID, ENV_S3_ENDPOINT, ENV_S3_REGION, ENV_S3_SECRET_ACCESS_KEY,
     ENV_S3_URL_STYLE, ENV_S3_USE_SSL, S3Config,
 };
+use duckanything_mcp::server::{EngineSlot, run_http_server_with_engine};
 
 /// Environment variable selecting the log level (see `duckanything_core::logging`).
 pub const LOG_ENV: &str = "DUCKANYTHING_LOG";
 /// Log levels offered by the panel, default first.
 pub const LOG_LEVELS: &[&str] = &["warn", "info", "debug", "error", "trace"];
-/// How long the panel waits for `/health` after spawning `serve`.
+/// How long the panel waits for `/health` after starting the server.
 pub const HEALTH_TIMEOUT: Duration = Duration::from_secs(5);
-/// Maximum characters of child stderr kept for failure reporting.
-const STDERR_TAIL_LIMIT: usize = 4096;
 
 /// Builds the JSON registration snippet for a stdio MCP client:
-/// `{"command":"<exe_dir>/duckanything","args":["serve"],"env":{"DUCKANYTHING_LOG":"warn"}}`.
-pub fn stdio_snippet(exe_dir: &str) -> String {
+/// `{"command":"<exe_dir>/duckanything","args":["serve"],"env":{...}}`.
+///
+/// The env carries `DUCKANYTHING_LOG` plus the S3 settings (`serve_env`), so
+/// a stdio client that runs the CLI binary gets the same S3 access as the
+/// in-process HTTP server.
+pub fn stdio_snippet(exe_dir: &str, s3: Option<&S3Config>) -> String {
     let command = Path::new(exe_dir).join(serve_binary_name());
+    let env: serde_json::Map<String, serde_json::Value> = serve_env(s3, "warn")
+        .into_iter()
+        .map(|(k, v)| (k, serde_json::Value::String(v)))
+        .collect();
     serde_json::json!({
         "command": command.to_string_lossy(),
         "args": ["serve"],
-        "env": { "DUCKANYTHING_LOG": "warn" },
+        "env": env,
     })
     .to_string()
 }
@@ -51,7 +63,11 @@ pub fn serve_env(s3: Option<&S3Config>, log_level: &str) -> Vec<(String, String)
     if let Some(cfg) = s3 {
         push(&mut env, ENV_S3_ENDPOINT, cfg.endpoint.as_deref());
         push(&mut env, ENV_S3_ACCESS_KEY_ID, cfg.access_key_id.as_deref());
-        push(&mut env, ENV_S3_SECRET_ACCESS_KEY, cfg.secret_access_key.as_deref());
+        push(
+            &mut env,
+            ENV_S3_SECRET_ACCESS_KEY,
+            cfg.secret_access_key.as_deref(),
+        );
         push(&mut env, ENV_S3_REGION, cfg.region.as_deref());
         if let Some(use_ssl) = cfg.use_ssl {
             env.push((ENV_S3_USE_SSL.to_string(), use_ssl.to_string()));
@@ -76,24 +92,10 @@ pub fn validate_host_port(host: &str, port: u16) -> Result<(), String> {
 }
 
 fn serve_binary_name() -> &'static str {
-    if cfg!(windows) { "duckanything.exe" } else { "duckanything" }
-}
-
-/// Locates the CLI `serve` binary next to the running GUI executable
-/// (`DuckAnything` cannot re-exec itself as `serve`).
-pub fn find_serve_binary() -> Result<PathBuf, String> {
-    let exe = std::env::current_exe().map_err(|e| format!("无法定位当前可执行文件: {e}"))?;
-    let dir = exe
-        .parent()
-        .ok_or_else(|| "无法定位当前可执行文件所在目录".to_string())?;
-    let candidate = dir.join(serve_binary_name());
-    if candidate.is_file() {
-        Ok(candidate)
+    if cfg!(windows) {
+        "duckanything.exe"
     } else {
-        Err(format!(
-            "未找到 serve 二进制：{}（请先构建 duckanything 并放在同一目录）",
-            candidate.display()
-        ))
+        "duckanything"
     }
 }
 
@@ -146,7 +148,10 @@ pub fn health_ok(host: &str, port: u16, timeout: Duration) -> bool {
     };
     let head = String::from_utf8_lossy(&buf[..n]);
     head.starts_with("HTTP/")
-        && head.lines().next().is_some_and(|line| line.contains(" 200"))
+        && head
+            .lines()
+            .next()
+            .is_some_and(|line| line.contains(" 200"))
 }
 
 /// Polls `/health` until it answers or `total` elapses.
@@ -171,16 +176,19 @@ pub enum McpStatus {
     Failed,
 }
 
-/// Runtime state of the GUI-managed `serve` child process. Status lives in
-/// memory only; restarting the GUI starts as `Stopped`.
+/// Runtime state of the in-process MCP HTTP server. Status lives in memory
+/// only; restarting the GUI starts as `Stopped`.
 pub struct McpService {
     pub status: McpStatus,
     pub error: Option<String>,
     /// Bumped whenever a start/stop/failure happens, so a health-poll task
     /// from an older start cannot overwrite newer state.
     pub generation: u64,
-    child: Option<Child>,
-    stderr: Arc<Mutex<String>>,
+    /// Flipping this watch channel to `true` shuts the server thread down.
+    shutdown: Option<tokio::sync::watch::Sender<bool>>,
+    /// Startup errors reported by the server thread (e.g. port already in
+    /// use), surfaced on `fail_start` when the health probe never succeeds.
+    startup_error: Arc<Mutex<Option<String>>>,
 }
 
 impl Default for McpService {
@@ -189,107 +197,103 @@ impl Default for McpService {
             status: McpStatus::Stopped,
             error: None,
             generation: 0,
-            child: None,
-            stderr: Arc::new(Mutex::new(String::new())),
+            shutdown: None,
+            startup_error: Arc::new(Mutex::new(None)),
         }
     }
 }
 
 impl McpService {
-    /// Spawns `duckanything serve --http --host <host> --port <port>` with the
-    /// assembled environment. Returns the generation id of this start attempt.
-    pub fn start(
-        &mut self,
-        host: &str,
-        port: u16,
-        log_level: &str,
-        s3: Option<&S3Config>,
-    ) -> Result<u64, String> {
+    /// Starts the MCP HTTP server **in-process** on a dedicated thread,
+    /// sharing the GUI's engine through `engine`. Returns the generation id
+    /// of this start attempt. Readiness is still confirmed by polling
+    /// `/health` (`wait_for_health`); bind errors surface via `fail_start`.
+    pub fn start(&mut self, host: &str, port: u16, engine: EngineSlot) -> Result<u64, String> {
         self.stop();
-        let exe = find_serve_binary()?;
-        let mut cmd = Command::new(&exe);
-        cmd.args(["serve", "--http", "--host", host.trim(), "--port", &port.to_string()])
-            .envs(serve_env(s3, log_level))
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped());
-        let mut child = cmd
-            .spawn()
-            .map_err(|e| format!("启动 {} 失败: {e}", exe.display()))?;
-        let stderr = Arc::new(Mutex::new(String::new()));
-        if let Some(pipe) = child.stderr.take() {
-            let buf = Arc::clone(&stderr);
-            thread::spawn(move || drain_stderr(pipe, buf));
-        }
-        self.child = Some(child);
-        self.stderr = Arc::clone(&stderr);
+        let host = host.trim().to_string();
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let startup_error = Arc::new(Mutex::new(None));
+        let slot_writer = Arc::clone(&startup_error);
+        thread::Builder::new()
+            .name("mcp-http".into())
+            .spawn(move || {
+                let runtime = match tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                {
+                    Ok(rt) => rt,
+                    Err(e) => {
+                        *slot_writer.lock().unwrap_or_else(|e| e.into_inner()) =
+                            Some(format!("创建 tokio runtime 失败: {e}"));
+                        return;
+                    }
+                };
+                let result = runtime.block_on(run_http_server_with_engine(
+                    engine,
+                    &host,
+                    port,
+                    shutdown_rx,
+                ));
+                if let Err(e) = result {
+                    *slot_writer.lock().unwrap_or_else(|e| e.into_inner()) = Some(e.to_string());
+                }
+            })
+            .map_err(|e| format!("启动 MCP 服务线程失败: {e}"))?;
+        self.shutdown = Some(shutdown_tx);
+        self.startup_error = startup_error;
         self.status = McpStatus::Starting;
         self.error = None;
         self.generation += 1;
         Ok(self.generation)
     }
 
-    /// Stops the child (if any) and resets to `Stopped`, invalidating any
-    /// in-flight health poll.
+    /// Stops the server thread (if any) and resets to `Stopped`, invalidating
+    /// any in-flight health poll.
     pub fn stop(&mut self) {
         self.generation += 1;
-        kill_child(&mut self.child);
+        if let Some(tx) = self.shutdown.take() {
+            let _ = tx.send(true);
+        }
         self.status = McpStatus::Stopped;
         self.error = None;
     }
 
-    /// Kills the child after a failed readiness check and marks `Failed`.
+    /// Marks `Failed` after a failed readiness check and shuts the server
+    /// thread down; surfaces the startup error reported by the thread
+    /// (e.g. "address already in use") when there is one.
     pub fn fail_start(&mut self) {
         self.generation += 1;
-        kill_child(&mut self.child);
+        if let Some(tx) = self.shutdown.take() {
+            let _ = tx.send(true);
+        }
         self.status = McpStatus::Failed;
+        let thread_error = self
+            .startup_error
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        self.error = Some(match thread_error {
+            Some(e) => format!("MCP 服务启动失败: {e}"),
+            None => "MCP 服务启动失败：5 秒内 /health 未就绪".to_string(),
+        });
     }
 
-    /// Records a pre-spawn failure (validation, missing binary) without
-    /// touching any running child... which is already stopped in those paths.
+    /// Records a pre-spawn failure (validation errors) without touching any
+    /// running server — which is already stopped in those paths.
     pub fn set_failed(&mut self, message: String) {
         self.generation += 1;
-        kill_child(&mut self.child);
+        if let Some(tx) = self.shutdown.take() {
+            let _ = tx.send(true);
+        }
         self.status = McpStatus::Failed;
         self.error = Some(message);
-    }
-
-    /// Snapshot of the collected child stderr (tail-capped).
-    pub fn stderr_tail(&self) -> String {
-        self.stderr.lock().map(|guard| guard.clone()).unwrap_or_default()
     }
 }
 
 impl Drop for McpService {
     fn drop(&mut self) {
-        kill_child(&mut self.child);
-    }
-}
-
-fn kill_child(child: &mut Option<Child>) {
-    if let Some(mut c) = child.take() {
-        let _ = c.kill();
-        let _ = c.wait();
-    }
-}
-
-/// Drains the child's stderr pipe into a shared tail-capped buffer.
-fn drain_stderr(mut pipe: impl Read, buf: Arc<Mutex<String>>) {
-    let mut chunk = [0u8; 512];
-    loop {
-        match pipe.read(&mut chunk) {
-            Ok(0) | Err(_) => break,
-            Ok(n) => {
-                let mut guard = buf.lock().unwrap_or_else(|e| e.into_inner());
-                guard.push_str(&String::from_utf8_lossy(&chunk[..n]));
-                if guard.len() > STDERR_TAIL_LIMIT {
-                    let mut cut = guard.len() - STDERR_TAIL_LIMIT;
-                    while !guard.is_char_boundary(cut) {
-                        cut += 1;
-                    }
-                    guard.drain(..cut);
-                }
-            }
+        if let Some(tx) = self.shutdown.take() {
+            let _ = tx.send(true);
         }
     }
 }
@@ -303,15 +307,37 @@ mod tests {
     /// as `command`, `serve` as args, and the log level in `env`.
     #[test]
     fn stdio_snippet_json() {
-        let snippet = stdio_snippet("/usr/local/bin");
+        let snippet = stdio_snippet("/usr/local/bin", None);
         let parsed: Value = serde_json::from_str(&snippet).expect("snippet must be valid JSON");
         assert_eq!(parsed["command"], "/usr/local/bin/duckanything");
         assert_eq!(parsed["args"], serde_json::json!(["serve"]));
         assert_eq!(parsed["env"]["DUCKANYTHING_LOG"], "warn");
 
         // A trailing separator in the directory does not double up.
-        let parsed: Value = serde_json::from_str(&stdio_snippet("/opt/da/")).unwrap();
+        let parsed: Value = serde_json::from_str(&stdio_snippet("/opt/da/", None)).unwrap();
         assert_eq!(parsed["command"], "/opt/da/duckanything");
+    }
+
+    /// Test 1b: the snippet carries S3 settings in its env so stdio clients
+    /// reach the same S3 backend as the in-process HTTP server.
+    #[test]
+    fn stdio_snippet_includes_s3_env() {
+        let cfg = S3Config {
+            endpoint: Some("http://127.0.0.1:9000".into()),
+            access_key_id: Some("minioadmin".into()),
+            secret_access_key: Some("secret".into()),
+            region: Some("cn-north-1".into()),
+            use_ssl: Some(false),
+            url_style: Some("path".into()),
+        };
+        let parsed: Value = serde_json::from_str(&stdio_snippet("/usr/local/bin", Some(&cfg)))
+            .expect("snippet must be valid JSON");
+        assert_eq!(
+            parsed["env"]["DUCKANYTHING_S3_ENDPOINT"],
+            "http://127.0.0.1:9000"
+        );
+        assert_eq!(parsed["env"]["DUCKANYTHING_S3_USE_SSL"], "false");
+        assert_eq!(parsed["env"]["DUCKANYTHING_LOG"], "warn");
     }
 
     /// Test 2: child env assembly maps `S3Config` → `DUCKANYTHING_S3_*` and
@@ -327,10 +353,22 @@ mod tests {
             url_style: Some("vhost".into()),
         };
         let expected = vec![
-            ("DUCKANYTHING_S3_ENDPOINT".to_string(), "http://127.0.0.1:9000".to_string()),
-            ("DUCKANYTHING_S3_ACCESS_KEY_ID".to_string(), "minioadmin".to_string()),
-            ("DUCKANYTHING_S3_SECRET_ACCESS_KEY".to_string(), "secret".to_string()),
-            ("DUCKANYTHING_S3_REGION".to_string(), "cn-north-1".to_string()),
+            (
+                "DUCKANYTHING_S3_ENDPOINT".to_string(),
+                "http://127.0.0.1:9000".to_string(),
+            ),
+            (
+                "DUCKANYTHING_S3_ACCESS_KEY_ID".to_string(),
+                "minioadmin".to_string(),
+            ),
+            (
+                "DUCKANYTHING_S3_SECRET_ACCESS_KEY".to_string(),
+                "secret".to_string(),
+            ),
+            (
+                "DUCKANYTHING_S3_REGION".to_string(),
+                "cn-north-1".to_string(),
+            ),
             ("DUCKANYTHING_S3_USE_SSL".to_string(), "false".to_string()),
             ("DUCKANYTHING_S3_URL_STYLE".to_string(), "vhost".to_string()),
             ("DUCKANYTHING_LOG".to_string(), "debug".to_string()),

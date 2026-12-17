@@ -122,7 +122,11 @@ impl DataSourcesConfig {
 /// Converts the stored TOML section into the engine-level `S3Config`.
 /// An empty/absent endpoint means "no remote configuration" → `None`.
 pub fn s3_section_to_config(section: &S3Section) -> Option<S3Config> {
-    let endpoint = section.endpoint.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let endpoint = section
+        .endpoint
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
     endpoint?;
     Some(S3Config {
         endpoint: Some(endpoint.unwrap_or_default().to_string()),
@@ -164,9 +168,18 @@ mod tests {
         let (_dir, base) = base();
         let cfg = DataSourcesConfig {
             mounts: vec![
-                MountRecord { path: "/tmp/sales.csv".into(), alias: Some("sales".into()) },
-                MountRecord { path: "s3://bucket/orders.parquet".into(), alias: None },
-                MountRecord { path: "/tmp/shop.sqlite".into(), alias: Some("shop".into()) },
+                MountRecord {
+                    path: "/tmp/sales.csv".into(),
+                    alias: Some("sales".into()),
+                },
+                MountRecord {
+                    path: "s3://bucket/orders.parquet".into(),
+                    alias: None,
+                },
+                MountRecord {
+                    path: "/tmp/shop.sqlite".into(),
+                    alias: Some("shop".into()),
+                },
             ],
             s3: None,
             sidebar_collapsed: false,
@@ -185,9 +198,16 @@ mod tests {
     #[test]
     fn sidebar_collapse_persisted() {
         let (_dir, base) = base();
-        let cfg = DataSourcesConfig { sidebar_collapsed: true, ..Default::default() };
+        let cfg = DataSourcesConfig {
+            sidebar_collapsed: true,
+            ..Default::default()
+        };
         cfg.save_to(&base).unwrap();
-        assert!(DataSourcesConfig::load_from(&base).unwrap().sidebar_collapsed);
+        assert!(
+            DataSourcesConfig::load_from(&base)
+                .unwrap()
+                .sidebar_collapsed
+        );
     }
 
     /// Test 3: form fields ↔ `Option<S3Config>`; empty endpoint → None;
@@ -195,7 +215,10 @@ mod tests {
     #[test]
     fn s3_form_round_trip() {
         // Empty endpoint → no remote config.
-        let empty = S3Section { endpoint: Some("  ".into()), ..Default::default() };
+        let empty = S3Section {
+            endpoint: Some("  ".into()),
+            ..Default::default()
+        };
         assert_eq!(s3_section_to_config(&empty), None);
         assert_eq!(s3_section_to_config(&S3Section::default()), None);
 
@@ -212,10 +235,19 @@ mod tests {
         let cfg = s3_section_to_config(&full).unwrap();
         assert_eq!(cfg.endpoint.as_deref(), Some("http://127.0.0.1:9000"));
         // Alias is GUI-only (not part of S3Config), so the round trip drops it.
-        assert_eq!(s3_config_to_section(&cfg), S3Section { alias: None, ..full.clone() });
+        assert_eq!(
+            s3_config_to_section(&cfg),
+            S3Section {
+                alias: None,
+                ..full.clone()
+            }
+        );
 
         // Region cleared (None) survives the round trip.
-        let no_region = S3Section { region: None, ..full.clone() };
+        let no_region = S3Section {
+            region: None,
+            ..full.clone()
+        };
         let cfg = s3_section_to_config(&no_region).unwrap();
         assert_eq!(cfg.region, None);
         assert_eq!(s3_config_to_section(&cfg).region, None);
@@ -237,7 +269,11 @@ mod tests {
         assert_eq!(DataSourcesConfig::load_from(&base).unwrap(), cfg);
 
         fs::create_dir_all(&base).unwrap();
-        fs::write(config_path(&base), "[s3]\nendpoint = \"http://127.0.0.1:9000\"\n").unwrap();
+        fs::write(
+            config_path(&base),
+            "[s3]\nendpoint = \"http://127.0.0.1:9000\"\n",
+        )
+        .unwrap();
         let loaded = DataSourcesConfig::load_from(&base).unwrap();
         assert_eq!(loaded.s3.unwrap().alias, None);
     }
@@ -246,7 +282,10 @@ mod tests {
     #[test]
     fn load_missing_ok_malformed_errors() {
         let (_dir, base) = base();
-        assert_eq!(DataSourcesConfig::load_from(&base).unwrap(), DataSourcesConfig::default());
+        assert_eq!(
+            DataSourcesConfig::load_from(&base).unwrap(),
+            DataSourcesConfig::default()
+        );
         fs::create_dir_all(&base).unwrap();
         fs::write(config_path(&base), "not [valid toml {{{").unwrap();
         assert!(DataSourcesConfig::load_from(&base).is_err());
@@ -272,7 +311,11 @@ mod tests {
         assert_eq!(loaded.mcp.log_level, "warn");
 
         let cfg = DataSourcesConfig {
-            mcp: McpSection { host: "0.0.0.0".into(), port: 7000, log_level: "debug".into() },
+            mcp: McpSection {
+                host: "0.0.0.0".into(),
+                port: 7000,
+                log_level: "debug".into(),
+            },
             ..Default::default()
         };
         cfg.save_to(&base).unwrap();

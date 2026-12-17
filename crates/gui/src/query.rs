@@ -113,7 +113,10 @@ fn find_last_top_level_limit(core: &str) -> Option<usize> {
 /// subqueries and string literals are left untouched.
 pub fn rewrite_pagination(sql: &str, page: u64, page_size: u64) -> String {
     let (core, suffix) = split_trailing_noise(sql);
-    let clause = format!("LIMIT {page_size} OFFSET {}", page.saturating_mul(page_size));
+    let clause = format!(
+        "LIMIT {page_size} OFFSET {}",
+        page.saturating_mul(page_size)
+    );
     match find_last_top_level_limit(core) {
         Some(pos) => format!("{}{}{}", &core[..pos], clause, suffix),
         None => {
@@ -355,15 +358,9 @@ mod tests {
             .expect("mount csv");
 
         let base = "SELECT * FROM items ORDER BY id";
-        let page0 = engine
-            .run_query(&rewrite_pagination(base, 0, 100))
-            .unwrap();
-        let page1 = engine
-            .run_query(&rewrite_pagination(base, 1, 100))
-            .unwrap();
-        let page2 = engine
-            .run_query(&rewrite_pagination(base, 2, 100))
-            .unwrap();
+        let page0 = engine.run_query(&rewrite_pagination(base, 0, 100)).unwrap();
+        let page1 = engine.run_query(&rewrite_pagination(base, 1, 100)).unwrap();
+        let page2 = engine.run_query(&rewrite_pagination(base, 2, 100)).unwrap();
         assert_eq!(page0.rows.len(), 100);
         assert_eq!(page1.rows.len(), 100);
         assert_eq!(page2.rows.len(), 50);

@@ -1794,10 +1794,12 @@ name = "duckanything-gui"
 version = "0.1.0"
 dependencies = [
  "duckanything-core",
+ "duckanything-mcp",
  "gpui-kit",
  "serde",
  "serde_json",
  "tempfile",
+ "tokio",
  "toml 0.8.23",
 ]
 

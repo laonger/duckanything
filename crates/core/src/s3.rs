@@ -87,7 +87,18 @@ impl S3Config {
     }
 
     pub fn use_ssl_or_default(&self) -> bool {
-        self.use_ssl.unwrap_or(DEFAULT_S3_USE_SSL)
+        if let Some(ssl) = self.use_ssl {
+            return ssl;
+        }
+        // An explicit scheme in the endpoint is a strong signal: MinIO-style
+        // plain-HTTP endpoints are commonly written as `http://host:port`,
+        // and defaulting to TLS there makes DuckDB hang on the handshake
+        // against a non-TLS server until the query times out.
+        match self.endpoint.as_deref().map(str::trim) {
+            Some(e) if e.starts_with("https://") => true,
+            Some(e) if e.starts_with("http://") => false,
+            _ => DEFAULT_S3_USE_SSL,
+        }
     }
 
     pub fn url_style_or_default(&self) -> &str {
@@ -488,6 +499,40 @@ mod tests {
         // Bare host:port stays untouched.
         let cfg = S3Config::from_lookup(lookup(&[(ENV_S3_ENDPOINT, "127.0.0.1:9000")])).unwrap();
         assert_eq!(cfg.normalized_endpoint().as_deref(), Some("127.0.0.1:9000"));
+    }
+
+    #[test]
+    fn use_ssl_is_inferred_from_endpoint_scheme() {
+        // Plain-HTTP MinIO endpoints must not fall back to the TLS default,
+        // otherwise DuckDB hangs on the HTTPS handshake and the query times
+        // out.
+        let cfg = S3Config::from_lookup(lookup(&[(
+            ENV_S3_ENDPOINT,
+            "http://127.0.0.1:9000/",
+        )]))
+        .unwrap();
+        assert!(!cfg.use_ssl_or_default());
+        let stmts = cfg.set_statements().join("; ");
+        assert!(stmts.contains("s3_use_ssl = false"), "{stmts}");
+
+        let cfg = S3Config::from_lookup(lookup(&[(
+            ENV_S3_ENDPOINT,
+            "https://minio.example.com",
+        )]))
+        .unwrap();
+        assert!(cfg.use_ssl_or_default());
+
+        // Bare host:port keeps the documented default (TLS).
+        let cfg = S3Config::from_lookup(lookup(&[(ENV_S3_ENDPOINT, "127.0.0.1:9000")])).unwrap();
+        assert!(cfg.use_ssl_or_default());
+
+        // An explicit setting always wins over the scheme.
+        let cfg = S3Config::from_lookup(lookup(&[
+            (ENV_S3_ENDPOINT, "http://127.0.0.1:9000"),
+            (ENV_S3_USE_SSL, "true"),
+        ]))
+        .unwrap();
+        assert!(cfg.use_ssl_or_default());
     }
 
     #[test]

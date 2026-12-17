@@ -1,0 +1,62 @@
+name: Release
+
+# Push an annotated tag like r0.1.0 to cut a macOS release.
+on:
+  push:
+    tags: ["r*.*.*"]
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  release:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install Rust toolchain
+        uses: actions-rust-lang/setup-rust-toolchain@v1
+
+      - name: Cache cargo build state
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install cargo-packager
+        run: cargo install cargo-packager --locked
+
+      - name: Bundle macOS app
+        # Runs `cargo packager --release -p duckanything-gui` (which itself
+        # runs `cargo build --release` via before-packaging-command), then
+        # fixes up the ad-hoc signature. Output path is resolved from
+        # `cargo metadata`, so it works with or without CARGO_TARGET_DIR.
+        run: sh script/bundle-mac.sh
+
+      - name: Zip app bundle
+        # ditto preserves the code signature and extended attributes; plain
+        # `zip` does not.
+        run: |
+          TARGET_DIR=$(cargo metadata --format-version 1 --no-deps \
+            | grep -o '"target_directory":"[^"]*"' | head -1 | cut -d'"' -f4)
+          ditto -c -k --keepParent "$TARGET_DIR/release/DuckAnything.app" \
+            "DuckAnything-${GITHUB_REF_NAME}-aarch64-macos.zip"
+
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # Fetch the tag object explicitly — actions/checkout may only fetch
+          # the commit the tag points to, not the annotated tag object itself.
+          git fetch origin "refs/tags/${{ github.ref_name }}:refs/tags/${{ github.ref_name }}" --force
+          git for-each-ref --format='%(contents)' "refs/tags/${{ github.ref_name }}" > /tmp/notes.md
+
+          if [ -s /tmp/notes.md ]; then
+            gh release create "${{ github.ref_name }}" \
+              "DuckAnything-${GITHUB_REF_NAME}-aarch64-macos.zip" \
+              --notes-file /tmp/notes.md
+          else
+            gh release create "${{ github.ref_name }}" \
+              "DuckAnything-${GITHUB_REF_NAME}-aarch64-macos.zip" \
+              --generate-notes
+          fi

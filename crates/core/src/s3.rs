@@ -122,7 +122,8 @@ impl S3Config {
         })
     }
 
-    /// The DuckDB `CREATE OR REPLACE SECRET` statement for this configuration.
+    /// The DuckDB `CREATE OR REPLACE SECRET` statement for this configuration
+    /// under the legacy unscoped name `duckanything_s3`.
     ///
     /// DuckDB 1.1 removed the legacy `SET s3_*` connection settings: they are
     /// accepted but silently ignored (`current_setting('s3_access_key_id')`
@@ -133,6 +134,26 @@ impl S3Config {
     /// path-style access for MinIO. The endpoint is normalized via
     /// [`Self::normalized_endpoint`] before being handed to DuckDB.
     pub fn set_statements(&self) -> Vec<String> {
+        self.set_statements_named(DEFAULT_SECRET_NAME)
+    }
+
+    /// Like [`Self::set_statements`], but under an explicit secret name
+    /// (must be a legal bare identifier; callers usually pass a value built
+    /// with [`scoped_secret_name`] or [`DEFAULT_SECRET_NAME`]).
+    pub fn set_statements_named(&self, secret_name: &str) -> Vec<String> {
+        self.set_statements_named_scoped(secret_name, None)
+    }
+
+    /// Like [`Self::set_statements_named`], additionally restricting the
+    /// secret to `scope` (e.g. `s3://mybucket`). DuckDB picks the most
+    /// specific matching scope when several secrets exist; two unscoped
+    /// secrets would make every S3 request ambiguous, so each per-connection
+    /// secret must carry a bucket scope.
+    pub fn set_statements_named_scoped(
+        &self,
+        secret_name: &str,
+        scope: Option<&str>,
+    ) -> Vec<String> {
         if !self.is_configured() {
             return Vec::new();
         }
@@ -155,13 +176,17 @@ impl S3Config {
             "URL_STYLE {}",
             sql_string_literal(self.url_style_or_default())
         ));
+        if let Some(scope) = scope {
+            params.push(format!("SCOPE {}", sql_string_literal(scope)));
+        }
         vec![format!(
-            "CREATE OR REPLACE SECRET duckanything_s3 ({})",
+            "CREATE OR REPLACE SECRET {secret_name} ({})",
             params.join(", ")
         )]
     }
 
-    /// Applies the settings to a fresh DuckDB connection.
+    /// Applies the settings to a fresh DuckDB connection (unscoped default
+    /// secret `duckanything_s3`).
     pub fn apply(&self, conn: &Connection) -> Result<(), DuckAnythingError> {
         let stmts = self.set_statements();
         if stmts.is_empty() {
@@ -170,6 +195,42 @@ impl S3Config {
         conn.execute_batch(&stmts.join("; "))?;
         Ok(())
     }
+}
+
+/// Default (unscoped) secret name for the engine-wide S3 configuration.
+pub const DEFAULT_SECRET_NAME: &str = "duckanything_s3";
+
+/// Secret name for a bucket-scoped connection secret:
+/// `duckanything_s3_<connection>_<bucket>`, both parts sanitized with the same
+/// rule as view/table names (lowercase `[a-z0-9_]`, leading digit prefixed
+/// with `t_`).
+pub fn scoped_secret_name(connection_id: &str, bucket: &str) -> String {
+    format!(
+        "{DEFAULT_SECRET_NAME}_{}_{}",
+        secret_ident_part(connection_id),
+        secret_ident_part(bucket)
+    )
+}
+
+fn secret_ident_part(raw: &str) -> String {
+    let cleaned = crate::sqlite::sanitize(raw.trim());
+    if cleaned.is_empty() {
+        "s3".to_string()
+    } else {
+        cleaned
+    }
+}
+
+/// Scoped `CREATE OR REPLACE SECRET` statements for a connection serving
+/// `bucket` (`SCOPE 's3://<bucket>'`). Empty when the connection has no
+/// effective configuration.
+pub fn scoped_secret_statements(
+    connection_id: &str,
+    config: &S3Config,
+    bucket: &str,
+) -> Vec<String> {
+    let scope = format!("s3://{bucket}");
+    config.set_statements_named_scoped(&scoped_secret_name(connection_id, bucket), Some(&scope))
 }
 
 /// Loads DuckDB's `httpfs` extension (needed for `s3://` / `http(s)://` paths).
@@ -762,6 +823,59 @@ mod tests {
             .unwrap();
         assert!(!cfg.is_configured());
         assert!(cfg.set_statements().is_empty());
+    }
+
+    #[test]
+    fn secret_names_are_sanitized_per_connection_and_bucket() {
+        assert_eq!(
+            scoped_secret_name("My Conn 1", "Data-Bucket"),
+            "duckanything_s3_my_conn_1_data_bucket"
+        );
+        // Leading digits get the `t_` prefix (same rule as view names).
+        assert_eq!(
+            scoped_secret_name("3conn", "0bucket"),
+            "duckanything_s3_t_3conn_t_0bucket"
+        );
+        // Empty parts fall back to `s3` so the name stays a legal identifier.
+        assert_eq!(scoped_secret_name("", "  "), "duckanything_s3_s3_s3");
+    }
+
+    #[test]
+    fn named_and_scoped_secret_statements() {
+        let cfg = S3Config::from_lookup(lookup(&[
+            (ENV_S3_ENDPOINT, "http://127.0.0.1:9000"),
+            (ENV_S3_ACCESS_KEY_ID, "minioadmin"),
+            (ENV_S3_SECRET_ACCESS_KEY, "s3cr3t"),
+        ]))
+        .unwrap();
+
+        // Unscoped named secret (custom name, no SCOPE clause).
+        let named = cfg
+            .set_statements_named("my_secret")
+            .join("; ");
+        assert!(
+            named.starts_with("CREATE OR REPLACE SECRET my_secret (TYPE S3,"),
+            "{named}"
+        );
+        assert!(!named.contains("SCOPE"), "{named}");
+
+        // Scoped connection secret carries its own name and bucket scope.
+        let stmts = scoped_secret_statements("MinIO Prod", &cfg, "analytics");
+        assert_eq!(stmts.len(), 1);
+        let stmt = &stmts[0];
+        assert!(
+            stmt.starts_with(
+                "CREATE OR REPLACE SECRET duckanything_s3_minio_prod_analytics (TYPE S3,"
+            ),
+            "{stmt}"
+        );
+        assert!(stmt.contains("SCOPE 's3://analytics'"), "{stmt}");
+        assert!(stmt.contains("KEY_ID 'minioadmin'"), "{stmt}");
+        assert!(stmt.contains("SECRET 's3cr3t'"), "{stmt}");
+
+        // An unconfigured connection emits no secret at all.
+        assert!(scoped_secret_statements("x", &S3Config::default(), "b").is_empty());
+        assert!(S3Config::default().set_statements_named("x").is_empty());
     }
 
     #[test]

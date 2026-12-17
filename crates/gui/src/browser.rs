@@ -29,12 +29,22 @@ pub fn remote_query_sql(path: &str) -> String {
     format!("SELECT * FROM {read_fn}('{escaped}') LIMIT 100")
 }
 
-/// Whether the remote file browser panel is shown: only when an S3 section
-/// with a non-blank endpoint is configured.
-pub fn browser_visible(s3: &Option<S3Section>) -> bool {
-    s3.as_ref()
-        .and_then(|section| section.endpoint.as_deref())
-        .is_some_and(|endpoint| !endpoint.trim().is_empty())
+/// Whether the remote file browser panel is shown for the connection
+/// `connection_id`: true only when that connection exists and has a non-blank
+/// endpoint.
+pub fn browser_visible(connections: &[S3Section], connection_id: Option<&str>) -> bool {
+    let Some(id) = connection_id else {
+        return false;
+    };
+    connections
+        .iter()
+        .find(|section| section.id() == Some(id))
+        .is_some_and(|section| {
+            section
+                .endpoint
+                .as_deref()
+                .is_some_and(|endpoint| !endpoint.trim().is_empty())
+        })
 }
 
 /// Whether a listed entry is a directory (its full path ends with `/`).
@@ -154,8 +164,9 @@ impl BrowserState {
 mod tests {
     use super::*;
 
-    fn s3(endpoint: Option<&str>) -> S3Section {
+    fn s3(id: &str, endpoint: Option<&str>) -> S3Section {
         S3Section {
+            id: Some(id.to_string()),
             endpoint: endpoint.map(str::to_string),
             ..Default::default()
         }
@@ -240,14 +251,31 @@ mod tests {
         assert_eq!(state.entries, vec!["s3://bucket/dir/a.csv".to_string()]);
     }
 
-    /// Test 3: the panel is visible only when an S3 endpoint is configured.
+    /// Test 3: the panel is visible only for a known connection with a
+    /// non-blank endpoint.
     #[test]
     fn browser_hidden_without_s3() {
-        assert!(!browser_visible(&None));
-        assert!(!browser_visible(&Some(s3(None))));
-        assert!(!browser_visible(&Some(s3(Some("")))));
-        assert!(!browser_visible(&Some(s3(Some("   ")))));
-        assert!(browser_visible(&Some(s3(Some("http://127.0.0.1:9000")))));
+        assert!(!browser_visible(&[], None));
+        assert!(!browser_visible(&[], Some("a")));
+        assert!(!browser_visible(&[s3("a", None)], Some("a")));
+        assert!(!browser_visible(&[s3("a", Some(""))], Some("a")));
+        assert!(!browser_visible(&[s3("a", Some("   "))], Some("a")));
+        // Unknown connection id hides the panel even if another one is valid.
+        assert!(!browser_visible(
+            &[s3("a", Some("http://127.0.0.1:9000"))],
+            Some("b")
+        ));
+        assert!(!browser_visible(
+            &[s3("a", Some("http://127.0.0.1:9000"))],
+            None
+        ));
+        assert!(browser_visible(
+            &[
+                s3("a", Some("http://127.0.0.1:9000")),
+                s3("b", Some("https://s3.amazonaws.com")),
+            ],
+            Some("b")
+        ));
     }
 
     /// Test 4: bucket-root detection and root listing mapping.

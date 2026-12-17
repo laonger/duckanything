@@ -11,7 +11,10 @@ use duckanything_core::engine::{Engine, MountInfo, MountedFile};
 use duckanything_core::s3::S3Config;
 use duckanything_core::security::Config;
 
-use crate::ds::{DataSourcesConfig, MountRecord, S3Section, s3_section_to_config};
+use crate::ds::{
+    DataSourcesConfig, MountRecord, S3Section, is_s3_path, s3_section_to_config,
+    unique_connection_id,
+};
 
 /// Which tab of the add dialog a path belongs to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -87,7 +90,7 @@ impl From<std::io::Error> for SourceError {
 
 /// Finds the engine record for a stored path (matching is by file path, not
 /// by derived view name, because the name depends on mount order).
-fn find_by_path(engine: &Engine, path: &str) -> Option<MountedFile> {
+pub fn find_by_path(engine: &Engine, path: &str) -> Option<MountedFile> {
     engine
         .list_views()
         .into_iter()
@@ -95,24 +98,59 @@ fn find_by_path(engine: &Engine, path: &str) -> Option<MountedFile> {
 }
 
 /// Mounts `path` (with optional alias) and appends a record to the config,
-/// writing the config to disk immediately.
+/// writing the config to disk immediately. `s3_connection` names the S3
+/// connection used for `s3://` paths (ignored for local/http paths); `None`
+/// for an `s3://` path falls back to the engine-wide default S3 config.
 pub fn add_mount(
     engine: &Engine,
     base: &Path,
     cfg: &mut DataSourcesConfig,
     path: &str,
     alias: Option<&str>,
+    s3_connection: Option<&str>,
 ) -> Result<MountInfo, SourceError> {
     validate_path_field(path)?;
-    let info = engine
-        .mount_file(Path::new(path), alias)
-        .map_err(SourceError::Mount)?;
+    let info = mount_with_connection(engine, path, alias, s3_connection)?;
     cfg.mounts.push(MountRecord {
         path: path.to_string(),
         alias: alias.map(str::to_string),
+        s3: connection_for_record(path, s3_connection, None),
     });
     cfg.save_to(base)?;
     Ok(info)
+}
+
+/// Mounts `path` through the named S3 connection when `path` is an `s3://`
+/// object and `s3_connection` is given; otherwise through `Engine::mount_file`.
+fn mount_with_connection(
+    engine: &Engine,
+    path: &str,
+    alias: Option<&str>,
+    s3_connection: Option<&str>,
+) -> Result<MountInfo, SourceError> {
+    match (is_s3_path(path), s3_connection) {
+        (true, Some(conn_id)) => engine
+            .mount_s3_file(Path::new(path), alias, conn_id)
+            .map_err(SourceError::Mount),
+        _ => engine
+            .mount_file(Path::new(path), alias)
+            .map_err(SourceError::Mount),
+    }
+}
+
+/// The `s3` connection id stored on a mount record: `None` for non-`s3://`
+/// paths; otherwise the provided id, or the previous record's id (or `None`).
+fn connection_for_record(
+    path: &str,
+    s3_connection: Option<&str>,
+    previous: Option<&str>,
+) -> Option<String> {
+    if !is_s3_path(path) {
+        return None;
+    }
+    s3_connection
+        .map(str::to_string)
+        .or_else(|| previous.map(str::to_string))
 }
 
 /// Removes the mount whose stored path is `path`: unmounts in the engine,
@@ -140,7 +178,8 @@ pub fn remove_mount(
 
 /// Edits a mount: unmounts the old entry (ignoring "not mounted" — the old
 /// mount may have failed at startup restore), mounts the new path, replaces
-/// the record in place, and writes the config.
+/// the record in place, and writes the config. `s3_connection` selects the
+/// S3 connection for `s3://` paths (`None` keeps the old record's connection).
 pub fn edit_mount(
     engine: &Engine,
     base: &Path,
@@ -148,6 +187,7 @@ pub fn edit_mount(
     old_path: &str,
     new_path: &str,
     new_alias: Option<&str>,
+    s3_connection: Option<&str>,
 ) -> Result<MountInfo, SourceError> {
     validate_path_field(new_path)?;
     let pos = cfg
@@ -155,17 +195,18 @@ pub fn edit_mount(
         .iter()
         .position(|r| r.path == old_path)
         .ok_or_else(|| SourceError::Invalid(format!("未找到数据源: {old_path}")))?;
+    let previous_s3 = cfg.mounts[pos].s3.clone();
     if let Some(mounted) = find_by_path(engine, old_path) {
         engine
             .unmount_file(&mounted.view_name)
             .map_err(SourceError::Mount)?;
     }
-    let info = engine
-        .mount_file(Path::new(new_path), new_alias)
-        .map_err(SourceError::Mount)?;
+    let effective_s3 = connection_for_record(new_path, s3_connection, previous_s3.as_deref());
+    let info = mount_with_connection(engine, new_path, new_alias, effective_s3.as_deref())?;
     cfg.mounts[pos] = MountRecord {
         path: new_path.to_string(),
         alias: new_alias.map(str::to_string),
+        s3: effective_s3,
     };
     cfg.save_to(base)?;
     Ok(info)
@@ -189,12 +230,26 @@ impl RestoreOutcome {
 
 /// Replays all `[[mounts]]` records in order against `engine`. Records are
 /// never removed on failure (§4.5: 不自动删除).
+///
+/// A record whose `s3` names a registered connection mounts through that
+/// connection (its bucket gets a scoped secret); a missing or unregistered
+/// connection falls back to `Engine::mount_file` (engine-wide default).
 pub fn restore_mounts(engine: &Engine, cfg: &DataSourcesConfig) -> Vec<RestoreOutcome> {
     cfg.mounts
         .iter()
         .cloned()
-        .map(
-            |record| match engine.mount_file(Path::new(&record.path), record.alias.as_deref()) {
+        .map(|record| {
+            let result = match record
+                .s3
+                .as_deref()
+                .filter(|id| is_s3_path(&record.path) && engine.s3_connection_config(id).is_some())
+            {
+                Some(conn_id) => {
+                    engine.mount_s3_file(Path::new(&record.path), record.alias.as_deref(), conn_id)
+                }
+                None => engine.mount_file(Path::new(&record.path), record.alias.as_deref()),
+            };
+            match result {
                 Ok(info) => RestoreOutcome {
                     record,
                     mounted: Some(info),
@@ -205,8 +260,8 @@ pub fn restore_mounts(engine: &Engine, cfg: &DataSourcesConfig) -> Vec<RestoreOu
                     mounted: None,
                     error: Some(e.to_string()),
                 },
-            },
-        )
+            }
+        })
         .collect()
 }
 
@@ -220,26 +275,101 @@ pub fn needs_rebuild(current: &S3Config, next: Option<&S3Config>) -> bool {
     }
 }
 
-/// Applies an S3 connection change from the add dialog's S3 tab:
-/// persist the section → rebuild the engine (`Engine::new_with_s3`) →
-/// replay all mounts from the config. An empty endpoint clears the stored
-/// remote configuration (local-only engine).
+/// Builds an engine from a multi-connection config: the first configured
+/// connection becomes the engine-wide default (`new_with_s3`), and every
+/// configured connection is registered by id so mounts can bind buckets to
+/// their own scoped secrets. Connections without an endpoint are skipped.
+pub fn build_engine(
+    engine_config: &Config,
+    cfg: &DataSourcesConfig,
+) -> Result<Engine, SourceError> {
+    let connections: Vec<(String, S3Config)> = cfg
+        .s3_connections
+        .iter()
+        .filter_map(|section| {
+            let id = section.id()?.to_string();
+            let config = s3_section_to_config(section)?;
+            Some((id, config))
+        })
+        .collect();
+    let default = connections.first().map(|(_, config)| config.clone());
+    let engine = Engine::new_with_s3(engine_config, default).map_err(SourceError::Mount)?;
+    for (id, config) in connections {
+        engine
+            .register_s3_connection(&id, config)
+            .map_err(SourceError::Mount)?;
+    }
+    Ok(engine)
+}
+
+/// Applies an S3 connection change from the S3 dialog tab (create or edit a
+/// connection) and rebuilds the engine:
+/// upsert the section by its id into `s3_connections` (an empty endpoint
+/// removes the connection with that id, or clears all when no id is given) →
+/// persist → rebuild the engine with all connections registered → replay all
+/// mounts with each record's connection.
 pub fn apply_s3_change(
     engine_config: &Config,
     base: &Path,
     cfg: &mut DataSourcesConfig,
     section: &S3Section,
 ) -> Result<(Engine, Vec<RestoreOutcome>), SourceError> {
-    let s3 = s3_section_to_config(section);
-    cfg.s3 = if s3.is_some() {
-        Some(section.clone())
+    let mut section = section.clone();
+    if s3_section_to_config(&section).is_some() {
+        // Assign an id for a brand new connection, keeping existing ids.
+        if section.id().is_none() {
+            let id = unique_connection_id(&cfg.s3_connections, &section.base_id());
+            section.id = Some(id);
+        }
+        let id = section.id().unwrap_or_default().to_string();
+        if let Some(pos) = cfg
+            .s3_connections
+            .iter()
+            .position(|s| s.id() == Some(id.as_str()))
+        {
+            cfg.s3_connections[pos] = section;
+        } else {
+            cfg.s3_connections.push(section);
+        }
     } else {
-        None
-    };
+        match section.id() {
+            Some(id) => cfg.s3_connections.retain(|s| s.id() != Some(id)),
+            None => cfg.s3_connections.clear(),
+        }
+    }
+    cfg.normalize();
     cfg.save_to(base)?;
-    let engine = Engine::new_with_s3(engine_config, s3).map_err(SourceError::Mount)?;
+    let engine = build_engine(engine_config, cfg)?;
     let outcomes = restore_mounts(&engine, cfg);
     Ok((engine, outcomes))
+}
+
+/// Removes the S3 connection `id` together with every mount that belongs to
+/// it (`MountRecord::s3 == id`), then rebuilds the engine — dropping the
+/// connection's secret — and replays the remaining mounts. Returns the paths
+/// of the removed mounts so the caller can clear editor SQL referencing them.
+pub fn remove_s3_connection(
+    engine_config: &Config,
+    base: &Path,
+    cfg: &mut DataSourcesConfig,
+    id: &str,
+) -> Result<(Engine, Vec<RestoreOutcome>, Vec<String>), SourceError> {
+    if !cfg.s3_connections.iter().any(|s| s.id() == Some(id)) {
+        return Err(SourceError::Invalid(format!("S3 连接不存在: {id}")));
+    }
+    let removed: Vec<String> = cfg
+        .mounts
+        .iter()
+        .filter(|r| r.s3.as_deref() == Some(id))
+        .map(|r| r.path.clone())
+        .collect();
+    cfg.mounts.retain(|r| r.s3.as_deref() != Some(id));
+    cfg.s3_connections.retain(|s| s.id() != Some(id));
+    cfg.normalize();
+    cfg.save_to(base)?;
+    let engine = build_engine(engine_config, cfg)?;
+    let outcomes = restore_mounts(&engine, cfg);
+    Ok((engine, outcomes, removed))
 }
 
 #[cfg(test)]
@@ -301,6 +431,7 @@ mod tests {
             &mut cfg,
             csv.to_str().unwrap(),
             Some("sales"),
+            None,
         )
         .unwrap();
         assert_eq!(info.view_name, "sales");
@@ -319,6 +450,7 @@ mod tests {
             csv.to_str().unwrap(),
             csv2_path.to_str().unwrap(),
             Some("orders"),
+            None,
         )
         .unwrap();
         let views: Vec<String> = engine
@@ -378,6 +510,7 @@ mod tests {
             &mut cfg,
             csv.to_str().unwrap(),
             Some("sales"),
+            None,
         )
         .unwrap();
         let (engine2, outcomes) = apply_s3_change(
@@ -392,6 +525,7 @@ mod tests {
                 region: Some("us-east-1".into()),
                 use_ssl: Some(false),
                 url_style: Some("path".into()),
+                ..Default::default()
             },
         )
         .unwrap();
@@ -400,6 +534,7 @@ mod tests {
             engine2.s3_config().endpoint.as_deref(),
             Some("http://127.0.0.1:9000")
         );
+        assert!(engine2.s3_connection_config("测试 MinIO").is_some());
         assert!(outcomes.iter().all(|o| o.ok()));
         assert_eq!(
             engine2
@@ -409,14 +544,147 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["sales"]
         );
-        let persisted_s3 = DataSourcesConfig::load_from(&base).unwrap().s3.unwrap();
-        assert_eq!(persisted_s3.alias.as_deref(), Some("测试 MinIO"));
+        let persisted = DataSourcesConfig::load_from(&base).unwrap();
+        assert_eq!(persisted.s3_connections.len(), 1);
+        assert_eq!(persisted.s3_connections[0].id(), Some("测试 MinIO"));
+        assert_eq!(
+            persisted.s3_connections[0].alias.as_deref(),
+            Some("测试 MinIO")
+        );
 
-        // Clearing the endpoint rebuilds a local-only engine.
+        // Clearing the endpoint (id-less section) rebuilds a local-only engine.
         let (engine3, _) =
             apply_s3_change(&Config::default(), &base, &mut cfg, &S3Section::default()).unwrap();
         assert_eq!(engine3.s3_config(), &S3Config::default());
-        assert_eq!(DataSourcesConfig::load_from(&base).unwrap().s3, None);
+        assert!(
+            DataSourcesConfig::load_from(&base)
+                .unwrap()
+                .s3_connections
+                .is_empty()
+        );
+    }
+
+    /// Multiple connections: a second section appends instead of replacing;
+    /// editing by id upserts in place; removing by id leaves others intact;
+    /// the first connection stays the engine-wide default and every
+    /// connection is registered on the engine.
+    #[test]
+    fn multi_connection_upsert_and_remove() {
+        let (_dir, base, _csv, _engine) = fixture();
+        let mut cfg = DataSourcesConfig::default();
+        let first = S3Section {
+            id: Some("minio".into()),
+            alias: Some("MinIO".into()),
+            endpoint: Some("http://127.0.0.1:9000".into()),
+            ..Default::default()
+        };
+        let second = S3Section {
+            id: Some("aws".into()),
+            alias: Some("AWS".into()),
+            endpoint: Some("https://s3.amazonaws.com".into()),
+            region: Some("eu-west-1".into()),
+            ..Default::default()
+        };
+        let (engine2, _) =
+            apply_s3_change(&Config::default(), &base, &mut cfg, &first).unwrap();
+        assert_eq!(engine2.s3_config().endpoint.as_deref(), Some("http://127.0.0.1:9000"));
+        let (engine2, _) =
+            apply_s3_change(&Config::default(), &base, &mut cfg, &second).unwrap();
+        assert_eq!(cfg.s3_connections.len(), 2);
+        assert_eq!(cfg.s3_connections[0].id(), Some("minio"));
+        assert_eq!(cfg.s3_connections[1].id(), Some("aws"));
+        // Both connections are registered on the engine; the first remains
+        // the engine-wide default.
+        assert_eq!(
+            engine2.s3_connection_config("aws").unwrap().endpoint.as_deref(),
+            Some("https://s3.amazonaws.com")
+        );
+        assert_eq!(
+            engine2.s3_config().endpoint.as_deref(),
+            Some("http://127.0.0.1:9000")
+        );
+
+        // Upsert by id: updating "minio" replaces it in place, order kept.
+        let mut first_edited = first.clone();
+        first_edited.endpoint = Some("http://127.0.0.1:9001".into());
+        let (engine3, _) =
+            apply_s3_change(&Config::default(), &base, &mut cfg, &first_edited).unwrap();
+        assert_eq!(cfg.s3_connections.len(), 2);
+        assert_eq!(cfg.s3_connections[0].id(), Some("minio"));
+        assert_eq!(
+            cfg.s3_connections[0].endpoint.as_deref(),
+            Some("http://127.0.0.1:9001")
+        );
+        assert_eq!(
+            engine3.s3_config().endpoint.as_deref(),
+            Some("http://127.0.0.1:9001")
+        );
+
+        // Removing one connection by id keeps the other.
+        let removed = S3Section {
+            id: Some("aws".into()),
+            ..Default::default()
+        };
+        let (engine4, _) =
+            apply_s3_change(&Config::default(), &base, &mut cfg, &removed).unwrap();
+        assert_eq!(cfg.s3_connections.len(), 1);
+        assert_eq!(cfg.s3_connections[0].id(), Some("minio"));
+        assert!(engine4.s3_connection_config("aws").is_none());
+        assert!(engine4.s3_connection_config("minio").is_some());
+    }
+
+    /// Test 7b: `remove_s3_connection` drops the connection AND every mount
+    /// belonging to it, keeps unrelated mounts, and persists both changes.
+    #[test]
+    fn remove_s3_connection_drops_its_mounts() {
+        let (_dir, base, csv, engine) = fixture();
+        let mut cfg = DataSourcesConfig::default();
+        add_mount(
+            &engine,
+            &base,
+            &mut cfg,
+            csv.to_str().unwrap(),
+            Some("sales"),
+            None,
+        )
+        .unwrap();
+        // An S3 mount owned by connection "minio" (unresolvable offline —
+        // restore reports it as failed but keeps the record).
+        cfg.mounts.push(MountRecord {
+            path: "s3://bucket/data.parquet".into(),
+            alias: Some("remote".into()),
+            s3: Some("minio".into()),
+        });
+        cfg.s3_connections.push(S3Section {
+            id: Some("minio".into()),
+            alias: Some("测试 MinIO".into()),
+            endpoint: Some("http://127.0.0.1:9000".into()),
+            access_key_id: Some("k".into()),
+            secret_access_key: Some("s".into()),
+            ..Default::default()
+        });
+        cfg.normalize();
+
+        let (engine2, outcomes, removed) =
+            remove_s3_connection(&Config::default(), &base, &mut cfg, "minio").unwrap();
+        assert_eq!(removed, vec!["s3://bucket/data.parquet".to_string()]);
+        assert!(cfg.s3_connections.is_empty());
+        assert_eq!(cfg.mounts.len(), 1);
+        assert_eq!(cfg.mounts[0].path, csv.to_str().unwrap());
+        // Local mount replayed on the rebuilt engine; S3 mount is gone.
+        assert_eq!(
+            engine2
+                .list_views()
+                .into_iter()
+                .map(|m| m.view_name)
+                .collect::<Vec<_>>(),
+            vec!["sales".to_string()]
+        );
+        assert_eq!(outcomes.len(), 1);
+        // Persisted.
+        let on_disk = DataSourcesConfig::load_from(&base).unwrap();
+        assert!(on_disk.s3_connections.is_empty());
+        assert_eq!(on_disk.mounts.len(), 1);
     }
 
     /// Test 8: startup restore replays mounts in order; the failed record
@@ -430,13 +698,15 @@ mod tests {
                 MountRecord {
                     path: missing.to_str().unwrap().into(),
                     alias: None,
+                    s3: None,
                 },
                 MountRecord {
                     path: csv.to_str().unwrap().into(),
                     alias: Some("sales".into()),
+                    s3: None,
                 },
             ],
-            s3: None,
+            s3_connections: Vec::new(),
             sidebar_collapsed: false,
             ..Default::default()
         };
@@ -472,7 +742,7 @@ mod tests {
     fn persisted_toml_shape() {
         let (_dir, base, csv, engine) = fixture();
         let mut cfg = DataSourcesConfig::default();
-        add_mount(&engine, &base, &mut cfg, csv.to_str().unwrap(), None).unwrap();
+        add_mount(&engine, &base, &mut cfg, csv.to_str().unwrap(), None, None).unwrap();
         let text = fs::read_to_string(config_path(&base)).unwrap();
         assert!(text.contains("[[mounts]]"));
         assert!(text.contains(&format!("path = \"{}\"", csv.display())));

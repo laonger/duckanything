@@ -17,12 +17,22 @@ pub struct MountRecord {
     pub path: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub alias: Option<String>,
+    /// Id of the S3 connection this mount belongs to (`None` for local/http
+    /// mounts, and for legacy `s3://` records without a known connection).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub s3: Option<String>,
 }
 
-/// S3/MinIO connection settings (`[s3]` section). Absent section = no remote
-/// configuration (local-only / environment-variable fallback).
+/// S3/MinIO connection settings (`[[s3_connections]]` array entry). Absent
+/// list = no remote configuration (local-only / environment-variable
+/// fallback).
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct S3Section {
+    /// Stable unique connection id used by [`MountRecord::s3`] and as the
+    /// base of the DuckDB secret name. Derived from the alias / endpoint by
+    /// [`DataSourcesConfig::normalize`] when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
     /// Display name shown in the GUI "Datasets" sidebar (falls back to "S3").
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub alias: Option<String>,
@@ -80,12 +90,81 @@ impl Default for McpSection {
 pub struct DataSourcesConfig {
     #[serde(default)]
     pub mounts: Vec<MountRecord>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub s3: Option<S3Section>,
+    /// S3 connections (`[[s3_connections]]` sections), in sidebar order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub s3_connections: Vec<S3Section>,
     #[serde(default)]
     pub sidebar_collapsed: bool,
     #[serde(default)]
     pub mcp: McpSection,
+}
+
+/// Deserialization view that also accepts the legacy single-connection
+/// `[s3]` section (migrated into `s3_connections` by [`DataSourcesConfig::load_from`]).
+#[derive(Deserialize)]
+struct RawConfig {
+    #[serde(default)]
+    mounts: Vec<MountRecord>,
+    #[serde(default)]
+    s3: Option<S3Section>,
+    #[serde(default)]
+    s3_connections: Vec<S3Section>,
+    #[serde(default)]
+    sidebar_collapsed: bool,
+    #[serde(default)]
+    mcp: McpSection,
+}
+
+impl S3Section {
+    /// Trimmed non-empty connection id.
+    pub fn id(&self) -> Option<&str> {
+        self.id.as_deref().map(str::trim).filter(|s| !s.is_empty())
+    }
+
+    /// Base id used when this section has no explicit id yet: the alias, then
+    /// the endpoint, then `"s3"`.
+    pub fn base_id(&self) -> String {
+        [self.alias.as_deref(), self.endpoint.as_deref()]
+            .into_iter()
+            .flatten()
+            .map(str::trim)
+            .find(|s| !s.is_empty())
+            .unwrap_or("s3")
+            .to_string()
+    }
+}
+
+/// Whether `path` is an `s3://` object path.
+pub fn is_s3_path(path: &str) -> bool {
+    path.trim_start()
+        .to_ascii_lowercase()
+        .starts_with("s3://")
+}
+
+fn unique_id_from_used(used: &[String], base: &str) -> String {
+    let base = base.trim();
+    let base = if base.is_empty() { "s3" } else { base };
+    let taken = |candidate: &str| used.iter().any(|u| u.eq_ignore_ascii_case(candidate));
+    if !taken(base) {
+        return base.to_string();
+    }
+    let mut n = 2usize;
+    loop {
+        let candidate = format!("{base}_{n}");
+        if !taken(&candidate) {
+            return candidate;
+        }
+        n += 1;
+    }
+}
+
+/// Generates a connection id unique (case-insensitively) among `existing`.
+pub fn unique_connection_id(existing: &[S3Section], base: &str) -> String {
+    let used: Vec<String> = existing
+        .iter()
+        .filter_map(|s| s.id().map(str::to_string))
+        .collect();
+    unique_id_from_used(&used, base)
 }
 
 /// The fixed file name used for GUI-side persistence.
@@ -99,23 +178,81 @@ pub fn config_path(base: &Path) -> PathBuf {
 impl DataSourcesConfig {
     /// Loads the config from `base/data_sources.toml`. A missing file yields
     /// the default (empty) config; a malformed file is an error.
+    ///
+    /// Backward compatibility: a legacy single-connection `[s3]` section is
+    /// migrated into `s3_connections`, and old `s3://` mount records without
+    /// an `s3` connection id are attributed to the first connection.
     pub fn load_from(base: &Path) -> Result<Self, std::io::Error> {
         let path = config_path(base);
         if !path.exists() {
             return Ok(Self::default());
         }
         let text = fs::read_to_string(&path)?;
-        toml::from_str(&text)
-            .map_err(|e| std::io::Error::other(format!("parsing {}: {e}", path.display())))
+        let raw: RawConfig = toml::from_str(&text)
+            .map_err(|e| std::io::Error::other(format!("parsing {}: {e}", path.display())))?;
+        let mut cfg = DataSourcesConfig {
+            mounts: raw.mounts,
+            s3_connections: raw.s3_connections,
+            sidebar_collapsed: raw.sidebar_collapsed,
+            mcp: raw.mcp,
+        };
+        if cfg.s3_connections.is_empty() {
+            if let Some(legacy) = raw.s3 {
+                // An empty endpoint was treated as "no remote config" before
+                // the multi-connection format; drop such legacy sections.
+                if s3_section_to_config(&legacy).is_some() {
+                    cfg.s3_connections.push(legacy);
+                }
+            }
+        }
+        cfg.normalize();
+        Ok(cfg)
     }
 
     /// Writes the config to `base/data_sources.toml`, creating the directory
     /// if needed. Called immediately after every successful add/edit/remove.
+    /// Only the multi-connection format is written (legacy `[s3]` never).
     pub fn save_to(&self, base: &Path) -> Result<(), std::io::Error> {
+        let mut normalized = self.clone();
+        normalized.normalize();
         fs::create_dir_all(base)?;
-        let text = toml::to_string_pretty(self)
+        let text = toml::to_string_pretty(&normalized)
             .map_err(|e| std::io::Error::other(format!("serializing config: {e}")))?;
         fs::write(config_path(base), text)
+    }
+
+    /// Normalizes the config in place:
+    /// - every S3 connection gets a non-empty, unique (case-insensitive) id;
+    ///   id-less sections derive it from alias / endpoint,
+    /// - `s3://` mount records without an `s3` id are attributed to the first
+    ///   connection (legacy single-connection behavior),
+    /// - non-`s3://` mount records carry no `s3` id.
+    pub fn normalize(&mut self) {
+        let mut used: Vec<String> = Vec::new();
+        for section in &mut self.s3_connections {
+            let id = match section.id() {
+                Some(existing) if !used.iter().any(|u| u.eq_ignore_ascii_case(existing)) => {
+                    existing.to_string()
+                }
+                Some(existing) => unique_id_from_used(&used, existing),
+                None => unique_id_from_used(&used, &section.base_id()),
+            };
+            used.push(id.clone());
+            section.id = Some(id);
+        }
+        let first_id = self
+            .s3_connections
+            .first()
+            .and_then(|s| s.id().map(str::to_string));
+        for record in &mut self.mounts {
+            if is_s3_path(&record.path) {
+                if record.s3.is_none() {
+                    record.s3 = first_id.clone();
+                }
+            } else {
+                record.s3 = None;
+            }
+        }
     }
 }
 
@@ -142,6 +279,7 @@ pub fn s3_section_to_config(section: &S3Section) -> Option<S3Config> {
 /// pre-filling the S3 tab of the add dialog).
 pub fn s3_config_to_section(config: &S3Config) -> S3Section {
     S3Section {
+        id: None,
         alias: None,
         endpoint: config.endpoint.clone(),
         access_key_id: config.access_key_id.clone(),
@@ -171,17 +309,20 @@ mod tests {
                 MountRecord {
                     path: "/tmp/sales.csv".into(),
                     alias: Some("sales".into()),
+                    s3: None,
                 },
                 MountRecord {
                     path: "s3://bucket/orders.parquet".into(),
                     alias: None,
+                    s3: None,
                 },
                 MountRecord {
                     path: "/tmp/shop.sqlite".into(),
                     alias: Some("shop".into()),
+                    s3: None,
                 },
             ],
-            s3: None,
+            s3_connections: Vec::new(),
             sidebar_collapsed: false,
             ..Default::default()
         };
@@ -192,6 +333,8 @@ mod tests {
         assert_eq!(loaded.mounts[0].alias.as_deref(), Some("sales"));
         assert_eq!(loaded.mounts[1].alias, None);
         assert_eq!(loaded.mounts[2].path, "/tmp/shop.sqlite");
+        // No connections configured → the s3:// mount keeps no connection id.
+        assert_eq!(loaded.mounts[1].s3, None);
     }
 
     /// Test 6: sidebar collapse state is persisted in the same file.
@@ -224,6 +367,7 @@ mod tests {
 
         // Full section → config with region optional.
         let full = S3Section {
+            id: None,
             alias: Some("minio-test".into()),
             endpoint: Some("http://127.0.0.1:9000".into()),
             access_key_id: Some("minioadmin".into()),
@@ -253,29 +397,139 @@ mod tests {
         assert_eq!(s3_config_to_section(&cfg).region, None);
     }
 
-    /// `[s3]` alias persists through TOML; old files without the key still load.
+    /// `[[s3_connections]]` persists (including id + alias); multiple
+    /// connections round-trip in order.
     #[test]
-    fn s3_alias_toml_round_trip() {
+    fn s3_connections_toml_round_trip() {
         let (_dir, base) = base();
-        let cfg = DataSourcesConfig {
-            s3: Some(S3Section {
-                alias: Some("MinIO 测试".into()),
-                endpoint: Some("http://127.0.0.1:9000".into()),
-                ..Default::default()
-            }),
+        let mut cfg = DataSourcesConfig {
+            s3_connections: vec![
+                S3Section {
+                    id: Some("minio".into()),
+                    alias: Some("MinIO 测试".into()),
+                    endpoint: Some("http://127.0.0.1:9000".into()),
+                    ..Default::default()
+                },
+                S3Section {
+                    id: Some("aws".into()),
+                    alias: Some("AWS".into()),
+                    endpoint: Some("https://s3.amazonaws.com".into()),
+                    region: Some("eu-west-1".into()),
+                    ..Default::default()
+                },
+            ],
+            mounts: vec![
+                MountRecord {
+                    path: "s3://bucket-a/sales.csv".into(),
+                    alias: None,
+                    s3: Some("minio".into()),
+                },
+                MountRecord {
+                    path: "s3://bucket-b/orders.parquet".into(),
+                    alias: Some("orders".into()),
+                    s3: Some("aws".into()),
+                },
+            ],
             ..Default::default()
         };
+        cfg.normalize();
         cfg.save_to(&base).unwrap();
-        assert_eq!(DataSourcesConfig::load_from(&base).unwrap(), cfg);
+        let text = fs::read_to_string(config_path(&base)).unwrap();
+        assert!(text.contains("[[s3_connections]]"));
+        assert!(!text.contains("[s3]"));
+        let loaded = DataSourcesConfig::load_from(&base).unwrap();
+        assert_eq!(loaded, cfg);
+        assert_eq!(loaded.s3_connections.len(), 2);
+        assert_eq!(loaded.s3_connections[0].id(), Some("minio"));
+        assert_eq!(loaded.s3_connections[1].id(), Some("aws"));
+        assert_eq!(loaded.mounts[0].s3.as_deref(), Some("minio"));
+        assert_eq!(loaded.mounts[1].s3.as_deref(), Some("aws"));
+    }
 
+    /// Legacy `[s3]` section migrates to a single `s3_connections` entry
+    /// (alias preserved, id derived); legacy `s3://` mounts without `s3` are
+    /// attributed to that connection. Saving writes only the new format.
+    #[test]
+    fn legacy_s3_section_migrates() {
+        let (_dir, base) = base();
         fs::create_dir_all(&base).unwrap();
         fs::write(
             config_path(&base),
-            "[s3]\nendpoint = \"http://127.0.0.1:9000\"\n",
+            "[[mounts]]\npath = \"s3://bucket/orders.parquet\"\n\n\
+             [[mounts]]\npath = \"/tmp/local.csv\"\n\n\
+             [s3]\nalias = \"MinIO 测试\"\nendpoint = \"http://127.0.0.1:9000\"\n\
+             access_key_id = \"k\"\n",
         )
         .unwrap();
         let loaded = DataSourcesConfig::load_from(&base).unwrap();
-        assert_eq!(loaded.s3.unwrap().alias, None);
+        assert_eq!(loaded.s3_connections.len(), 1);
+        let conn = &loaded.s3_connections[0];
+        assert_eq!(conn.alias.as_deref(), Some("MinIO 测试"));
+        assert_eq!(conn.id(), Some("MinIO 测试"));
+        assert_eq!(conn.endpoint.as_deref(), Some("http://127.0.0.1:9000"));
+        // s3:// mount inherited the connection; local mount stays None.
+        assert_eq!(loaded.mounts[0].s3.as_deref(), Some("MinIO 测试"));
+        assert_eq!(loaded.mounts[1].s3, None);
+
+        // Saving rewrites to the multi-connection format without `[s3]`.
+        loaded.save_to(&base).unwrap();
+        let text = fs::read_to_string(config_path(&base)).unwrap();
+        assert!(text.contains("[[s3_connections]]"));
+        assert!(!text.contains("\n[s3]"));
+        assert_eq!(DataSourcesConfig::load_from(&base).unwrap(), loaded);
+    }
+
+    /// A legacy `[s3]` with a blank endpoint was "no remote config" and is
+    /// dropped rather than migrated.
+    #[test]
+    fn legacy_empty_s3_section_is_dropped() {
+        let (_dir, base) = base();
+        fs::create_dir_all(&base).unwrap();
+        fs::write(config_path(&base), "[s3]\nalias = \"stale\"\n").unwrap();
+        let loaded = DataSourcesConfig::load_from(&base).unwrap();
+        assert!(loaded.s3_connections.is_empty());
+    }
+
+    /// Connection ids are derived when missing and de-duplicated
+    /// (case-insensitively) with `_2`, `_3` suffixes.
+    #[test]
+    fn connection_ids_are_unique() {
+        let mut cfg = DataSourcesConfig {
+            s3_connections: vec![
+                S3Section {
+                    alias: Some("MinIO".into()),
+                    endpoint: Some("http://a:9000".into()),
+                    ..Default::default()
+                },
+                S3Section {
+                    alias: Some("minio".into()),
+                    endpoint: Some("http://b:9000".into()),
+                    ..Default::default()
+                },
+                S3Section {
+                    alias: Some("minio".into()),
+                    endpoint: Some("http://c:9000".into()),
+                    ..Default::default()
+                },
+                S3Section {
+                    endpoint: Some("http://d:9000".into()),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        cfg.normalize();
+        let ids: Vec<String> = cfg
+            .s3_connections
+            .iter()
+            .map(|s| s.id().unwrap().to_string())
+            .collect();
+        assert_eq!(ids, vec!["MinIO", "minio_2", "minio_3", "http://d:9000"]);
+        assert_eq!(
+            unique_connection_id(&cfg.s3_connections, "minio"),
+            "minio_4"
+        );
+        assert_eq!(unique_connection_id(&cfg.s3_connections, "aws"), "aws");
     }
 
     /// Missing file loads as default; malformed file is an error.

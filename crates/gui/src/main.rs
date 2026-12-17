@@ -11,7 +11,6 @@ use std::time::Instant;
 
 use duckanything_core::engine::Engine;
 use duckanything_core::format::{QueryResult, cell_to_string};
-use duckanything_core::s3::S3Config;
 use duckanything_core::security::Config;
 use duckanything_mcp::server::EngineSlot;
 use gpui_kit::base::SelectableText;
@@ -33,9 +32,7 @@ use crate::browser::{
     BrowserState, LIST_LIMIT, browser_visible, display_name, is_bucket_root, is_dir_entry,
     remote_query_sql,
 };
-use crate::ds::{
-    DataSourcesConfig, MountRecord, S3Section, s3_config_to_section, s3_section_to_config,
-};
+use crate::ds::{DataSourcesConfig, MountRecord, S3Section, s3_section_to_config, unique_connection_id};
 use crate::mcp_panel::{
     HEALTH_TIMEOUT, LOG_LEVELS, McpService, McpStatus, endpoint_urls, stdio_snippet,
     validate_host_port, wait_for_health,
@@ -44,8 +41,9 @@ use crate::query::{
     PAGE_SIZE, Pagination, count_query, count_value, is_count_query, rewrite_pagination,
 };
 use crate::sources::{
-    RestoreOutcome, SourceError, add_mount, apply_s3_change, edit_mount, needs_rebuild,
-    remove_mount, restore_mounts, template_sql, validate_path_field,
+    RestoreOutcome, SourceError, add_mount, apply_s3_change, build_engine, edit_mount,
+    find_by_path, remove_mount, remove_s3_connection, restore_mounts, template_sql,
+    validate_path_field,
 };
 
 const BG_MAIN: u32 = 0x1e1f22;
@@ -66,6 +64,9 @@ struct AddDialog {
     tab: usize,
     /// Path of the record being edited (`None` = adding a new source).
     editing_path: Option<String>,
+    /// Id of the S3 connection being edited or that a new S3 file belongs to
+    /// (`None` = adding a brand new connection).
+    s3_connection_id: Option<String>,
     /// Validation / mount error shown inline in red.
     error: Option<String>,
     /// A native file-picker is currently open (`浏览…` guard against re-entry).
@@ -159,6 +160,9 @@ impl TableDelegate for ResultsDelegate {
 /// Application state held by the single gpui entity.
 struct AppState {
     engine: Arc<Engine>,
+    /// Shared engine handle for the in-process MCP HTTP server, swapped on
+    /// every engine rebuild so tool calls follow the GUI's current engine.
+    engine_slot: EngineSlot,
     config: DataSourcesConfig,
     base: PathBuf,
     outcomes: Vec<RestoreOutcome>,
@@ -194,9 +198,11 @@ struct AppState {
     /// Prefix input at the top of the browser panel.
     browser_prefix_input: Entity<InputState>,
     /// Whether the browser panel is open. It only appears after the user
-    /// clicks the S3 source row (or drills into a bucket) and disappears —
+    /// clicks an S3 connection row (or drills into a bucket) and disappears —
     /// not collapses — when they close it or pick another file source.
     browser_open: bool,
+    /// S3 connection id the browser panel is currently browsing.
+    browser_connection_id: Option<String>,
     /// A `list_remote_files` call is in flight.
     browser_loading: bool,
     /// Bumped per listing so stale background results are ignored.
@@ -315,6 +321,7 @@ fn build_s3_section(
     url_style: &str,
 ) -> S3Section {
     S3Section {
+        id: None,
         alias: non_empty(alias),
         endpoint: non_empty(endpoint),
         access_key_id: non_empty(access_key_id),
@@ -482,8 +489,11 @@ impl AppState {
             async {}
         });
 
+        let engine_slot = EngineSlot::new(Arc::clone(&engine));
+
         Self {
             engine,
+            engine_slot,
             config,
             base,
             outcomes,
@@ -506,6 +516,7 @@ impl AppState {
                 open: false,
                 tab: 0,
                 editing_path: None,
+                s3_connection_id: None,
                 error: None,
                 browsing: false,
                 use_ssl: false,
@@ -522,6 +533,7 @@ impl AppState {
             browser: BrowserState::default(),
             browser_prefix_input,
             browser_open: false,
+            browser_connection_id: None,
             browser_loading: false,
             browser_generation: 0,
             mcp_dialog_open: false,
@@ -661,11 +673,25 @@ impl AppState {
             .update(cx, |state, cx| state.set_value(sql.to_string(), window, cx));
     }
 
-    /// Prefills the S3 tab from the engine's current S3 configuration.
+    /// Prefills the S3 tab from the connection selected by
+    /// `dialog.s3_connection_id`; a brand new connection starts blank with
+    /// the MinIO-friendly defaults (us-east-1 / path style / no TLS).
     fn prefill_s3(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let current = self.engine.s3_config().clone();
-        let has_config = current != S3Config::default();
-        let section = s3_config_to_section(&current);
+        let section = self
+            .dialog
+            .s3_connection_id
+            .as_deref()
+            .and_then(|id| {
+                self.config
+                    .s3_connections
+                    .iter()
+                    .find(|s| s.id() == Some(id))
+                    .cloned()
+            });
+        let has_config = section
+            .as_ref()
+            .is_some_and(|section| s3_section_to_config(section).is_some());
+        let section = section.unwrap_or_default();
 
         let endpoint = section.endpoint.unwrap_or_default();
         let access_key = section.access_key_id.unwrap_or_default();
@@ -677,9 +703,8 @@ impl AppState {
         };
         let url_style = section.url_style.unwrap_or_else(|| "path".to_string());
         self.dialog.use_ssl = section.use_ssl.unwrap_or(false);
-        // The alias lives on the persisted section, not on the engine's
-        // connection config — keep whatever the user saved before. While
-        // editing an S3 *file source* the field renames the file source, so
+        // While editing an S3 *file source* the alias field renames the file
+        // source (the connection's own alias is preserved on save), so
         // prefill it with the mount record's alias instead.
         let alias = if self.editing_s3_file() {
             let editing = self.dialog.editing_path.clone().unwrap_or_default();
@@ -690,11 +715,7 @@ impl AppState {
                 .and_then(|r| r.alias.clone())
                 .unwrap_or_default()
         } else {
-            self.config
-                .s3
-                .as_ref()
-                .and_then(|s| s.alias.clone())
-                .unwrap_or_default()
+            section.alias.unwrap_or_default()
         };
 
         self.dialog
@@ -751,7 +772,10 @@ impl AppState {
     /// `engine.list_remote_files`. Runs on a background thread; the result (or
     /// the error) is shown inside the panel.
     fn refresh_browser(&mut self, cx: &mut Context<Self>) {
-        if !browser_visible(&self.config.s3) {
+        let Some(conn_id) = self.browser_connection_id.clone() else {
+            return;
+        };
+        if !browser_visible(&self.config.s3_connections, Some(&conn_id)) {
             return;
         }
         let typed = self
@@ -773,14 +797,14 @@ impl AppState {
         let engine = Arc::clone(&self.engine);
         let task = cx.background_spawn(async move {
             if at_bucket_root {
-                engine.list_s3_buckets().map(|names| {
+                engine.list_s3_buckets_for(&conn_id).map(|names| {
                     names
                         .into_iter()
                         .map(|name| format!("s3://{name}/"))
                         .collect::<Vec<_>>()
                 })
             } else {
-                engine.list_remote_files(&prefix, LIST_LIMIT)
+                engine.list_remote_files_for(&conn_id, &prefix, LIST_LIMIT)
             }
         });
         cx.spawn(async move |this, cx| {
@@ -813,6 +837,7 @@ impl AppState {
         self.dialog.open = true;
         self.dialog.tab = 0;
         self.dialog.editing_path = None;
+        self.dialog.s3_connection_id = None;
         self.dialog.error = None;
         self.dialog
             .file_path
@@ -835,6 +860,17 @@ impl AppState {
         // S3 file sources (`s3://…`) edit on the S3 tab, which carries the
         // object path field; everything else stays on the file tab.
         self.dialog.tab = if is_s3_path(&path) { 1 } else { 0 };
+        // An S3 file source belongs to a connection; remember it so the S3
+        // tab edits the right connection's settings.
+        self.dialog.s3_connection_id = if is_s3_path(&path) {
+            self.config
+                .mounts
+                .iter()
+                .find(|r| r.path == path)
+                .and_then(|r| r.s3.clone())
+        } else {
+            None
+        };
         self.dialog.editing_path = Some(path.clone());
         self.dialog.error = None;
         self.dialog
@@ -843,6 +879,32 @@ impl AppState {
         self.dialog.file_alias.update(cx, |state, cx| {
             state.set_value(alias.unwrap_or_default(), window, cx)
         });
+        self.prefill_s3(window, cx);
+        cx.notify();
+    }
+
+    /// Opens the dialog on the S3 tab to edit the connection called `id`
+    /// (clicked via the pencil button on a connection row in the sidebar).
+    fn open_edit_s3_connection(
+        &mut self,
+        id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.config.s3_connections.iter().any(|s| s.id() == Some(id.as_str())) {
+            return;
+        }
+        self.dialog.open = true;
+        self.dialog.tab = 1;
+        self.dialog.editing_path = None;
+        self.dialog.s3_connection_id = Some(id);
+        self.dialog.error = None;
+        self.dialog
+            .file_path
+            .update(cx, |state, cx| state.set_value(String::new(), window, cx));
+        self.dialog
+            .file_alias
+            .update(cx, |state, cx| state.set_value(String::new(), window, cx));
         self.prefill_s3(window, cx);
         cx.notify();
     }
@@ -952,10 +1014,7 @@ impl AppState {
         }
         self.save_mcp_settings(&host, port);
 
-        match self
-            .mcp
-            .start(&host, port, EngineSlot::new(self.engine.clone()))
-        {
+        match self.mcp.start(&host, port, self.engine_slot.clone()) {
             Ok(generation) => {
                 let probe_host = host.clone();
                 let task = cx.background_spawn(async move {
@@ -1045,8 +1104,11 @@ impl AppState {
                         old_path,
                         &path,
                         alias,
+                        None,
                     ),
-                    None => add_mount(&self.engine, &self.base, &mut self.config, &path, alias),
+                    None => {
+                        add_mount(&self.engine, &self.base, &mut self.config, &path, alias, None)
+                    }
                 };
                 self.handle_mount_result(result, path, alias, editing, cx);
             }
@@ -1067,6 +1129,7 @@ impl AppState {
                     record: MountRecord {
                         path: path.clone(),
                         alias: alias.map(str::to_string),
+                        s3: None,
                     },
                     mounted: Some(info),
                     error: None,
@@ -1120,27 +1183,46 @@ impl AppState {
             self.dialog.use_ssl,
             &url_style,
         );
-        // While editing an S3 *file source* the 别名 field renames the file
-        // source (see submit_s3_path), not the S3 connection — keep the
-        // saved connection alias untouched.
-        if self.editing_s3_file() {
-            section.alias = self.config.s3.as_ref().and_then(|s| s.alias.clone());
+        let editing_file = self.editing_s3_file();
+        let existing_pos = self.dialog.s3_connection_id.as_deref().and_then(|id| {
+            self.config
+                .s3_connections
+                .iter()
+                .position(|s| s.id() == Some(id))
+        });
+        let has_config = s3_section_to_config(&section).is_some();
+
+        if editing_file {
+            // The 别名 field renames the file source (see submit_s3_path):
+            // keep the edited connection's id and alias untouched.
+            section.id = self.dialog.s3_connection_id.clone();
+            if let Some(pos) = existing_pos {
+                section.alias = self.config.s3_connections[pos].alias.clone();
+            }
+        } else if let Some(id) = self.dialog.s3_connection_id.clone() {
+            // Editing an existing connection: id is stable, alias editable.
+            section.id = Some(id);
+        } else if has_config {
+            // Brand new connection: generate a unique id from alias/endpoint.
+            section.id = Some(unique_connection_id(
+                &self.config.s3_connections,
+                &section.base_id(),
+            ));
+        } else {
+            self.dialog.error = Some("请填写 Endpoint 地址".to_string());
+            cx.notify();
+            return;
         }
 
-        let next_s3 = s3_section_to_config(&section);
-        if !needs_rebuild(self.engine.s3_config(), next_s3.as_ref()) {
-            // Connection settings did not change: just persist the normalized
-            // section and keep the current engine (no rebuild needed).
-            self.config.s3 = next_s3.map(|_| section.clone());
-            if let Err(e) = self.config.save_to(&self.base) {
-                self.dialog.error = Some(SourceError::from(e).to_string());
-                cx.notify();
-                return;
-            }
-        } else {
+        let unchanged = existing_pos.is_some_and(|pos| self.config.s3_connections[pos] == section);
+        // A file edit whose connection is not in the config (only env/default
+        // S3 exists) has nothing to persist for the connection.
+        let skip_apply = editing_file && existing_pos.is_none() && !has_config;
+        if !unchanged && !skip_apply {
             match apply_s3_change(&Config::default(), &self.base, &mut self.config, &section) {
                 Ok((engine, outcomes)) => {
                     self.engine = Arc::new(engine);
+                    self.engine_slot.set(Arc::clone(&self.engine));
                     self.outcomes = outcomes;
                     self.reset_browser();
                 }
@@ -1150,6 +1232,12 @@ impl AppState {
                     return;
                 }
             }
+        }
+        if has_config {
+            self.dialog.s3_connection_id = section.id().map(str::to_string);
+        } else {
+            // The connection was removed (empty endpoint on an existing id).
+            self.dialog.s3_connection_id = None;
         }
 
         // Connection settings are saved; now mount (or replace) the optional
@@ -1182,6 +1270,9 @@ impl AppState {
             let text = self.dialog.s3_alias.read(cx).value().trim().to_string();
             (!text.is_empty()).then_some(text)
         });
+        let edit_alias = file_alias.as_ref().and_then(|a| a.as_deref());
+        // The connection the S3 dialog tab is currently editing/creating.
+        let s3_connection = self.dialog.s3_connection_id.clone();
         let result = match &editing {
             Some(old_path) => edit_mount(
                 &self.engine,
@@ -1189,16 +1280,25 @@ impl AppState {
                 &mut self.config,
                 old_path,
                 &path,
-                file_alias.as_ref().and_then(|a| a.as_deref()),
+                edit_alias,
+                s3_connection.as_deref(),
             ),
-            None => add_mount(&self.engine, &self.base, &mut self.config, &path, None),
+            None => add_mount(
+                &self.engine,
+                &self.base,
+                &mut self.config,
+                &path,
+                edit_alias,
+                s3_connection.as_deref(),
+            ),
         };
         match result {
             Ok(info) => {
                 let outcome = RestoreOutcome {
                     record: MountRecord {
                         path: path.clone(),
-                        alias: None,
+                        alias: edit_alias.map(str::to_string),
+                        s3: s3_connection,
                     },
                     mounted: Some(info),
                     error: None,
@@ -1230,12 +1330,23 @@ impl AppState {
     /// source: mounts it in the engine (httpfs + S3 settings are applied on
     /// first remote mount) and appends the record to `data_sources.toml`.
     fn add_s3_source(&mut self, path: String, cx: &mut Context<Self>) {
-        match add_mount(&self.engine, &self.base, &mut self.config, &path, None) {
+        // The browser is opened per connection, so the object belongs to the
+        // connection currently being browsed.
+        let connection_id = self.browser_connection_id.clone();
+        match add_mount(
+            &self.engine,
+            &self.base,
+            &mut self.config,
+            &path,
+            None,
+            connection_id.as_deref(),
+        ) {
             Ok(info) => {
                 self.outcomes.push(RestoreOutcome {
                     record: MountRecord {
                         path: path.clone(),
                         alias: None,
+                        s3: connection_id,
                     },
                     mounted: Some(info),
                     error: None,
@@ -1249,11 +1360,73 @@ impl AppState {
         cx.notify();
     }
 
-    fn remove_source(&mut self, path: &str, cx: &mut Context<Self>) {
+    fn remove_source(
+        &mut self,
+        path: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // Capture the view name before removal: if the editor still holds a
+        // query against this source (e.g. the auto-filled preview from a
+        // double-click), clear it so the next run does not fail with
+        // "table does not exist".
+        let view_name = find_by_path(&self.engine, path).map(|m| m.view_name.to_string());
         match remove_mount(&self.engine, &self.base, &mut self.config, path) {
             Ok(()) => {
                 self.outcomes.retain(|o| o.record.path != path);
                 self.notice = None;
+                if let Some(view) = view_name {
+                    let sql = self.sql_input.read(cx).value().to_string();
+                    if sql.contains(&view) || sql.contains(path) {
+                        self.set_sql("", window, cx);
+                        self.notice =
+                            Some(format!("已删除数据源 {path}，编辑器中的查询已清空"));
+                    }
+                }
+            }
+            Err(e) => {
+                self.notice = Some(e.to_string());
+            }
+        }
+        cx.notify();
+    }
+
+    /// Removes an S3 connection together with every mounted source that
+    /// belongs to it. The editor is cleared when it still holds a query
+    /// referencing one of the removed sources (same rule as
+    /// [`Self::remove_source`]).
+    fn remove_s3_connection_action(
+        &mut self,
+        id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // Capture editor SQL + the view names of the mounts that are about to
+        // disappear, so a stale preview query can be detected afterwards.
+        let sql_before = self.sql_input.read(cx).value().to_string();
+        let affected: Vec<String> = self
+            .config
+            .mounts
+            .iter()
+            .filter(|r| r.s3.as_deref() == Some(id))
+            .filter_map(|r| find_by_path(&self.engine, &r.path).map(|m| m.view_name.to_string()))
+            .collect();
+        match remove_s3_connection(&Config::default(), &self.base, &mut self.config, id) {
+            Ok((engine, outcomes, removed_paths)) => {
+                self.engine = Arc::new(engine);
+                self.engine_slot.set(Arc::clone(&self.engine));
+                self.outcomes = outcomes;
+                if self.browser_connection_id.as_deref() == Some(id) {
+                    self.reset_browser();
+                }
+                self.notice = None;
+                let hit = sql_before.contains(id)
+                    || removed_paths.iter().any(|p| sql_before.contains(p))
+                    || affected.iter().any(|v| sql_before.contains(v));
+                if hit {
+                    self.set_sql("", window, cx);
+                    self.notice = Some("已删除 S3 连接及其数据源，编辑器中的查询已清空".into());
+                }
             }
             Err(e) => {
                 self.notice = Some(e.to_string());
@@ -1400,81 +1573,109 @@ impl AppState {
                                 .label("✕")
                                 .ghost()
                                 .compact()
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.remove_source(&remove_path, cx);
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.remove_source(&remove_path, window, cx);
                                 })),
                         ),
                 )
         });
 
-        // The configured S3 connection is shown as a source row above the
-        // mounted files: clicking it opens the MinIO browser at the bucket
-        // root, the ✎ button opens the add-source dialog on the S3 tab.
-        let s3_config = self.config.s3.as_ref().and_then(s3_section_to_config);
-        let s3_label = alias_or_fallback(
-            self.config.s3.as_ref().and_then(|s| s.alias.as_deref()),
-            "S3",
-        );
-        let s3_row = s3_config.map(|s3| {
-            let endpoint = s3.normalized_endpoint().unwrap_or_default();
-            div()
-                .id("source-row-s3")
-                .group("source-row-s3")
-                .flex()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .gap_1()
-                .px(px(8.0))
-                .py(px(4.0))
-                .rounded(px(4.0))
-                .cursor_pointer()
-                .hover(|style| style.bg(rgb(BG_ROW_HOVER)))
-                .on_click(cx.listener(|this, _, window, cx| {
-                    this.browser_open = true;
-                    this.open_browser_prefix("s3://", window, cx);
-                }))
-                .child(
+        // Every configured S3 connection is shown as a source row above the
+        // mounted files: clicking one opens the browser for that connection
+        // at its bucket root, the ✎ button edits that connection on the S3
+        // tab of the dialog.
+        let s3_rows: Vec<AnyElement> = self
+            .config
+            .s3_connections
+            .iter()
+            .filter_map(|section| {
+                let id = section.id()?.to_string();
+                let s3 = s3_section_to_config(section)?;
+                let endpoint = s3.normalized_endpoint().unwrap_or_default();
+                let label = alias_or_fallback(section.alias.as_deref(), "S3");
+                let group = format!("source-row-s3-{id}");
+                let group_hover = group.clone();
+                let click_id = id.clone();
+                let edit_id = id.clone();
+                let remove_id = id.clone();
+                Some(
                     div()
-                        .flex()
-                        .flex_col()
-                        .flex_1()
-                        .min_w_0()
-                        .child(
-                            div()
-                                .text_sm()
-                                .text_color(rgb(TEXT))
-                                .truncate()
-                                .child(format!("🪣 {s3_label}")),
-                        )
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(rgb(TEXT_MUTED))
-                                .truncate()
-                                .child(endpoint),
-                        ),
-                )
-                .child(
-                    div()
+                        .id(format!("source-row-s3-{id}"))
+                        .group(group)
                         .flex()
                         .flex_row()
                         .items_center()
-                        .opacity(0.0)
-                        .group_hover("source-row-s3", |style| style.opacity(1.0))
+                        .justify_between()
+                        .gap_1()
+                        .px(px(8.0))
+                        .py(px(4.0))
+                        .rounded(px(4.0))
+                        .cursor_pointer()
+                        .hover(|style| style.bg(rgb(BG_ROW_HOVER)))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.browser_connection_id = Some(click_id.clone());
+                            this.browser_open = true;
+                            this.open_browser_prefix("s3://", window, cx);
+                        }))
                         .child(
-                            Button::new("source-edit-s3")
-                                .label("✎")
-                                .ghost()
-                                .compact()
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.open_add_dialog(window, cx);
-                                    this.dialog.tab = 1;
-                                    cx.notify();
-                                })),
-                        ),
+                            div()
+                                .flex()
+                                .flex_col()
+                                .flex_1()
+                                .min_w_0()
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .text_color(rgb(TEXT))
+                                        .truncate()
+                                        .child(format!("🪣 {label}")),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(rgb(TEXT_MUTED))
+                                        .truncate()
+                                        .child(endpoint),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .opacity(0.0)
+                                .group_hover(group_hover, |style| style.opacity(1.0))
+                                .child(
+                                    Button::new(format!("source-edit-s3-{id}"))
+                                        .label("✎")
+                                        .ghost()
+                                        .compact()
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.open_edit_s3_connection(
+                                                edit_id.clone(),
+                                                window,
+                                                cx,
+                                            );
+                                        })),
+                                )
+                                .child(
+                                    Button::new(format!("source-remove-s3-{id}"))
+                                        .label("✕")
+                                        .ghost()
+                                        .compact()
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.remove_s3_connection_action(
+                                                &remove_id,
+                                                window,
+                                                cx,
+                                            );
+                                        })),
+                                ),
+                        )
+                        .into_any_element(),
                 )
-        });
+            })
+            .collect();
 
         div()
             .w(px(180.0))
@@ -1514,7 +1715,7 @@ impl AppState {
                     .flex_1()
                     .min_h_0()
                     .overflow_hidden()
-                    .children(s3_row)
+                    .children(s3_rows)
                     .children(rows),
             )
             .child(
@@ -1899,7 +2100,14 @@ impl AppState {
                             .child(format!(
                                 "{} 文件",
                                 alias_or_fallback(
-                                    self.config.s3.as_ref().and_then(|s| s.alias.as_deref()),
+                                    self.browser_connection_id
+                                        .as_deref()
+                                        .and_then(|id| self
+                                            .config
+                                            .s3_connections
+                                            .iter()
+                                            .find(|s| s.id() == Some(id)))
+                                        .and_then(|s| s.alias.as_deref()),
                                     "S3",
                                 )
                             )),
@@ -2343,13 +2551,16 @@ impl AppState {
 
     fn render_dialog(&self, cx: &Context<Self>) -> AnyElement {
         let editing = self.dialog.editing_path.is_some();
+        let editing_connection = self.dialog.tab == 1 && self.dialog.s3_connection_id.is_some();
         let title = if editing {
             "编辑数据源"
+        } else if editing_connection {
+            "编辑 S3 连接"
         } else {
             "添加数据源"
         };
         let tab = self.dialog.tab;
-        let submit_label = match (tab, editing) {
+        let submit_label = match (tab, editing || editing_connection) {
             (0, true) => "保存",
             (0, false) => "添加",
             (1, true) => "保存",
@@ -2473,8 +2684,12 @@ impl Render for AppState {
                     .min_h_0()
                     .child(self.render_sidebar(cx))
                     .children(
-                        (self.browser_open && browser_visible(&self.config.s3))
-                            .then(|| self.render_browser(cx)),
+                        (self.browser_open
+                            && browser_visible(
+                                &self.config.s3_connections,
+                                self.browser_connection_id.as_deref(),
+                            ))
+                        .then(|| self.render_browser(cx)),
                     )
                     .child(self.render_main(cx))
                     .children(self.detail_open.then(|| self.render_detail_panel(cx))),
@@ -2511,9 +2726,8 @@ fn main() {
                     Some(format!("读取配置失败: {e}")),
                 ),
             };
-            let s3 = config.s3.as_ref().and_then(s3_section_to_config);
-            let engine = Engine::new_with_s3(&Config::default(), s3)
-                .expect("failed to initialize DuckDB engine");
+            let engine = build_engine(&Config::default(), &config)
+                .unwrap_or_else(|e| panic!("failed to initialize DuckDB engine: {e}"));
             let outcomes = restore_mounts(&engine, &config);
 
             gpui_kit::open_window(

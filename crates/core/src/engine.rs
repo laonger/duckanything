@@ -148,6 +148,14 @@ struct EngineInner {
     /// Whether the `httpfs` extension has been loaded on the current
     /// connection (set on the first remote mount; reset by `rebuild`).
     httpfs_loaded: bool,
+    /// Named S3 connections registered by the caller (GUI): `(id, config)`.
+    /// The engine-wide `s3` config stays the unscoped default; each registered
+    /// connection gets a bucket-scoped DuckDB secret when a bucket is bound.
+    s3_connections: Vec<(String, S3Config)>,
+    /// Bucket → registered connection id (populated by `mount_s3_file`).
+    s3_buckets: HashMap<String, String>,
+    /// Scoped secrets need (re)applying to the current connection.
+    s3_secrets_dirty: bool,
 }
 
 /// DuckDB-backed query engine.
@@ -221,6 +229,9 @@ impl Engine {
                 mounted: Vec::new(),
                 view_counter: 0,
                 httpfs_loaded: false,
+                s3_connections: Vec::new(),
+                s3_buckets: HashMap::new(),
+                s3_secrets_dirty: false,
             }),
             timeout_secs: config.timeout_secs,
             max_rows: config.max_rows,
@@ -248,6 +259,9 @@ impl Engine {
                 mounted: Vec::new(),
                 view_counter: 0,
                 httpfs_loaded: false,
+                s3_connections: Vec::new(),
+                s3_buckets: HashMap::new(),
+                s3_secrets_dirty: false,
             }),
             timeout_secs: config.timeout_secs,
             max_rows: config.max_rows,
@@ -258,8 +272,91 @@ impl Engine {
     }
 
     /// The effective S3/httpfs configuration of this engine (empty = local-only).
+    /// This is the unscoped default connection; named connections are
+    /// registered separately via [`Self::register_s3_connection`].
     pub fn s3_config(&self) -> &S3Config {
         &self.s3
+    }
+
+    /// Registers (or updates) a named S3 connection. The GUI registers every
+    /// configured connection right after creating the engine; mounting an
+    /// `s3://` file through [`Self::mount_s3_file`] then binds its bucket to a
+    /// connection and creates a bucket-scoped DuckDB secret.
+    pub fn register_s3_connection(
+        &self,
+        id: &str,
+        config: S3Config,
+    ) -> Result<(), DuckAnythingError> {
+        let id = id.trim();
+        if id.is_empty() {
+            return Err(DuckAnythingError::Config(
+                "S3 connection id must not be empty".to_string(),
+            ));
+        }
+        let mut guard = self.inner.lock().unwrap();
+        if let Some(slot) = guard.s3_connections.iter_mut().find(|(c, _)| c == id) {
+            slot.1 = config;
+        } else {
+            guard.s3_connections.push((id.to_string(), config));
+        }
+        guard.s3_secrets_dirty = true;
+        Ok(())
+    }
+
+    /// Registered configuration for a named connection (`None` when unknown).
+    pub fn s3_connection_config(&self, id: &str) -> Option<S3Config> {
+        let guard = self.inner.lock().unwrap();
+        guard
+            .s3_connections
+            .iter()
+            .find(|(c, _)| c == id)
+            .map(|(_, config)| config.clone())
+    }
+
+    /// Binds an S3 bucket to a registered connection id so that any path under
+    /// `s3://<bucket>/...` uses that connection's credentials (via a scoped
+    /// secret). Re-binding a bucket replaces the previous association.
+    pub fn bind_s3_bucket(
+        &self,
+        bucket: &str,
+        connection_id: &str,
+    ) -> Result<(), DuckAnythingError> {
+        let bucket = bucket.trim();
+        if bucket.is_empty() {
+            return Err(DuckAnythingError::Config(
+                "S3 bucket must not be empty".to_string(),
+            ));
+        }
+        let mut guard = self.inner.lock().unwrap();
+        if !guard
+            .s3_connections
+            .iter()
+            .any(|(id, _)| id == connection_id)
+        {
+            return Err(DuckAnythingError::Config(format!(
+                "unknown S3 connection '{connection_id}'"
+            )));
+        }
+        guard
+            .s3_buckets
+            .insert(bucket.to_string(), connection_id.to_string());
+        guard.s3_secrets_dirty = true;
+        Ok(())
+    }
+
+    /// Mounts an `s3://` file using a registered named connection. The file's
+    /// bucket is bound to that connection (creating a bucket-scoped secret on
+    /// demand) before the view is created.
+    pub fn mount_s3_file(
+        &self,
+        path: &Path,
+        alias: Option<&str>,
+        connection_id: &str,
+    ) -> Result<MountInfo, DuckAnythingError> {
+        let raw = path.to_string_lossy();
+        let (bucket, _, _) = split_s3_pattern(&raw)?;
+        self.bind_s3_bucket(&bucket, connection_id)?;
+        self.mount_file(path, alias)
     }
 
     /// Mounts a data file as a read-only view.
@@ -343,11 +440,9 @@ impl Engine {
                 // Disjoint field borrows so `view_counter` and `mounted` can be
                 // borrowed simultaneously.
                 let EngineInner {
-                    conn: _,
-                    interrupt: _,
                     mounted,
                     view_counter,
-                    httpfs_loaded: _,
+                    ..
                 } = &mut *guard;
                 derive_view_name(stem, view_counter, mounted)
             }
@@ -356,17 +451,12 @@ impl Engine {
         // View names are restricted to [a-z0-9_] so double-quoting is safe and
         // sidesteps DuckDB reserved words entirely (e.g. a `select.csv` file
         // mounts as view `select`).
-        if remote && !guard.httpfs_loaded {
-            // First remote mount: load httpfs (downloads the signed extension
-            // once, cached afterwards) and apply the S3 settings — the `s3_*`
-            // settings only exist once httpfs is loaded.
-            let conn = guard
-                .conn
-                .as_ref()
-                .ok_or_else(|| DuckAnythingError::Sql("engine connection is busy".to_string()))?;
-            crate::s3::ensure_httpfs(conn)?;
-            self.s3.apply(conn)?;
-            guard.httpfs_loaded = true;
+        if remote {
+            // First remote mount / newly registered connection: load httpfs
+            // (downloads the signed extension once, cached afterwards) and
+            // apply the default + bucket-scoped secrets. The `s3_*` settings
+            // only exist once httpfs is loaded.
+            self.ensure_remote_ready_inner(&mut guard)?;
         }
         let conn = guard
             .conn
@@ -835,9 +925,49 @@ impl Engine {
                  s3:// and http(s):// patterns only"
             )));
         }
-        if pattern.starts_with("s3://") && self.s3.is_configured() {
-            return self.list_s3_remote_files(pattern, limit);
+        if pattern.starts_with("s3://") {
+            // A bucket bound to a named connection uses that connection;
+            // otherwise fall back to the engine-wide default config.
+            let config = self.s3_config_for_pattern(pattern);
+            if config.is_configured() {
+                return self.list_s3_remote_files_with(&config, pattern, limit);
+            }
         }
+        self.glob_remote_files(pattern, limit)
+    }
+
+    /// Lists remote objects using the named S3 connection `connection_id`
+    /// (the GUI browser is opened per connection). Unknown ids are a config
+    /// error; `s3://` patterns use the connection's SigV4 lister when it has
+    /// an endpoint, otherwise the DuckDB `glob()` fallback.
+    pub fn list_remote_files_for(
+        &self,
+        connection_id: &str,
+        pattern: &str,
+        limit: usize,
+    ) -> Result<Vec<String>, DuckAnythingError> {
+        let config = self.s3_connection_config(connection_id).ok_or_else(|| {
+            DuckAnythingError::Config(format!("unknown S3 connection '{connection_id}'"))
+        })?;
+        if !is_remote_path(Path::new(pattern)) {
+            return Err(DuckAnythingError::PathValidation(format!(
+                "'{pattern}' is not a remote path; list_remote_files supports \
+                 s3:// and http(s):// patterns only"
+            )));
+        }
+        if pattern.starts_with("s3://") && config.is_configured() {
+            return self.list_s3_remote_files_with(&config, pattern, limit);
+        }
+        self.glob_remote_files(pattern, limit)
+    }
+
+    /// `glob()` fallback for remote patterns that have no configured S3
+    /// connection (DuckDB picks up `DUCKANYTHING_S3_*`/httpfs defaults).
+    fn glob_remote_files(
+        &self,
+        pattern: &str,
+        limit: usize,
+    ) -> Result<Vec<String>, DuckAnythingError> {
         self.ensure_remote_ready()?;
         let glob_pattern = if pattern.ends_with('/') {
             format!("{pattern}*")
@@ -860,6 +990,21 @@ impl Engine {
             .collect())
     }
 
+    /// Resolves which S3 configuration serves `pattern`: the named connection
+    /// bound to the pattern's bucket, else the engine-wide default.
+    fn s3_config_for_pattern(&self, pattern: &str) -> S3Config {
+        if let Ok((bucket, _, _)) = split_s3_pattern(pattern) {
+            let guard = self.inner.lock().unwrap();
+            if let Some(conn_id) = guard.s3_buckets.get(&bucket) {
+                if let Some((_, config)) = guard.s3_connections.iter().find(|(id, _)| id == conn_id)
+                {
+                    return config.clone();
+                }
+            }
+        }
+        self.s3.clone()
+    }
+
     /// Lists `s3://` objects via a single SigV4 ListObjectsV2 request against
     /// the configured endpoint (see `crate::s3::list_objects`).
     ///
@@ -867,8 +1012,9 @@ impl Engine {
     /// immediate common prefixes (with trailing `/`) followed by the keys.
     /// Glob patterns (`s3://bucket/data/*.parquet`) list one page under the
     /// directory prefix and filter keys with `*` / `?` matching.
-    fn list_s3_remote_files(
+    fn list_s3_remote_files_with(
         &self,
+        config: &S3Config,
         pattern: &str,
         limit: usize,
     ) -> Result<Vec<String>, DuckAnythingError> {
@@ -878,7 +1024,7 @@ impl Engine {
         let (bucket, prefix, tail) = split_s3_pattern(pattern)?;
         if tail.is_empty() {
             let listing = crate::s3::list_objects(
-                &self.s3,
+                config,
                 &bucket,
                 &prefix,
                 "/",
@@ -895,7 +1041,7 @@ impl Engine {
             return Ok(out);
         }
         let listing =
-            crate::s3::list_objects(&self.s3, &bucket, &prefix, "", 1000, self.timeout_secs)?;
+            crate::s3::list_objects(config, &bucket, &prefix, "", 1000, self.timeout_secs)?;
         let full_pattern = format!("{prefix}{tail}");
         let keys = listing
             .keys
@@ -912,8 +1058,20 @@ impl Engine {
     /// `s3://` scheme. Requires `DUCKANYTHING_S3_ENDPOINT` (or an explicit
     /// `S3Config` with an endpoint).
     pub fn list_s3_buckets(&self) -> Result<Vec<String>, DuckAnythingError> {
-        let configured = self
-            .s3
+        self.list_s3_buckets_with(&self.s3)
+    }
+
+    /// Like [`Self::list_s3_buckets`], but for the named connection
+    /// `connection_id`.
+    pub fn list_s3_buckets_for(&self, connection_id: &str) -> Result<Vec<String>, DuckAnythingError> {
+        let config = self.s3_connection_config(connection_id).ok_or_else(|| {
+            DuckAnythingError::Config(format!("unknown S3 connection '{connection_id}'"))
+        })?;
+        self.list_s3_buckets_with(&config)
+    }
+
+    fn list_s3_buckets_with(&self, config: &S3Config) -> Result<Vec<String>, DuckAnythingError> {
+        let configured = config
             .endpoint
             .as_deref()
             .map(|e| !e.trim().is_empty())
@@ -923,27 +1081,65 @@ impl Engine {
                 "未配置 S3：请设置 DUCKANYTHING_S3_ENDPOINT".to_string(),
             ));
         }
-        crate::s3::list_buckets(&self.s3, self.timeout_secs)
+        crate::s3::list_buckets(config, self.timeout_secs)
     }
 
-    /// Loads the httpfs extension and applies S3 settings on the current
-    /// connection if not done yet (no-op afterwards). Shared by remote mounts
-    /// and remote listings so both stay lazily initialized.
+    /// Loads the httpfs extension and applies S3 settings (default secret +
+    /// bucket-scoped connection secrets) on the current connection if not
+    /// done yet. Shared by remote mounts and remote listings so both stay
+    /// lazily initialized.
     fn ensure_remote_ready(&self) -> Result<(), DuckAnythingError> {
         let mut guard = self.inner.lock().unwrap();
-        if guard.httpfs_loaded {
+        self.ensure_remote_ready_inner(&mut guard)
+    }
+
+    fn ensure_remote_ready_inner(
+        &self,
+        guard: &mut EngineInner,
+    ) -> Result<(), DuckAnythingError> {
+        if guard.httpfs_loaded && !guard.s3_secrets_dirty {
             return Ok(());
         }
-        {
+        if !guard.httpfs_loaded {
+            {
+                let conn = guard.conn.as_ref().ok_or_else(|| {
+                    DuckAnythingError::Sql("engine connection is busy".to_string())
+                })?;
+                crate::s3::ensure_httpfs(conn)?;
+                self.s3.apply(conn)?;
+            }
+            guard.httpfs_loaded = true;
+        }
+        let stmts = self.scoped_secret_statements(guard);
+        if !stmts.is_empty() {
             let conn = guard
                 .conn
                 .as_ref()
                 .ok_or_else(|| DuckAnythingError::Sql("engine connection is busy".to_string()))?;
-            crate::s3::ensure_httpfs(conn)?;
-            self.s3.apply(conn)?;
+            conn.execute_batch(&stmts.join("; "))?;
         }
-        guard.httpfs_loaded = true;
+        guard.s3_secrets_dirty = false;
         Ok(())
+    }
+
+    /// `CREATE OR REPLACE SECRET` statements for every bucket bound to a
+    /// registered connection. Each carries its own bucket scope so DuckDB can
+    /// pick the right credentials for `s3://<bucket>/...` paths.
+    fn scoped_secret_statements(&self, guard: &EngineInner) -> Vec<String> {
+        let mut buckets: Vec<&String> = guard.s3_buckets.keys().collect();
+        buckets.sort();
+        let mut out = Vec::new();
+        for bucket in buckets {
+            let Some(conn_id) = guard.s3_buckets.get(bucket) else {
+                continue;
+            };
+            if let Some((_, config)) = guard.s3_connections.iter().find(|(id, _)| id == conn_id) {
+                out.extend(crate::s3::scoped_secret_statements(
+                    conn_id, config, bucket,
+                ));
+            }
+        }
+        out
     }
 
     /// Discards the current connection and re-creates it with all mounted
@@ -974,6 +1170,13 @@ impl Engine {
                 tracing::warn!(error = %e, "rebuild failed: cannot apply S3 settings");
                 return Err(e);
             }
+            let scoped = self.scoped_secret_statements(&guard);
+            if !scoped.is_empty() {
+                if let Err(e) = new_conn.execute_batch(&scoped.join("; ")) {
+                    tracing::warn!(error = %e, "rebuild failed: cannot apply S3 secrets");
+                    return Err(e.into());
+                }
+            }
         }
         for m in &mounted {
             let result = match m.format {
@@ -1003,6 +1206,10 @@ impl Engine {
         guard.conn = Some(new_conn);
         guard.interrupt = interrupt;
         guard.httpfs_loaded = needs_httpfs;
+        if needs_httpfs {
+            // The scoped connection secrets were re-applied above.
+            guard.s3_secrets_dirty = false;
+        }
         tracing::info!(views = mounted.len(), "engine connection rebuilt");
         Ok(())
     }
@@ -3287,6 +3494,57 @@ mod tests {
         let err = engine.list_s3_buckets().unwrap_err();
         assert!(matches!(err, DuckAnythingError::Config(_)), "{err:?}");
         assert!(err.to_string().contains("未配置 S3"), "{err}");
+    }
+
+    /// Named connections register, update in place, reject empty/unknown
+    /// ids, and bucket bindings must reference a registered connection.
+    /// (No network: nothing here triggers `ensure_remote_ready`.)
+    #[test]
+    fn registered_s3_connections_and_bucket_binding() {
+        let engine = Engine::new_with_s3(&Config::default(), None).unwrap();
+        let a = S3Config {
+            endpoint: Some("http://a:9000".into()),
+            ..Default::default()
+        };
+        let b = S3Config {
+            endpoint: Some("http://b:9000".into()),
+            ..Default::default()
+        };
+        engine.register_s3_connection("a", a.clone()).unwrap();
+        engine.register_s3_connection("b", b.clone()).unwrap();
+        assert_eq!(engine.s3_connection_config("a"), Some(a.clone()));
+        assert_eq!(engine.s3_connection_config("b"), Some(b.clone()));
+        assert!(engine.s3_connection_config("nope").is_none());
+        assert!(matches!(
+            engine.register_s3_connection("  ", a).unwrap_err(),
+            DuckAnythingError::Config(_)
+        ));
+
+        engine.bind_s3_bucket("bucket-a", "a").unwrap();
+        assert!(matches!(
+            engine.bind_s3_bucket("bucket-a", "missing").unwrap_err(),
+            DuckAnythingError::Config(_)
+        ));
+        assert!(matches!(
+            engine.bind_s3_bucket("  ", "a").unwrap_err(),
+            DuckAnythingError::Config(_)
+        ));
+
+        // Re-registering an id updates it in place.
+        let a2 = S3Config {
+            endpoint: Some("http://a2:9000".into()),
+            ..Default::default()
+        };
+        engine.register_s3_connection("a", a2.clone()).unwrap();
+        assert_eq!(engine.s3_connection_config("a"), Some(a2));
+
+        // Unknown connection id errors before any network call.
+        let err = engine
+            .list_remote_files_for("missing", "s3://bucket-a/", 10)
+            .unwrap_err();
+        assert!(matches!(err, DuckAnythingError::Config(_)), "{err:?}");
+        let err = engine.list_s3_buckets_for("missing").unwrap_err();
+        assert!(matches!(err, DuckAnythingError::Config(_)), "{err:?}");
     }
 
     /// E2E against a live S3/MinIO endpoint. Gated on env:

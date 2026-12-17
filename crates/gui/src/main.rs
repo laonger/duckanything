@@ -17,12 +17,17 @@ use gpui_kit::component::Disableable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
+use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::table::{Column, DataTable, TableDelegate, TableState};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, App, AppContext, Entity, Subscription, Window, WindowOptions, div, px, rgb, rgba,
+    AnyElement, App, AppContext, ClickEvent, Entity, Subscription, Window, WindowOptions, div, px,
+    rgb, rgba,
 };
 
+use crate::browser::{
+    BrowserState, LIST_LIMIT, browser_visible, display_name, insert_at_cursor, is_dir_entry,
+};
 use crate::ds::{
     DataSourcesConfig, MountRecord, S3Section, s3_config_to_section, s3_section_to_config,
 };
@@ -162,6 +167,16 @@ struct AppState {
     /// Non-dialog error/status message shown in the status bar.
     notice: Option<String>,
     dialog: AddDialog,
+    /// MinIO/S3 file browser panel state (hidden unless S3 is configured).
+    browser: BrowserState,
+    /// Prefix input at the top of the browser panel.
+    browser_prefix_input: Entity<InputState>,
+    /// Whether the browser panel is collapsed to a narrow strip.
+    browser_collapsed: bool,
+    /// A `list_remote_files` call is in flight.
+    browser_loading: bool,
+    /// Bumped per listing so stale background results are ignored.
+    browser_generation: u64,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -243,6 +258,10 @@ impl AppState {
                 cx,
             )
         });
+        let browser_prefix_input = cx.new(|cx| InputState::new(window, cx));
+        browser_prefix_input.update(cx, |state, cx| {
+            state.set_placeholder("s3://bucket/（回车列出）", window, cx)
+        });
 
         let table = cx.new(|cx| {
             TableState::new(
@@ -276,6 +295,14 @@ impl AppState {
                     this.run_current_query(cx);
                 }
             });
+        let browser_subscription = cx.subscribe(
+            &browser_prefix_input,
+            |this: &mut AppState, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    this.refresh_browser(cx);
+                }
+            },
+        );
 
         Self {
             engine,
@@ -306,7 +333,12 @@ impl AppState {
                 region,
                 url_style,
             },
-            _subscriptions: vec![subscription, run_subscription],
+            browser: BrowserState::default(),
+            browser_prefix_input,
+            browser_collapsed: false,
+            browser_loading: false,
+            browser_generation: 0,
+            _subscriptions: vec![subscription, run_subscription, browser_subscription],
         }
     }
 
@@ -468,6 +500,79 @@ impl AppState {
         if let Err(e) = self.config.save_to(&self.base) {
             self.notice = Some(SourceError::from(e).to_string());
         }
+        cx.notify();
+    }
+
+    /// Drops browser entries/prefix and ignores any in-flight listing after
+    /// the S3 connection changes.
+    fn reset_browser(&mut self) {
+        self.browser = BrowserState::default();
+        self.browser_loading = false;
+        self.browser_generation += 1;
+    }
+
+    /// Lists the prefix typed in the browser panel (or the current prefix when
+    /// the input is empty) with `engine.list_remote_files` on a background
+    /// thread. The result (or the error) is shown inside the panel.
+    fn refresh_browser(&mut self, cx: &mut Context<Self>) {
+        if !browser_visible(&self.config.s3) {
+            return;
+        }
+        let typed = self.browser_prefix_input.read(cx).value().trim().to_string();
+        let raw = if typed.is_empty() {
+            self.browser.prefix.clone()
+        } else {
+            typed
+        };
+        if raw.is_empty() {
+            self.browser
+                .fail("请输入 S3 前缀（例如 s3://bucket/）".to_string());
+            cx.notify();
+            return;
+        }
+        let prefix = self.browser.navigate(&raw);
+        self.browser_loading = true;
+        self.browser_generation += 1;
+        let generation = self.browser_generation;
+        let engine = Arc::clone(&self.engine);
+        let task = cx.background_spawn(async move {
+            engine.list_remote_files(&prefix, LIST_LIMIT)
+        });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |this, cx| {
+                if this.browser_generation != generation {
+                    return;
+                }
+                this.browser_loading = false;
+                match result {
+                    Ok(entries) => this.browser.set_entries(entries),
+                    Err(e) => this.browser.fail(e.to_string()),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Sets the browser prefix input to `prefix` and lists it.
+    fn open_browser_prefix(&mut self, prefix: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.browser_prefix_input
+            .update(cx, |state, cx| state.set_value(prefix.to_string(), window, cx));
+        self.refresh_browser(cx);
+    }
+
+    /// Inserts a double-clicked remote file path as a quoted literal at the
+    /// SQL editor's cursor.
+    fn insert_remote_path(&mut self, path: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let existing = self.sql_input.read(cx).value().to_string();
+        let cursor = self.sql_input.read(cx).cursor();
+        let (text, new_cursor) = insert_at_cursor(&existing, cursor, path);
+        self.sql_input.update(cx, |state, cx| {
+            state.set_value(text, window, cx);
+            state.set_selected_range(new_cursor..new_cursor, cx);
+        });
         cx.notify();
     }
 
@@ -635,6 +740,7 @@ impl AppState {
             Ok((engine, outcomes)) => {
                 self.engine = Arc::new(engine);
                 self.outcomes = outcomes;
+                self.reset_browser();
                 self.dialog.open = false;
                 self.dialog.error = None;
                 self.notice = None;
@@ -955,6 +1061,165 @@ impl AppState {
             .into_any_element()
     }
 
+    /// MinIO/S3 file browser panel: shown between the sidebar and the SQL
+    /// editor only when an S3 endpoint is configured. Collapses to a narrow
+    /// strip via the ◂ button. Directory rows drill in on click; file rows
+    /// insert their quoted `s3://` path into the editor on double-click.
+    fn render_browser(&self, cx: &Context<Self>) -> AnyElement {
+        if self.browser_collapsed {
+            return div()
+                .w(px(28.0))
+                .h_full()
+                .flex()
+                .flex_col()
+                .items_center()
+                .py_2()
+                .bg(rgb(BG_PANEL))
+                .child(
+                    Button::new("browser-expand")
+                        .label("▸")
+                        .ghost()
+                        .compact()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.browser_collapsed = false;
+                            cx.notify();
+                        })),
+                )
+                .into_any_element();
+        }
+
+        let mut rows = Vec::new();
+        for (idx, entry) in self.browser.entries.iter().enumerate() {
+            let is_dir = is_dir_entry(entry);
+            let icon = if is_dir { "📁" } else { "📄" };
+            let label = format!("{icon} {}", display_name(&self.browser.prefix, entry));
+            let click_entry = entry.clone();
+            rows.push(
+                div()
+                    .id(format!("browser-entry-{idx}"))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .px(px(6.0))
+                    .py(px(4.0))
+                    .rounded(px(4.0))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgb(BG_ROW_HOVER)))
+                    .text_xs()
+                    .text_color(rgb(if is_dir { TEXT } else { TEXT_MUTED }))
+                    .overflow_hidden()
+                    .child(label)
+                    .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                        if is_dir {
+                            if event.click_count() == 1 {
+                                let prefix = this.browser.enter_dir(&click_entry);
+                                this.open_browser_prefix(&prefix, window, cx);
+                            }
+                        } else if event.click_count() >= 2 {
+                            this.insert_remote_path(&click_entry, window, cx);
+                        }
+                    })),
+            );
+        }
+
+        let body: AnyElement = if self.browser_loading {
+            div()
+                .text_xs()
+                .text_color(rgb(TEXT_MUTED))
+                .child("加载中…")
+                .into_any_element()
+        } else if let Some(error) = &self.browser.error {
+            div()
+                .text_xs()
+                .text_color(rgb(TEXT_ERROR))
+                .child(error.clone())
+                .into_any_element()
+        } else if self.browser.entries.is_empty() {
+            let hint = if self.browser.prefix.is_empty() {
+                "输入 s3://bucket/ 前缀后回车列出文件"
+            } else {
+                "（空）"
+            };
+            div()
+                .text_xs()
+                .text_color(rgb(TEXT_MUTED))
+                .child(hint)
+                .into_any_element()
+        } else {
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scrollbar()
+                .children(rows)
+                .into_any_element()
+        };
+
+        div()
+            .w(px(200.0))
+            .h_full()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .p_2()
+            .bg(rgb(BG_PANEL))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .child(div().text_sm().text_color(rgb(TEXT)).child("MinIO 文件"))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_1()
+                            .child(
+                                Button::new("browser-up")
+                                    .label("↑")
+                                    .ghost()
+                                    .compact()
+                                    .disabled(!self.browser.can_go_up())
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        if let Some(prefix) = this.browser.go_up() {
+                                            this.open_browser_prefix(&prefix, window, cx);
+                                        }
+                                    })),
+                            )
+                            .child(
+                                Button::new("browser-refresh")
+                                    .label("⟳")
+                                    .ghost()
+                                    .compact()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.refresh_browser(cx)
+                                    })),
+                            )
+                            .child(
+                                Button::new("browser-collapse")
+                                    .label("◂")
+                                    .ghost()
+                                    .compact()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.browser_collapsed = true;
+                                        cx.notify();
+                                    })),
+                            ),
+                    ),
+            )
+            .child(
+                Input::new(&self.browser_prefix_input)
+                    .aria_label("S3 前缀")
+                    .w_full(),
+            )
+            .child(body)
+            .into_any_element()
+    }
+
     fn render_status_bar(&self) -> AnyElement {
         let (text, color) = match (&self.query_error, &self.notice) {
             (Some(error), _) => (format!("✗ {error}"), TEXT_ERROR),
@@ -1187,6 +1452,9 @@ impl Render for AppState {
                     .flex_1()
                     .min_h_0()
                     .child(self.render_sidebar(cx))
+                    .children(
+                        browser_visible(&self.config.s3).then(|| self.render_browser(cx)),
+                    )
                     .child(self.render_main(cx)),
             )
             .child(self.render_status_bar());
@@ -1287,6 +1555,7 @@ mod tests {
     }
 }
 
+mod browser;
 mod ds;
 mod query;
 mod sources;

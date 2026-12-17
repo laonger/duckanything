@@ -15,8 +15,12 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use serde_json::json;
 
-use rust_mcp_sdk::mcp_http::http::{HeaderName, HeaderValue, Request, Response};
-use rust_mcp_sdk::mcp_http::{GenericBody, McpAppState, McpHttpResult, Middleware, MiddlewareNext};
+use rust_mcp_sdk::mcp_http::http::{
+    HeaderName, HeaderValue, Request, Response, StatusCode,
+};
+use rust_mcp_sdk::mcp_http::{
+    GenericBody, McpAppState, McpHttpError, McpHttpResult, Middleware, MiddlewareNext,
+};
 use rust_mcp_sdk::schema::ProtocolVersion;
 
 const PROTOCOL_VERSION_KEY: &str = "io.modelcontextprotocol/protocolVersion";
@@ -47,6 +51,21 @@ impl Middleware for MethodHeaderInjector {
         state: Arc<McpAppState>,
         next: MiddlewareNext<'req>,
     ) -> McpHttpResult<Response<GenericBody>> {
+        // A JSON-RPC notification (no `id`) gets no response from the server,
+        // but the SDK's single-shot response path treats the resulting EOF as
+        // an error (422 "End of the transport stream reached."). The
+        // Streamable HTTP spec requires 202 Accepted for notifications, so
+        // short-circuit here before the SDK sees them. Our handlers are
+        // stateless per-request and ignore client notifications, so dropping
+        // them is safe.
+        if is_jsonrpc_notification(req.body()) {
+            tracing::debug!("answering JSON-RPC notification with 202 Accepted");
+            return Ok(Response::builder()
+                .status(StatusCode::ACCEPTED)
+                .body(GenericBody::default())
+                .map_err(|err| McpHttpError::HttpError(err.to_string()))?);
+        }
+
         // Streamable HTTP requires `Accept: application/json, text/event-stream`.
         // Inject when missing — and also when present but insufficient (curl
         // always sends `Accept: */*`), merging our types into the existing value.
@@ -107,6 +126,20 @@ impl Middleware for MethodHeaderInjector {
 
         next(req, state).await
     }
+}
+
+/// True when the body is a JSON-RPC *notification*: an object with a
+/// `method` field but no `id`. Notifications must be answered with HTTP 202
+/// (the server sends no response), which the SDK's single-shot path fails to
+/// do. Non-JSON or malformed bodies return `false` and fall through to the
+/// SDK's own parse-error handling.
+fn is_jsonrpc_notification(body: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(body)
+        .ok()
+        .is_some_and(|v| {
+            v.as_object()
+                .is_some_and(|o| o.contains_key("method") && !o.contains_key("id"))
+        })
 }
 
 /// Parse the JSON-RPC body and return the SEP-2243 header values as
@@ -209,6 +242,61 @@ mod tests {
         assert!(sep2243_headers_from_body("not json").is_none());
         assert!(sep2243_headers_from_body(r#"{"jsonrpc":"2.0","id":1}"#).is_none());
         assert!(sep2243_headers_from_body(r#"{"method":42}"#).is_none());
+    }
+
+    #[test]
+    fn detects_jsonrpc_notifications() {
+        assert!(is_jsonrpc_notification(
+            r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#
+        ));
+        assert!(is_jsonrpc_notification(
+            r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{}}"#
+        ));
+        // Requests (with `id`) and malformed bodies are not notifications.
+        assert!(!is_jsonrpc_notification(
+            r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#
+        ));
+        assert!(!is_jsonrpc_notification(
+            r#"{"jsonrpc":"2.0","id":null,"method":"ping"}"#
+        ));
+        assert!(!is_jsonrpc_notification("not json"));
+        assert!(!is_jsonrpc_notification(r#"{"id":1}"#));
+    }
+
+    #[tokio::test]
+    async fn middleware_answers_notification_with_202() {
+        let state = test_app_state();
+        let req = Request::builder()
+            .body(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#)
+            .unwrap();
+        let next: MiddlewareNext<'_> = Box::new(|_req, _state| {
+            Box::pin(async { unreachable!("notification must be short-circuited, not forwarded") })
+        });
+        let response = MethodHeaderInjector.handle(req, state, next).await.unwrap();
+        assert_eq!(response.status(), StatusCode::ACCEPTED);
+    }
+
+    #[tokio::test]
+    async fn middleware_forwards_requests_with_id() {
+        let state = test_app_state();
+        let req = Request::builder()
+            .body(r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#)
+            .unwrap();
+        let next: MiddlewareNext<'_> = Box::new(|req, _state| {
+            Box::pin(async move {
+                // The request must reach the next layer untouched in shape.
+                assert!(serde_json::from_str::<serde_json::Value>(req.body())
+                    .unwrap()
+                    .get("id")
+                    .is_some());
+                Ok(Response::builder()
+                    .status(StatusCode::OK)
+                    .body(GenericBody::default())
+                    .unwrap())
+            })
+        });
+        let response = MethodHeaderInjector.handle(req, state, next).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
     }
 
     #[test]

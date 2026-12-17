@@ -348,6 +348,7 @@ mod tests {
             &base,
             &mut cfg,
             &S3Section {
+                alias: Some("测试 MinIO".into()),
                 endpoint: Some("http://127.0.0.1:9000".into()),
                 access_key_id: Some("k".into()),
                 secret_access_key: Some("s".into()),

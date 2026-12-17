@@ -23,6 +23,9 @@ pub struct MountRecord {
 /// configuration (local-only / environment-variable fallback).
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct S3Section {
+    /// Display name shown in the GUI "Datasets" sidebar (falls back to "S3").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alias: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub endpoint: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -135,6 +138,7 @@ pub fn s3_section_to_config(section: &S3Section) -> Option<S3Config> {
 /// pre-filling the S3 tab of the add dialog).
 pub fn s3_config_to_section(config: &S3Config) -> S3Section {
     S3Section {
+        alias: None,
         endpoint: config.endpoint.clone(),
         access_key_id: config.access_key_id.clone(),
         secret_access_key: config.secret_access_key.clone(),
@@ -197,6 +201,7 @@ mod tests {
 
         // Full section → config with region optional.
         let full = S3Section {
+            alias: Some("minio-test".into()),
             endpoint: Some("http://127.0.0.1:9000".into()),
             access_key_id: Some("minioadmin".into()),
             secret_access_key: Some("secret".into()),
@@ -206,7 +211,8 @@ mod tests {
         };
         let cfg = s3_section_to_config(&full).unwrap();
         assert_eq!(cfg.endpoint.as_deref(), Some("http://127.0.0.1:9000"));
-        assert_eq!(s3_config_to_section(&cfg), full);
+        // Alias is GUI-only (not part of S3Config), so the round trip drops it.
+        assert_eq!(s3_config_to_section(&cfg), S3Section { alias: None, ..full.clone() });
 
         // Region cleared (None) survives the round trip.
         let no_region = S3Section { region: None, ..full.clone() };

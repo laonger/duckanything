@@ -69,6 +69,7 @@ struct AddDialog {
     use_ssl: bool,
     file_path: Entity<InputState>,
     file_alias: Entity<InputState>,
+    s3_alias: Entity<InputState>,
     endpoint: Entity<InputState>,
     access_key: Entity<InputState>,
     secret_key: Entity<InputState>,
@@ -225,6 +226,7 @@ fn non_empty(value: &str) -> Option<String> {
 
 /// Converts the S3 tab form fields into the persisted `S3Section`.
 fn build_s3_section(
+    alias: &str,
     endpoint: &str,
     access_key_id: &str,
     secret_access_key: &str,
@@ -233,6 +235,7 @@ fn build_s3_section(
     url_style: &str,
 ) -> S3Section {
     S3Section {
+        alias: non_empty(alias),
         endpoint: non_empty(endpoint),
         access_key_id: non_empty(access_key_id),
         secret_access_key: non_empty(secret_access_key),
@@ -278,6 +281,7 @@ impl AppState {
     ) -> Self {
         let file_path = cx.new(|cx| InputState::new(window, cx));
         let file_alias = cx.new(|cx| InputState::new(window, cx));
+        let s3_alias = cx.new(|cx| InputState::new(window, cx));
         let endpoint = cx.new(|cx| InputState::new(window, cx));
         let access_key = cx.new(|cx| InputState::new(window, cx));
         let secret_key = cx.new(|cx| InputState::new(window, cx).masked(true));
@@ -375,6 +379,7 @@ impl AppState {
                 use_ssl: false,
                 file_path,
                 file_alias,
+                s3_alias,
                 endpoint,
                 access_key,
                 secret_key,
@@ -535,7 +540,18 @@ impl AppState {
             .url_style
             .unwrap_or_else(|| "path".to_string());
         self.dialog.use_ssl = section.use_ssl.unwrap_or(false);
+        // The alias lives on the persisted section, not on the engine's
+        // connection config — keep whatever the user saved before.
+        let alias = self
+            .config
+            .s3
+            .as_ref()
+            .and_then(|s| s.alias.clone())
+            .unwrap_or_default();
 
+        self.dialog
+            .s3_alias
+            .update(cx, |state, cx| state.set_value(alias, window, cx));
         self.dialog
             .endpoint
             .update(cx, |state, cx| state.set_value(endpoint, window, cx));
@@ -930,12 +946,14 @@ impl AppState {
     }
 
     fn submit_s3(&mut self, cx: &mut Context<Self>) {
+        let alias = self.dialog.s3_alias.read(cx).value();
         let endpoint = self.dialog.endpoint.read(cx).value();
         let access_key = self.dialog.access_key.read(cx).value();
         let secret_key = self.dialog.secret_key.read(cx).value();
         let region = self.dialog.region.read(cx).value();
         let url_style = self.dialog.url_style.read(cx).value();
         let section = build_s3_section(
+            &alias,
             &endpoint,
             &access_key,
             &secret_key,
@@ -1132,6 +1150,13 @@ impl AppState {
         // mounted files: clicking it opens the MinIO browser at the bucket
         // root, the ✎ button opens the add-source dialog on the S3 tab.
         let s3_config = self.config.s3.as_ref().and_then(s3_section_to_config);
+        let s3_label = self
+            .config
+            .s3
+            .as_ref()
+            .and_then(|s| s.alias.clone())
+            .filter(|a| !a.trim().is_empty())
+            .unwrap_or_else(|| "S3".to_string());
         let s3_row = s3_config.map(|s3| {
             let endpoint = s3.normalized_endpoint().unwrap_or_default();
             div()
@@ -1162,7 +1187,7 @@ impl AppState {
                                 .text_sm()
                                 .text_color(rgb(TEXT))
                                 .truncate()
-                                .child("🪣 S3"),
+                                .child(format!("🪣 {s3_label}")),
                         )
                         .child(
                             div()
@@ -1600,6 +1625,13 @@ impl AppState {
             .flex()
             .flex_col()
             .gap_2()
+            .child(field_label("别名（可选，显示在 Datasets 侧栏）"))
+            .child(
+                Input::new(&self.dialog.s3_alias)
+                    .id("dialog-s3-alias")
+                    .aria_label("别名")
+                    .w_full(),
+            )
             .child(field_label("Endpoint"))
             .child(
                 Input::new(&self.dialog.endpoint)
@@ -2094,6 +2126,7 @@ mod tests {
     #[test]
     fn s3_form_builds_section_and_clears_empty_fields() {
         let section = build_s3_section(
+            " MinIO 测试 ",
             " http://127.0.0.1:9000 ",
             " minioadmin ",
             "secret",
@@ -2101,6 +2134,7 @@ mod tests {
             false,
             "path",
         );
+        assert_eq!(section.alias.as_deref(), Some("MinIO 测试"));
         assert_eq!(section.endpoint.as_deref(), Some("http://127.0.0.1:9000"));
         assert_eq!(section.access_key_id.as_deref(), Some("minioadmin"));
         assert_eq!(section.secret_access_key.as_deref(), Some("secret"));
@@ -2116,7 +2150,8 @@ mod tests {
 
     #[test]
     fn empty_s3_form_clears_remote_config() {
-        let section = build_s3_section("", "", "", "", false, "path");
+        let section = build_s3_section("", "", "", "", "", false, "path");
+        assert_eq!(section.alias, None);
         assert_eq!(s3_section_to_config(&section), None);
     }
 

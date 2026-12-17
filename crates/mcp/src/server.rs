@@ -6,9 +6,9 @@ use async_trait::async_trait;
 
 use rust_mcp_sdk::mcp_server::{McpServerOptions, ServerHandler, ServerRuntime, server_runtime};
 use rust_mcp_sdk::schema::{
-    CallToolRequestParams, Implementation, ListToolsResult, ListToolsResultCacheScope,
-    PaginatedRequestParams, RpcError, ServerCapabilities, ServerCapabilitiesTools, ServerResult,
-    schema_utils::CallToolError,
+    CallToolRequestParams, CustomRequest, GenericResult, Implementation, ListToolsResult,
+    ListToolsResultCacheScope, PaginatedRequestParams, RpcError, ServerCapabilities,
+    ServerCapabilitiesTools, ServerResult, schema_utils::CallToolError,
 };
 use rust_mcp_sdk::{
     McpServer, RequestContext, ServerDetails, StdioTransport, ToMcpServerHandler, TransportOptions,
@@ -63,6 +63,68 @@ impl ServerHandler for DuckServerHandler {
             DuckTools::ExportDataTool(t) => t.call_tool(&self.engine).await,
         };
         Ok(ServerResult::CallToolResult(result))
+    }
+
+    /// Fallback for methods that don't exist in the 2026-07-28 schema (they
+    /// deserialize as `CustomRequest`). The important case is a legacy
+    /// client's `initialize`: the 2026 protocol replaced it with
+    /// `server/discover`, so without this handler the SDK answers -32601 and
+    /// the client never completes its handshake. We answer with a
+    /// legacy-shaped InitializeResult echoing the client's requested
+    /// protocol version; the injected `params._meta` (see
+    /// `http_compat::MethodHeaderInjector`) gets the request past the
+    /// SEP-2575 gate first. Everything else falls through to
+    /// method-not-found.
+    async fn handle_custom_request(
+        &self,
+        request: CustomRequest,
+        _context: &RequestContext,
+        _runtime: Arc<dyn McpServer>,
+    ) -> Result<GenericResult, RpcError> {
+        match request.method.as_str() {
+            "initialize" => Ok(legacy_initialize_result(&request)),
+            "ping" => Ok(GenericResult {
+                meta: None,
+                result_type: "complete".to_string(),
+                extra: None,
+            }),
+            method => Err(RpcError::method_not_found()
+                .with_message(format!("No handler is implemented for '{method}'."))),
+        }
+    }
+}
+
+/// Build a legacy (pre-2026) `initialize` result: protocol version echoed
+/// from the client's request, tools-only capabilities and our server info.
+/// Serialized via `GenericResult`'s flattened `extra` map, so the JSON-RPC
+/// response body is exactly the legacy shape (`protocolVersion`,
+/// `capabilities`, `serverInfo`, `instructions`) plus a harmless
+/// `resultType: "complete"` marker.
+fn legacy_initialize_result(request: &CustomRequest) -> GenericResult {
+    let requested_version = request
+        .params
+        .as_ref()
+        .and_then(|p| p.get("protocolVersion"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("2025-06-18")
+        .to_string();
+    let extra: serde_json::Map<String, serde_json::Value> = serde_json::json!({
+        "protocolVersion": requested_version,
+        "capabilities": { "tools": { "listChanged": false } },
+        "serverInfo": {
+            "name": "duckanything",
+            "version": env!("CARGO_PKG_VERSION"),
+            "title": "DuckAnything",
+        },
+        "instructions": "Mount local CSV/JSON/Parquet files as DuckDB views, then run read-only SQL.",
+    })
+    .as_object()
+    .expect("literal json object")
+    .clone();
+    GenericResult {
+        meta: None,
+        result_type: "complete".to_string(),
+        extra: Some(extra),
     }
 }
 

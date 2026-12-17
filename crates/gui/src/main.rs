@@ -73,6 +73,9 @@ struct AddDialog {
     file_path: Entity<InputState>,
     file_alias: Entity<InputState>,
     s3_alias: Entity<InputState>,
+    /// S3 tab: optional object path (`s3://bucket/key`); when filled, saving
+    /// also mounts (or replaces, while editing) that file as a data source.
+    s3_path: Entity<InputState>,
     endpoint: Entity<InputState>,
     access_key: Entity<InputState>,
     secret_key: Entity<InputState>,
@@ -356,6 +359,14 @@ impl AppState {
         let file_path = cx.new(|cx| InputState::new(window, cx));
         let file_alias = cx.new(|cx| InputState::new(window, cx));
         let s3_alias = cx.new(|cx| InputState::new(window, cx));
+        let s3_path = cx.new(|cx| InputState::new(window, cx));
+        s3_path.update(cx, |state, cx| {
+            state.set_placeholder(
+                "可选：s3://bucket/key 文件路径，填写则挂载该文件",
+                window,
+                cx,
+            )
+        });
         let endpoint = cx.new(|cx| InputState::new(window, cx));
         let access_key = cx.new(|cx| InputState::new(window, cx));
         let secret_key = cx.new(|cx| InputState::new(window, cx).masked(true));
@@ -495,6 +506,7 @@ impl AppState {
                 file_path,
                 file_alias,
                 s3_alias,
+                s3_path,
                 endpoint,
                 access_key,
                 secret_key,
@@ -658,13 +670,24 @@ impl AppState {
             .unwrap_or_else(|| "path".to_string());
         self.dialog.use_ssl = section.use_ssl.unwrap_or(false);
         // The alias lives on the persisted section, not on the engine's
-        // connection config — keep whatever the user saved before.
-        let alias = self
-            .config
-            .s3
-            .as_ref()
-            .and_then(|s| s.alias.clone())
-            .unwrap_or_default();
+        // connection config — keep whatever the user saved before. While
+        // editing an S3 *file source* the field renames the file source, so
+        // prefill it with the mount record's alias instead.
+        let alias = if self.editing_s3_file() {
+            let editing = self.dialog.editing_path.clone().unwrap_or_default();
+            self.config
+                .mounts
+                .iter()
+                .find(|r| r.path == editing)
+                .and_then(|r| r.alias.clone())
+                .unwrap_or_default()
+        } else {
+            self.config
+                .s3
+                .as_ref()
+                .and_then(|s| s.alias.clone())
+                .unwrap_or_default()
+        };
 
         self.dialog
             .s3_alias
@@ -684,6 +707,17 @@ impl AppState {
         self.dialog
             .url_style
             .update(cx, |state, cx| state.set_value(url_style, window, cx));
+        // The optional object path: while editing an S3 file source it is the
+        // path being edited, otherwise it starts empty.
+        let s3_path = self
+            .dialog
+            .editing_path
+            .clone()
+            .filter(|p| is_s3_path(p))
+            .unwrap_or_default();
+        self.dialog
+            .s3_path
+            .update(cx, |state, cx| state.set_value(s3_path, window, cx));
     }
 
     fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
@@ -784,7 +818,9 @@ impl AppState {
         cx: &mut Context<Self>,
     ) {
         self.dialog.open = true;
-        self.dialog.tab = 0;
+        // S3 file sources (`s3://…`) edit on the S3 tab, which carries the
+        // object path field; everything else stays on the file tab.
+        self.dialog.tab = if is_s3_path(&path) { 1 } else { 0 };
         self.dialog.editing_path = Some(path.clone());
         self.dialog.error = None;
         self.dialog
@@ -962,7 +998,7 @@ impl AppState {
         cx.notify();
     }
 
-    fn submit_file(&mut self, cx: &mut Context<Self>) {
+    fn submit_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let path = self.dialog.file_path.read(cx).value().trim().to_string();
         let alias_text = self.dialog.file_alias.read(cx).value().trim().to_string();
         let alias = if alias_text.is_empty() {
@@ -977,9 +1013,13 @@ impl AppState {
                 cx.notify();
             }
             Ok(kind) if kind.tab() == 1 => {
-                // `s3://` paths belong to the S3 tab; switch instead of erroring.
+                // `s3://` paths belong to the S3 tab; carry the path over and
+                // switch instead of erroring.
                 self.dialog.tab = 1;
                 self.dialog.error = None;
+                self.dialog
+                    .s3_path
+                    .update(cx, |state, cx| state.set_value(path, window, cx));
                 cx.notify();
             }
             Ok(_) => {
@@ -1049,6 +1089,16 @@ impl AppState {
         cx.notify();
     }
 
+    /// Whether the dialog is editing an S3 file source (`s3://` path) — in
+    /// that mode the S3 tab's 别名 field renames the file source, not the
+    /// S3 connection.
+    fn editing_s3_file(&self) -> bool {
+        self.dialog
+            .editing_path
+            .as_deref()
+            .is_some_and(|p| is_s3_path(p))
+    }
+
     fn submit_s3(&mut self, cx: &mut Context<Self>) {
         let alias = self.dialog.s3_alias.read(cx).value();
         let endpoint = self.dialog.endpoint.read(cx).value();
@@ -1056,7 +1106,7 @@ impl AppState {
         let secret_key = self.dialog.secret_key.read(cx).value();
         let region = self.dialog.region.read(cx).value();
         let url_style = self.dialog.url_style.read(cx).value();
-        let section = build_s3_section(
+        let mut section = build_s3_section(
             &alias,
             &endpoint,
             &access_key,
@@ -1065,6 +1115,12 @@ impl AppState {
             self.dialog.use_ssl,
             &url_style,
         );
+        // While editing an S3 *file source* the 别名 field renames the file
+        // source (see submit_s3_path), not the S3 connection — keep the
+        // saved connection alias untouched.
+        if self.editing_s3_file() {
+            section.alias = self.config.s3.as_ref().and_then(|s| s.alias.clone());
+        }
 
         let next_s3 = s3_section_to_config(&section);
         if !needs_rebuild(self.engine.s3_config(), next_s3.as_ref()) {
@@ -1073,20 +1129,93 @@ impl AppState {
             self.config.s3 = next_s3.map(|_| section.clone());
             if let Err(e) = self.config.save_to(&self.base) {
                 self.dialog.error = Some(SourceError::from(e).to_string());
-            } else {
-                self.dialog.open = false;
-                self.dialog.error = None;
-                self.notice = None;
+                cx.notify();
+                return;
             }
+        } else {
+            match apply_s3_change(&Config::default(), &self.base, &mut self.config, &section) {
+                Ok((engine, outcomes)) => {
+                    self.engine = Arc::new(engine);
+                    self.outcomes = outcomes;
+                    self.reset_browser();
+                }
+                Err(e) => {
+                    self.dialog.error = Some(e.to_string());
+                    cx.notify();
+                    return;
+                }
+            }
+        }
+
+        // Connection settings are saved; now mount (or replace) the optional
+        // object path typed in the 路径 field.
+        self.submit_s3_path(cx);
+    }
+
+    /// Mounts the file whose path was typed in the S3 tab's 路径 field, or —
+    /// while editing an S3 file source — replaces the old path with it. With
+    /// an empty field this is a connection-only save (dialog just closes).
+    fn submit_s3_path(&mut self, cx: &mut Context<Self>) {
+        let raw = self.dialog.s3_path.read(cx).value().trim().to_string();
+        if raw.is_empty() {
+            self.dialog.open = false;
+            self.dialog.error = None;
+            self.notice = None;
             cx.notify();
             return;
         }
-
-        match apply_s3_change(&Config::default(), &self.base, &mut self.config, &section) {
-            Ok((engine, outcomes)) => {
-                self.engine = Arc::new(engine);
-                self.outcomes = outcomes;
-                self.reset_browser();
+        // Accept a bare `bucket/key` by prefixing the scheme.
+        let path = if is_s3_path(&raw) {
+            raw
+        } else {
+            format!("s3://{raw}")
+        };
+        let editing = self
+            .dialog
+            .editing_path
+            .clone()
+            .filter(|p| is_s3_path(p));
+        // While editing an S3 file source the 别名 field renames the file
+        // source; when adding, the field belongs to the S3 connection.
+        let file_alias = editing.as_ref().map(|_| {
+            let text = self.dialog.s3_alias.read(cx).value().trim().to_string();
+            (!text.is_empty()).then_some(text)
+        });
+        let result = match &editing {
+            Some(old_path) => edit_mount(
+                &self.engine,
+                &self.base,
+                &mut self.config,
+                old_path,
+                &path,
+                file_alias.as_ref().and_then(|a| a.as_deref()),
+            ),
+            None => add_mount(&self.engine, &self.base, &mut self.config, &path, None),
+        };
+        match result {
+            Ok(info) => {
+                let outcome = RestoreOutcome {
+                    record: MountRecord {
+                        path: path.clone(),
+                        alias: None,
+                    },
+                    mounted: Some(info),
+                    error: None,
+                };
+                match editing {
+                    Some(old_path) => {
+                        if let Some(slot) = self
+                            .outcomes
+                            .iter_mut()
+                            .find(|o| o.record.path == old_path)
+                        {
+                            *slot = outcome;
+                        } else {
+                            self.outcomes.push(outcome);
+                        }
+                    }
+                    None => self.outcomes.push(outcome),
+                }
                 self.dialog.open = false;
                 self.dialog.error = None;
                 self.notice = None;
@@ -1897,11 +2026,22 @@ impl AppState {
             .flex()
             .flex_col()
             .gap_2()
-            .child(field_label("别名（可选，显示在 Datasets 侧栏）"))
+            .child(field_label(if self.editing_s3_file() {
+                "数据源别名（可选，显示在 Datasets 侧栏）"
+            } else {
+                "别名（可选，显示在 Datasets 侧栏）"
+            }))
             .child(
                 Input::new(&self.dialog.s3_alias)
                     .id("dialog-s3-alias")
                     .aria_label("别名")
+                    .w_full(),
+            )
+            .child(field_label("路径（可选，填写则同时挂载该文件）"))
+            .child(
+                Input::new(&self.dialog.s3_path)
+                    .id("dialog-s3-path")
+                    .aria_label("S3 文件路径")
                     .w_full(),
             )
             .child(field_label("Endpoint"))
@@ -2217,6 +2357,7 @@ impl AppState {
         let submit_label = match (tab, editing) {
             (0, true) => "保存",
             (0, false) => "添加",
+            (1, true) => "保存",
             _ => "连接",
         };
 
@@ -2238,7 +2379,7 @@ impl AppState {
             .id("add-source-dialog")
             .occlude()
             .w(px(460.0))
-            .max_h(px(560.0))
+            .max_h(px(720.0))
             .flex()
             .flex_col()
             .gap_2()
@@ -2269,7 +2410,17 @@ impl AppState {
                     .child(self.tab_button(0, "文件", cx))
                     .child(self.tab_button(1, "S3", cx)),
             )
-            .child(content)
+            .child(
+                div()
+                    .id("dialog-content")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(content),
+            )
             .child(error_row)
             .child(
                 div()
@@ -2286,9 +2437,9 @@ impl AppState {
                         Button::new("dialog-submit")
                             .label(submit_label)
                             .primary()
-                            .on_click(cx.listener(|this, _, _, cx| {
+                            .on_click(cx.listener(|this, _, window, cx| {
                                 if this.dialog.tab == 0 {
-                                    this.submit_file(cx);
+                                    this.submit_file(window, cx);
                                 } else {
                                     this.submit_s3(cx);
                                 }
@@ -2350,6 +2501,12 @@ fn main() {
         .run(|cx| {
             gpui_kit::init(cx);
             gpui_kit::component::Theme::change(gpui_kit::component::ThemeMode::Dark, None, cx);
+            // Dark default paints input fields at 30% of the `input` token
+            // over the window background, which nearly matches it — lighten
+            // the token so inputs read as distinct fields.
+            gpui_kit::component::Theme::update(cx, |theme| {
+                theme.input = rgb(0x4a4d55).into();
+            });
 
             let base = config_base();
             let (config, load_error) = match DataSourcesConfig::load_from(&base) {

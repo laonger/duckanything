@@ -170,6 +170,41 @@ pub struct Engine {
     s3: S3Config,
 }
 
+/// Splits an `s3://bucket/rest` glob pattern into `(bucket, prefix, tail)`.
+///
+/// `prefix` is the S3 ListObjectsV2 prefix to request; `tail` is the glob
+/// segment after the last `/` (empty when the pattern points at a "directory",
+/// i.e. ends with `/` or has no path part at all).
+fn split_s3_pattern(pattern: &str) -> Result<(String, String, String), DuckAnythingError> {
+    let lower = pattern.to_ascii_lowercase();
+    if !lower.starts_with("s3://") {
+        return Err(DuckAnythingError::PathValidation(format!(
+            "'{pattern}' is not an s3:// pattern"
+        )));
+    }
+    let after = &pattern["s3://".len()..];
+    let (bucket, rest) = match after.find('/') {
+        Some(i) => (&after[..i], &after[i + 1..]),
+        None => (after, ""),
+    };
+    if bucket.is_empty() {
+        return Err(DuckAnythingError::PathValidation(format!(
+            "invalid S3 pattern '{pattern}': missing bucket name"
+        )));
+    }
+    if rest.is_empty() || rest.ends_with('/') {
+        return Ok((bucket.to_string(), rest.to_string(), String::new()));
+    }
+    match rest.rfind('/') {
+        Some(i) => Ok((
+            bucket.to_string(),
+            rest[..=i].to_string(),
+            rest[i + 1..].to_string(),
+        )),
+        None => Ok((bucket.to_string(), String::new(), rest.to_string())),
+    }
+}
+
 impl Engine {
     /// Opens an in-memory DuckDB connection with the given configuration.
     pub fn new(config: &Config) -> Result<Self, DuckAnythingError> {
@@ -791,6 +826,9 @@ impl Engine {
                  s3:// and http(s):// patterns only"
             )));
         }
+        if pattern.starts_with("s3://") && self.s3.is_configured() {
+            return self.list_s3_remote_files(pattern, limit);
+        }
         self.ensure_remote_ready()?;
         let glob_pattern = if pattern.ends_with('/') {
             format!("{pattern}*")
@@ -811,6 +849,59 @@ impl Engine {
                 _ => None,
             })
             .collect())
+    }
+
+    /// Lists `s3://` objects via a single SigV4 ListObjectsV2 request against
+    /// the configured endpoint (see `crate::s3::list_objects`).
+    ///
+    /// "Directory" patterns (`s3://bucket/`, `s3://bucket/data/`) return the
+    /// immediate common prefixes (with trailing `/`) followed by the keys.
+    /// Glob patterns (`s3://bucket/data/*.parquet`) list one page under the
+    /// directory prefix and filter keys with `*` / `?` matching.
+    fn list_s3_remote_files(
+        &self,
+        pattern: &str,
+        limit: usize,
+    ) -> Result<Vec<String>, DuckAnythingError> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let (bucket, prefix, tail) = split_s3_pattern(pattern)?;
+        if tail.is_empty() {
+            let listing = crate::s3::list_objects(
+                &self.s3,
+                &bucket,
+                &prefix,
+                "/",
+                limit.min(1000) as u32,
+                self.timeout_secs,
+            )?;
+            let mut out: Vec<String> = listing
+                .prefixes
+                .iter()
+                .map(|p| format!("s3://{bucket}/{p}"))
+                .collect();
+            out.extend(listing.keys.iter().map(|k| format!("s3://{bucket}/{k}")));
+            out.truncate(limit);
+            return Ok(out);
+        }
+        let listing = crate::s3::list_objects(
+            &self.s3,
+            &bucket,
+            &prefix,
+            "",
+            1000,
+            self.timeout_secs,
+        )?;
+        let full_pattern = format!("{prefix}{tail}");
+        let keys = listing
+            .keys
+            .into_iter()
+            .filter(|key| crate::s3::glob_match(&full_pattern, key))
+            .take(limit)
+            .map(|key| format!("s3://{bucket}/{key}"))
+            .collect();
+        Ok(keys)
     }
 
     /// Lists all buckets on the configured S3/MinIO endpoint via the S3
@@ -3136,6 +3227,37 @@ mod tests {
             .unwrap_err();
         assert!(matches!(err, DuckAnythingError::PathValidation(_)), "{err:?}");
         assert!(err.to_string().contains("local"), "{err}");
+    }
+
+    #[test]
+    fn split_s3_pattern_buckets_and_prefixes() {
+        let split = |p: &str| split_s3_pattern(p).unwrap();
+        assert_eq!(
+            split("s3://b/"),
+            ("b".into(), "".into(), "".into())
+        );
+        assert_eq!(split("s3://b"), ("b".into(), "".into(), "".into()));
+        assert_eq!(
+            split("s3://b/data/"),
+            ("b".into(), "data/".into(), "".into())
+        );
+        assert_eq!(
+            split("s3://b/data/*.parquet"),
+            ("b".into(), "data/".into(), "*.parquet".into())
+        );
+        assert_eq!(
+            split("s3://b/x/y"),
+            ("b".into(), "x/".into(), "y".into())
+        );
+        assert_eq!(
+            split("s3://b/x.parquet"),
+            ("b".into(), "".into(), "x.parquet".into())
+        );
+        assert!(matches!(
+            split_s3_pattern("s3://"),
+            Err(DuckAnythingError::PathValidation(_))
+        ));
+        assert!(split_s3_pattern("https://example.com/a").is_err());
     }
 
     #[test]

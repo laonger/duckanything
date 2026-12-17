@@ -311,6 +311,235 @@ pub fn parse_bucket_names(xml: &str) -> Vec<String> {
     names
 }
 
+/// Result of one S3 ListObjectsV2 page: object keys and (with a delimiter)
+/// the common prefixes returned instead of keys.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct S3ObjectListing {
+    pub keys: Vec<String>,
+    pub prefixes: Vec<String>,
+}
+
+/// Percent-encodes a string for a SigV4 canonical query string / URL query
+/// (RFC 3986 unreserved characters kept, everything else `%XX` uppercase).
+fn uri_encode(input: &str) -> String {
+    use std::fmt::Write;
+    let mut out = String::with_capacity(input.len());
+    for b in input.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char);
+            }
+            _ => {
+                let _ = write!(out, "%{b:02X}");
+            }
+        }
+    }
+    out
+}
+
+/// Decodes the five XML predefined entities (`&amp; &lt; &gt; &quot; &apos;`)
+/// in `input`. Unknown entities are left untouched; decoding is single-pass so
+/// `&amp;lt;` becomes `&lt;`, not `<`.
+pub fn decode_xml_entities(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(pos) = rest.find('&') {
+        out.push_str(&rest[..pos]);
+        let after = &rest[pos..];
+        match after.find(';') {
+            Some(semi) if (1..=10).contains(&semi) => {
+                let entity = &after[1..semi];
+                match entity {
+                    "amp" => out.push('&'),
+                    "lt" => out.push('<'),
+                    "gt" => out.push('>'),
+                    "quot" => out.push('"'),
+                    "apos" => out.push('\''),
+                    _ => out.push_str(&after[..=semi]),
+                }
+                rest = &after[semi + 1..];
+            }
+            _ => {
+                out.push('&');
+                rest = &after[1..];
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Extracts the raw text of the first `<tag>...</tag>` inside `block`.
+fn extract_tag(block: &str, tag: &str) -> Option<String> {
+    let open = format!("<{tag}>");
+    let close = format!("</{tag}>");
+    let start = block.find(&open)? + open.len();
+    let after = &block[start..];
+    let end = after.find(&close)?;
+    Some(after[..end].to_string())
+}
+
+/// Parses a ListObjectsV2 XML response by plain string scanning (no XML
+/// parser dependency). Keys come from `<Contents>` blocks, prefixes from
+/// `<CommonPrefixes>` blocks (so the `<Prefix>` request echo and the
+/// delimiter-truncated `<Prefix>` text elsewhere are ignored). XML entities
+/// in the values are decoded.
+pub fn parse_list_objects(xml: &str) -> S3ObjectListing {
+    let mut keys = Vec::new();
+    let mut rest = xml;
+    while let Some(start) = rest.find("<Contents>") {
+        let after = &rest[start + "<Contents>".len()..];
+        let Some(end) = after.find("</Contents>") else {
+            break;
+        };
+        let block = &after[..end];
+        if let Some(key) = extract_tag(block, "Key") {
+            keys.push(decode_xml_entities(&key));
+        }
+        rest = &after[end + "</Contents>".len()..];
+    }
+
+    let mut prefixes = Vec::new();
+    let mut scan = xml;
+    while let Some(start) = scan.find("<CommonPrefixes>") {
+        let after = &scan[start + "<CommonPrefixes>".len()..];
+        let Some(end) = after.find("</CommonPrefixes>") else {
+            break;
+        };
+        let block = &after[..end];
+        if let Some(prefix) = extract_tag(block, "Prefix") {
+            prefixes.push(decode_xml_entities(&prefix));
+        }
+        scan = &after[end + "</CommonPrefixes>".len()..];
+    }
+
+    S3ObjectListing { keys, prefixes }
+}
+
+/// Matches `text` against a glob `pattern` supporting `*` (any sequence,
+/// including `/`) and `?` (any single character). All other characters match
+/// literally.
+pub fn glob_match(pattern: &str, text: &str) -> bool {
+    let p: Vec<char> = pattern.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let mut star_pi: Option<usize> = None;
+    let mut star_ti = 0usize;
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star_pi = Some(pi);
+            star_ti = ti;
+            pi += 1;
+        } else if let Some(sp) = star_pi {
+            star_ti += 1;
+            ti = star_ti;
+            pi = sp + 1;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+/// Lists objects in `bucket` under `prefix` via one S3 ListObjectsV2 request
+/// (`GET /{bucket}?list-type=2...`, SigV4 signed, path-style).
+///
+/// Returns at most `max_keys` entries (clamped to S3's 1..=1000). When
+/// `delimiter` is non-empty (typically `/`), keys that contain the delimiter
+/// after `prefix` are collapsed into `prefixes` instead of `keys`. Single
+/// page only — no continuation-token pagination.
+pub fn list_objects(
+    config: &S3Config,
+    bucket: &str,
+    prefix: &str,
+    delimiter: &str,
+    max_keys: u32,
+    timeout_secs: u64,
+) -> Result<S3ObjectListing, DuckAnythingError> {
+    let bucket = bucket.trim_matches('/');
+    if bucket.is_empty() {
+        return Err(DuckAnythingError::PathValidation(
+            "S3 bucket name is empty".to_string(),
+        ));
+    }
+    let (host, scheme) = endpoint_host_and_scheme(config)?;
+    let region = config.region_or_default();
+    let access_key = config.access_key_id.as_deref().unwrap_or("");
+    let secret_key = config.secret_access_key.as_deref().unwrap_or("");
+    let (amz_date, _) = utc_timestamps(SystemTime::now());
+
+    let max_keys = max_keys.clamp(1, 1000);
+    let mut params: Vec<(&str, String)> = vec![
+        ("list-type", "2".to_string()),
+        ("max-keys", max_keys.to_string()),
+    ];
+    if !delimiter.is_empty() {
+        params.push(("delimiter", delimiter.to_string()));
+    }
+    if !prefix.is_empty() {
+        params.push(("prefix", prefix.to_string()));
+    }
+    params.sort_by(|a, b| a.0.cmp(b.0));
+    let canonical_query = params
+        .iter()
+        .map(|(k, v)| format!("{}={}", uri_encode(k), uri_encode(v)))
+        .collect::<Vec<_>>()
+        .join("&");
+    let canonical_uri = format!("/{}", uri_encode(bucket));
+
+    let canonical_headers = format!(
+        "host:{host}\nx-amz-content-sha256:{EMPTY_PAYLOAD_SHA256}\nx-amz-date:{amz_date}\n"
+    );
+    let signed_headers = "host;x-amz-content-sha256;x-amz-date";
+    let authorization = sign_request(
+        "GET",
+        &canonical_uri,
+        &canonical_query,
+        &canonical_headers,
+        signed_headers,
+        EMPTY_PAYLOAD_SHA256,
+        region,
+        "s3",
+        access_key,
+        secret_key,
+        &amz_date,
+    );
+    let url = format!("{scheme}://{host}{canonical_uri}?{canonical_query}");
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs(timeout_secs.max(1))))
+        .http_status_as_error(false)
+        .build()
+        .into();
+    let mut response = agent
+        .get(&url)
+        .header("Authorization", &authorization)
+        .header("x-amz-content-sha256", EMPTY_PAYLOAD_SHA256)
+        .header("x-amz-date", &amz_date)
+        .call()
+        .map_err(|e| {
+            DuckAnythingError::PathValidation(format!("list objects request to {url} failed: {e}"))
+        })?;
+    let status = response.status().as_u16();
+    let body = response.body_mut().read_to_string().map_err(|e| {
+        DuckAnythingError::PathValidation(format!(
+            "list objects response from {url} could not be read: {e}"
+        ))
+    })?;
+    if !(200..300).contains(&status) {
+        let snippet: String = body.trim().chars().take(300).collect();
+        return Err(DuckAnythingError::PathValidation(format!(
+            "list objects failed with HTTP {status}: {snippet}"
+        )));
+    }
+    Ok(parse_list_objects(&body))
+}
+
 /// Resolves the endpoint into `(host[:port], scheme)`. An explicit scheme in
 /// the endpoint (`http://` / `https://`) wins; otherwise `use_ssl` selects it.
 fn endpoint_host_and_scheme(config: &S3Config) -> Result<(String, String), DuckAnythingError> {
@@ -627,6 +856,117 @@ mod tests {
         assert_eq!(
             endpoint_host_and_scheme(&cfg).unwrap(),
             ("minio.local:9000".to_string(), "http".to_string())
+        );
+    }
+
+    /// Live check against a real S3/MinIO endpoint. Requires
+    /// `DUCKANYTHING_S3_*` variables (endpoint, keys, region, …).
+    #[test]
+    #[ignore]
+    fn list_buckets_live() {
+        let config = S3Config::from_env().unwrap();
+        let buckets = list_buckets(&config, 15).unwrap();
+        println!("buckets: {buckets:?}");
+        assert!(!buckets.is_empty());
+    }
+
+    #[test]
+    fn parse_list_objects_extracts_keys_prefixes_and_entities() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
+  <Name>parseable</Name>
+  <Prefix>data/</Prefix>
+  <Delimiter>/</Delimiter>
+  <MaxKeys>2</MaxKeys>
+  <IsTruncated>true</IsTruncated>
+  <Contents>
+    <Key>data/a&amp;b.csv</Key>
+    <LastModified>2024-01-01T00:00:00.000Z</LastModified>
+    <Size>10</Size>
+  </Contents>
+  <Contents>
+    <Key>data/&lt;x&gt; &quot;q&quot; &apos;s&apos;.parquet</Key>
+    <LastModified>2024-01-02T00:00:00.000Z</LastModified>
+  </Contents>
+  <CommonPrefixes><Prefix>data/sub&amp;dir/</Prefix></CommonPrefixes>
+  <CommonPrefixes><Prefix>data/other/</Prefix></CommonPrefixes>
+</ListBucketResult>"#;
+        let listing = parse_list_objects(xml);
+        assert_eq!(
+            listing.keys,
+            vec![
+                "data/a&b.csv".to_string(),
+                "data/<x> \"q\" 's'.parquet".to_string(),
+            ]
+        );
+        assert_eq!(
+            listing.prefixes,
+            vec!["data/sub&dir/".to_string(), "data/other/".to_string()]
+        );
+    }
+
+    #[test]
+    fn parse_list_objects_handles_empty_and_no_common_prefixes() {
+        let xml = r#"<ListBucketResult>
+  <Prefix>data/</Prefix>
+  <IsTruncated>false</IsTruncated>
+  <Contents><Key>data/only.csv</Key></Contents>
+</ListBucketResult>"#;
+        let listing = parse_list_objects(xml);
+        assert_eq!(listing.keys, vec!["data/only.csv".to_string()]);
+        assert!(listing.prefixes.is_empty());
+
+        assert_eq!(parse_list_objects(""), S3ObjectListing::default());
+    }
+
+    #[test]
+    fn decode_xml_entities_is_single_pass() {
+        assert_eq!(decode_xml_entities("a&amp;b"), "a&b");
+        assert_eq!(decode_xml_entities("&lt;&gt;&quot;&apos;"), "<>\"'");
+        assert_eq!(decode_xml_entities("&amp;lt;"), "&lt;");
+        assert_eq!(decode_xml_entities("plain & text"), "plain & text");
+        assert_eq!(decode_xml_entities("&unknown;"), "&unknown;");
+    }
+
+    #[test]
+    fn glob_match_supports_star_and_question() {
+        assert!(glob_match("*.parquet", "data/a.parquet"));
+        assert!(glob_match("data/*.parquet", "data/a.parquet"));
+        assert!(glob_match("data/*.parquet", "data/sub/a.parquet"));
+        assert!(!glob_match("*.parquet", "data/a.csv"));
+        assert!(!glob_match("data/*.parquet", "other/a.parquet"));
+
+        assert!(glob_match("file?.csv", "file1.csv"));
+        assert!(!glob_match("file?.csv", "file10.csv"));
+
+        assert!(glob_match("exact.txt", "exact.txt"));
+        assert!(!glob_match("exact.txt", "exact.txt2"));
+
+        assert!(glob_match("*", ""));
+        assert!(glob_match("*", "anything/at/all"));
+        assert!(glob_match("a*b*c", "axxbyyc"));
+        assert!(!glob_match("a*b*c", "axxbyy"));
+    }
+
+    /// Live check of ListObjectsV2 against a real S3/MinIO endpoint. Requires
+    /// `DUCKANYTHING_S3_*` variables plus `DUCKANYTHING_TEST_S3_BUCKET`.
+    #[test]
+    #[ignore]
+    fn list_objects_live_minio_e2e() {
+        let bucket = match std::env::var("DUCKANYTHING_TEST_S3_BUCKET") {
+            Ok(b) if !b.trim().is_empty() => b,
+            _ => return, // not configured — skip silently
+        };
+        let config = S3Config::from_env().unwrap();
+        let listing = list_objects(&config, &bucket, "", "/", 10, 15).unwrap();
+        println!(
+            "list_objects({bucket}) → {} keys, {} prefixes",
+            listing.keys.len(),
+            listing.prefixes.len()
+        );
+        assert!(
+            !listing.keys.is_empty() || !listing.prefixes.is_empty(),
+            "expected at least one entry under s3://{bucket}/"
         );
     }
 }

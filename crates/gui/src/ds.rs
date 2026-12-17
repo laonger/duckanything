@@ -221,6 +221,27 @@ mod tests {
         assert_eq!(s3_config_to_section(&cfg).region, None);
     }
 
+    /// `[s3]` alias persists through TOML; old files without the key still load.
+    #[test]
+    fn s3_alias_toml_round_trip() {
+        let (_dir, base) = base();
+        let cfg = DataSourcesConfig {
+            s3: Some(S3Section {
+                alias: Some("MinIO 测试".into()),
+                endpoint: Some("http://127.0.0.1:9000".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        cfg.save_to(&base).unwrap();
+        assert_eq!(DataSourcesConfig::load_from(&base).unwrap(), cfg);
+
+        fs::create_dir_all(&base).unwrap();
+        fs::write(config_path(&base), "[s3]\nendpoint = \"http://127.0.0.1:9000\"\n").unwrap();
+        let loaded = DataSourcesConfig::load_from(&base).unwrap();
+        assert_eq!(loaded.s3.unwrap().alias, None);
+    }
+
     /// Missing file loads as default; malformed file is an error.
     #[test]
     fn load_missing_ok_malformed_errors() {

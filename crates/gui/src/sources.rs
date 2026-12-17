@@ -365,7 +365,8 @@ mod tests {
             engine2.list_views().iter().map(|m| m.view_name.as_str()).collect::<Vec<_>>(),
             vec!["sales"]
         );
-        assert_eq!(DataSourcesConfig::load_from(&base).unwrap().s3.is_some(), true);
+        let persisted_s3 = DataSourcesConfig::load_from(&base).unwrap().s3.unwrap();
+        assert_eq!(persisted_s3.alias.as_deref(), Some("测试 MinIO"));
 
         // Clearing the endpoint rebuilds a local-only engine.
         let (engine3, _) = apply_s3_change(

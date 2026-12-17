@@ -21,8 +21,8 @@ use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::table::{Column, DataTable, TableDelegate, TableState};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, App, AppContext, ClipboardItem, ClickEvent, Entity, Subscription, Window,
-    WindowOptions, div, px, rgb, rgba,
+    AnyElement, App, AppContext, ClipboardItem, ClickEvent, Entity, PathPromptOptions,
+    Subscription, Window, WindowOptions, div, px, rgb, rgba,
 };
 
 use crate::browser::{
@@ -243,6 +243,25 @@ fn field_label(text: &'static str) -> impl IntoElement {
     div().text_xs().text_color(rgb(TEXT_MUTED)).child(text)
 }
 
+/// Whether a path typed or picked belongs to the S3 tab.
+fn is_s3_path(value: &str) -> bool {
+    value.trim_start().to_ascii_lowercase().starts_with("s3://")
+}
+
+/// Result of applying the native file picker selection to the dialog form.
+struct BrowsedPath {
+    text: String,
+    tab: usize,
+}
+
+/// Converts the picker's selected paths into the dialog's path field value and
+/// target tab (first path wins; `s3://` switches to the S3 tab, same as typing).
+fn browsed_path_from_selection(paths: &[PathBuf]) -> Option<BrowsedPath> {
+    let text = paths.first()?.to_string_lossy().into_owned();
+    let tab = usize::from(is_s3_path(&text));
+    Some(BrowsedPath { text, tab })
+}
+
 impl AppState {
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -291,8 +310,7 @@ impl AppState {
         let subscription = cx.subscribe(&file_path, |this: &mut AppState, input, event, cx| {
             if matches!(event, InputEvent::Change) {
                 let value = input.read(cx).value();
-                let lower = value.trim_start().to_ascii_lowercase();
-                if lower.starts_with("s3://") && this.dialog.tab != 1 {
+                if is_s3_path(&value) && this.dialog.tab != 1 {
                     this.dialog.tab = 1;
                     this.dialog.error = None;
                     cx.notify();
@@ -652,6 +670,34 @@ impl AppState {
         self.dialog.open = false;
         self.dialog.error = None;
         cx.notify();
+    }
+
+    /// Opens the native file picker and fills the selected path into the file
+    /// tab's path field (routing `s3://` selections to the S3 tab).
+    fn browse_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let receiver = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: None,
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(paths))) = receiver.await else {
+                return;
+            };
+            let Some(selected) = browsed_path_from_selection(&paths) else {
+                return;
+            };
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.dialog.tab = selected.tab;
+                this.dialog.error = None;
+                this.dialog.file_path.update(cx, |state, cx| {
+                    state.set_value(selected.text.clone(), window, cx)
+                });
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// Persists host/port into `[mcp]` (blank host / port 0 keep old value).
@@ -1429,17 +1475,31 @@ impl AppState {
             .into_any_element()
     }
 
-    fn render_file_tab(&self) -> AnyElement {
+    fn render_file_tab(&self, cx: &Context<Self>) -> AnyElement {
         div()
             .flex()
             .flex_col()
             .gap_2()
             .child(field_label("路径（本地路径或 https://）"))
             .child(
-                Input::new(&self.dialog.file_path)
-                    .id("dialog-file-path")
-                    .aria_label("路径")
-                    .w_full(),
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        Input::new(&self.dialog.file_path)
+                            .id("dialog-file-path")
+                            .aria_label("路径")
+                            .flex_1(),
+                    )
+                    .child(
+                        Button::new("dialog-file-browse")
+                            .label("浏览…")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.browse_file(window, cx)
+                            })),
+                    ),
             )
             .child(field_label("别名（可选）"))
             .child(
@@ -1773,7 +1833,7 @@ impl AppState {
         };
 
         let content = if tab == 0 {
-            self.render_file_tab()
+            self.render_file_tab(cx)
         } else {
             self.render_s3_tab(cx)
         };
@@ -1981,6 +2041,26 @@ mod tests {
         assert_eq!(file_label("/Users/me/data/sales.csv"), "sales.csv");
         assert_eq!(file_label("s3://bucket/data/orders.parquet"), "orders.parquet");
         assert_eq!(derived_view_label("/tmp/shop.sqlite"), "shop");
+    }
+
+    #[test]
+    fn browsed_selection_fills_path_field_and_routes_s3_tab() {
+        // First selected path fills the path field and stays on the file tab.
+        let picked = browsed_path_from_selection(&[PathBuf::from("/tmp/sales.csv")])
+            .expect("selection yields a path");
+        assert_eq!(picked.text, "/tmp/sales.csv");
+        assert_eq!(picked.tab, 0);
+
+        // Empty selection (picker cancelled) leaves the form untouched.
+        assert!(browsed_path_from_selection(&[]).is_none());
+
+        // `s3://` selections reuse the typing rule and switch to the S3 tab.
+        let s3 = browsed_path_from_selection(&[PathBuf::from("s3://bucket/orders.parquet")])
+            .expect("selection yields a path");
+        assert_eq!(s3.text, "s3://bucket/orders.parquet");
+        assert_eq!(s3.tab, 1);
+        assert!(is_s3_path("  S3://bucket/key"));
+        assert!(!is_s3_path("/tmp/sales.csv"));
     }
 }
 

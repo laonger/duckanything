@@ -391,6 +391,7 @@ mod tests {
             ],
             s3: None,
             sidebar_collapsed: false,
+            ..Default::default()
         };
         cfg.save_to(&base).unwrap();
 

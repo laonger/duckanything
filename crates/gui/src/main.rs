@@ -21,8 +21,8 @@ use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::table::{Column, DataTable, TableDelegate, TableState};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, App, AppContext, ClickEvent, Entity, Subscription, Window, WindowOptions, div, px,
-    rgb, rgba,
+    AnyElement, App, AppContext, ClipboardItem, ClickEvent, Entity, Subscription, Window,
+    WindowOptions, div, px, rgb, rgba,
 };
 
 use crate::browser::{
@@ -30,6 +30,10 @@ use crate::browser::{
 };
 use crate::ds::{
     DataSourcesConfig, MountRecord, S3Section, s3_config_to_section, s3_section_to_config,
+};
+use crate::mcp_panel::{
+    HEALTH_TIMEOUT, LOG_LEVELS, McpService, McpStatus, endpoint_urls, stdio_snippet,
+    validate_host_port, wait_for_health,
 };
 use crate::query::{
     PAGE_SIZE, Pagination, count_query, count_value, is_count_query, rewrite_pagination,
@@ -177,6 +181,14 @@ struct AppState {
     browser_loading: bool,
     /// Bumped per listing so stale background results are ignored.
     browser_generation: u64,
+    /// "MCP 服务" dialog (W4d) is open.
+    mcp_dialog_open: bool,
+    mcp_host_input: Entity<InputState>,
+    mcp_port_input: Entity<InputState>,
+    /// Last text copied from the MCP dialog (inline "已复制" hint).
+    mcp_copied: Option<String>,
+    /// GUI-managed `serve --http` child process; status is memory-only.
+    mcp: McpService,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -304,6 +316,20 @@ impl AppState {
             },
         );
 
+        let mcp_host_init = config.mcp.host.clone();
+        let mcp_port_init = config.mcp.port.to_string();
+        let mcp_host_input =
+            cx.new(|cx| InputState::new(window, cx).default_value(mcp_host_init));
+        let mcp_port_input =
+            cx.new(|cx| InputState::new(window, cx).default_value(mcp_port_init));
+
+        // Kill the serve child when the app quits (McpService::drop also covers
+        // any path where the entity is dropped without a quit callback).
+        let quit_subscription = cx.on_app_quit(|this: &mut AppState, _cx| {
+            this.mcp.stop();
+            async {}
+        });
+
         Self {
             engine,
             config,
@@ -338,7 +364,17 @@ impl AppState {
             browser_collapsed: false,
             browser_loading: false,
             browser_generation: 0,
-            _subscriptions: vec![subscription, run_subscription, browser_subscription],
+            mcp_dialog_open: false,
+            mcp_host_input,
+            mcp_port_input,
+            mcp_copied: None,
+            mcp: McpService::default(),
+            _subscriptions: vec![
+                subscription,
+                run_subscription,
+                browser_subscription,
+                quit_subscription,
+            ],
         }
     }
 
@@ -615,6 +651,130 @@ impl AppState {
     fn close_dialog(&mut self, cx: &mut Context<Self>) {
         self.dialog.open = false;
         self.dialog.error = None;
+        cx.notify();
+    }
+
+    /// Persists host/port into `[mcp]` (blank host / port 0 keep old value).
+    fn save_mcp_settings(&mut self, host: &str, port: u16) {
+        let host = host.trim();
+        if !host.is_empty() {
+            self.config.mcp.host = host.to_string();
+        }
+        if port != 0 {
+            self.config.mcp.port = port;
+        }
+        if let Err(e) = self.config.save_to(&self.base) {
+            self.notice = Some(format!("保存 MCP 设置失败: {e}"));
+        }
+    }
+
+    fn open_mcp_dialog(&mut self, cx: &mut Context<Self>) {
+        self.mcp_copied = None;
+        self.mcp_dialog_open = true;
+        cx.notify();
+    }
+
+    fn close_mcp_dialog(&mut self, cx: &mut Context<Self>) {
+        self.mcp_dialog_open = false;
+        self.mcp_copied = None;
+        // Persist typed host/port when valid; invalid input keeps the old value.
+        let host = self.mcp_host_input.read(cx).value().trim().to_string();
+        let port = self
+            .mcp_port_input
+            .read(cx)
+            .value()
+            .trim()
+            .parse::<u16>()
+            .ok()
+            .filter(|p| *p != 0);
+        if !host.is_empty() || port.is_some() {
+            let host_to_save = if host.is_empty() {
+                self.config.mcp.host.clone()
+            } else {
+                host
+            };
+            let port_to_save = port.unwrap_or(self.config.mcp.port);
+            self.save_mcp_settings(&host_to_save, port_to_save);
+        }
+        cx.notify();
+    }
+
+    /// Validates host/port, spawns `duckanything serve --http` and polls
+    /// `/health` in the background for up to `HEALTH_TIMEOUT`.
+    fn start_mcp(&mut self, cx: &mut Context<Self>) {
+        let host = self.mcp_host_input.read(cx).value().trim().to_string();
+        let port_raw = self.mcp_port_input.read(cx).value().trim().to_string();
+        let Some(port) = port_raw.parse::<u16>().ok() else {
+            self.mcp
+                .set_failed(format!("端口无效: '{port_raw}'（需要 1–65535 的整数）"));
+            cx.notify();
+            return;
+        };
+        if let Err(msg) = validate_host_port(&host, port) {
+            self.mcp.set_failed(msg);
+            cx.notify();
+            return;
+        }
+        self.save_mcp_settings(&host, port);
+
+        let log_level = self.config.mcp.log_level.clone();
+        let s3 = self.engine.s3_config().clone();
+        match self.mcp.start(&host, port, &log_level, Some(&s3)) {
+            Ok(generation) => {
+                let probe_host = host.clone();
+                let task = cx.background_spawn(async move {
+                    wait_for_health(&probe_host, port, HEALTH_TIMEOUT)
+                });
+                cx.spawn(async move |this, cx| {
+                    let ready = task.await;
+                    let _ = this.update(cx, |this, cx| {
+                        // A stop/restart happened while we were polling.
+                        if this.mcp.generation != generation {
+                            return;
+                        }
+                        if ready {
+                            this.mcp.status = McpStatus::Running;
+                            this.mcp.error = None;
+                        } else {
+                            this.mcp.fail_start();
+                            let tail = this.mcp.stderr_tail();
+                            let mut msg = "MCP 服务启动失败：5 秒内 /health 未就绪".to_string();
+                            let tail = tail.trim();
+                            if !tail.is_empty() {
+                                msg.push('\n');
+                                msg.push_str(tail);
+                            }
+                            this.mcp.error = Some(msg);
+                        }
+                        cx.notify();
+                    });
+                })
+                .detach();
+            }
+            Err(msg) => self.mcp.set_failed(msg),
+        }
+        cx.notify();
+    }
+
+    fn stop_mcp(&mut self, cx: &mut Context<Self>) {
+        self.mcp.stop();
+        cx.notify();
+    }
+
+    fn cycle_mcp_log_level(&mut self, cx: &mut Context<Self>) {
+        let current = self.config.mcp.log_level.as_str();
+        let idx = LOG_LEVELS.iter().position(|level| *level == current).unwrap_or(0);
+        let next = LOG_LEVELS[(idx + 1) % LOG_LEVELS.len()].to_string();
+        self.config.mcp.log_level = next;
+        if let Err(e) = self.config.save_to(&self.base) {
+            self.notice = Some(format!("保存 MCP 设置失败: {e}"));
+        }
+        cx.notify();
+    }
+
+    fn copy_text(&mut self, text: String, cx: &mut Context<Self>) {
+        cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
+        self.mcp_copied = Some(text);
         cx.notify();
     }
 
@@ -943,6 +1103,13 @@ impl AppState {
                     .min_h_0()
                     .overflow_hidden()
                     .children(rows),
+            )
+            .child(
+                Button::new("open-mcp-settings")
+                    .label("MCP 服务")
+                    .compact()
+                    .w_full()
+                    .on_click(cx.listener(|this, _, _, cx| this.open_mcp_dialog(cx))),
             )
             .into_any_element()
     }
@@ -1336,6 +1503,265 @@ impl AppState {
             .into_any_element()
     }
 
+    /// "MCP 服务" dialog (W4d): HTTP controls + endpoints + stdio registration
+    /// snippet + log level. Endpoint rows and the snippet button copy via
+    /// gpui's clipboard API; the log-level button cycles through `LOG_LEVELS`.
+    fn render_mcp_dialog(&self, cx: &Context<Self>) -> AnyElement {
+        let (status_text, status_color) = match self.mcp.status {
+            McpStatus::Stopped => ("未启动", TEXT_DISABLED),
+            McpStatus::Starting => ("启动中…", 0xe5c07b),
+            McpStatus::Running => ("运行中", 0x4ec97a),
+            McpStatus::Failed => ("启动失败", TEXT_ERROR),
+        };
+
+        let host_value = self.mcp_host_input.read(cx).value().trim().to_string();
+        let host_for_urls = if host_value.is_empty() {
+            self.config.mcp.host.clone()
+        } else {
+            host_value
+        };
+        let port_for_urls = self
+            .mcp_port_input
+            .read(cx)
+            .value()
+            .trim()
+            .parse::<u16>()
+            .unwrap_or(self.config.mcp.port);
+        let endpoint_rows = endpoint_urls(&host_for_urls, port_for_urls).into_iter().map(|url| {
+            let copy = url.clone();
+            div()
+                .id(format!("mcp-endpoint-{url}"))
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .px(px(8.0))
+                .py(px(3.0))
+                .rounded(px(4.0))
+                .cursor_pointer()
+                .hover(|style| style.bg(rgb(BG_ROW_HOVER)))
+                .on_click(cx.listener(move |this, _, _, cx| this.copy_text(copy.clone(), cx)))
+                .child(div().text_xs().text_color(rgb(TEXT)).child(url))
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(TEXT_MUTED))
+                        .child("复制"),
+                )
+        });
+
+        let active = matches!(self.mcp.status, McpStatus::Starting | McpStatus::Running);
+        let start_button = Button::new("mcp-start")
+            .label("启动")
+            .primary()
+            .compact()
+            .disabled(active)
+            .on_click(cx.listener(|this, _, _, cx| this.start_mcp(cx)));
+        let stop_button = Button::new("mcp-stop")
+            .label("停止")
+            .compact()
+            .disabled(!active)
+            .on_click(cx.listener(|this, _, _, cx| this.stop_mcp(cx)));
+
+        let exe_dir = std::env::current_exe()
+            .ok()
+            .and_then(|exe| exe.parent().map(|dir| dir.to_path_buf()))
+            .unwrap_or_else(|| PathBuf::from("."));
+        let snippet = stdio_snippet(&exe_dir.to_string_lossy());
+        let snippet_for_copy = snippet.clone();
+
+        let log_level = self.config.mcp.log_level.clone();
+
+        let error_block = match &self.mcp.error {
+            Some(error) => div()
+                .p_2()
+                .rounded(px(4.0))
+                .bg(rgb(BG_EDITOR))
+                .text_xs()
+                .text_color(rgb(TEXT_ERROR))
+                .child(error.clone()),
+            None => div(),
+        };
+
+        let copy_hint = match &self.mcp_copied {
+            Some(text) => div()
+                .text_xs()
+                .text_color(rgb(TEXT_MUTED))
+                .child(format!("已复制: {text}")),
+            None => div(),
+        };
+
+        let panel = div()
+            .id("mcp-dialog")
+            .occlude()
+            .w(px(560.0))
+            .max_h(px(640.0))
+            .overflow_y_scrollbar()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .p_4()
+            .rounded(px(8.0))
+            .bg(rgb(BG_DIALOG))
+            .text_color(rgb(TEXT))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .child(div().text_lg().child("MCP 服务"))
+                    .child(
+                        Button::new("mcp-dialog-close")
+                            .label("✕")
+                            .ghost()
+                            .compact()
+                            .on_click(cx.listener(|this, _, _, cx| this.close_mcp_dialog(cx))),
+                    ),
+            )
+            .child(div().text_sm().text_color(rgb(TEXT_MUTED)).child("HTTP 服务"))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .w(px(8.0))
+                            .h(px(8.0))
+                            .rounded(px(4.0))
+                            .bg(rgb(status_color)),
+                    )
+                    .child(div().text_sm().child(status_text)),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_end()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .flex_1()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(TEXT_MUTED))
+                                    .child("Host"),
+                            )
+                            .child(
+                                Input::new(&self.mcp_host_input)
+                                    .id("mcp-host-input")
+                                    .aria_label("MCP Host")
+                                    .w_full(),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .w(px(110.0))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(TEXT_MUTED))
+                                    .child("端口"),
+                            )
+                            .child(
+                                Input::new(&self.mcp_port_input)
+                                    .id("mcp-port-input")
+                                    .aria_label("MCP 端口")
+                                    .w_full(),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .child(start_button)
+                    .child(stop_button),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .children(endpoint_rows),
+            )
+            .child(div().h(px(1.0)).bg(rgb(BG_ROW_HOVER)))
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(rgb(TEXT_MUTED))
+                    .child("stdio 注册（MCP 客户端配置片段）"),
+            )
+            .child(
+                div()
+                    .p_2()
+                    .rounded(px(4.0))
+                    .bg(rgb(BG_EDITOR))
+                    .child(div().text_xs().text_color(rgb(TEXT)).child(snippet)),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        Button::new("mcp-copy-snippet")
+                            .label("复制注册片段")
+                            .compact()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.copy_text(snippet_for_copy.clone(), cx)
+                            })),
+                    )
+                    .child(
+                        Button::new("mcp-log-level")
+                            .label(format!("日志级别: {log_level}"))
+                            .compact()
+                            .on_click(
+                                cx.listener(|this, _, _, cx| this.cycle_mcp_log_level(cx)),
+                            ),
+                    ),
+            )
+            .child(error_block)
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .child(copy_hint)
+                    .child(
+                        Button::new("mcp-dialog-done")
+                            .label("关闭")
+                            .compact()
+                            .on_click(cx.listener(|this, _, _, cx| this.close_mcp_dialog(cx))),
+                    ),
+            );
+
+        div()
+            .id("mcp-overlay")
+            .occlude()
+            .absolute()
+            .inset_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(rgba(0x000000aa))
+            .child(panel)
+            .into_any_element()
+    }
+
     fn render_dialog(&self, cx: &Context<Self>) -> AnyElement {
         let editing = self.dialog.editing_path.is_some();
         let title = if editing { "编辑数据源" } else { "添加数据源" };
@@ -1461,6 +1887,9 @@ impl Render for AppState {
         if self.dialog.open {
             root = root.child(self.render_dialog(cx));
         }
+        if self.mcp_dialog_open {
+            root = root.child(self.render_mcp_dialog(cx));
+        }
         root
     }
 }
@@ -1557,5 +1986,6 @@ mod tests {
 
 mod browser;
 mod ds;
+mod mcp_panel;
 mod query;
 mod sources;

@@ -38,6 +38,40 @@ pub struct S3Section {
     pub url_style: Option<String>,
 }
 
+/// MCP server settings (`[mcp]` section). Missing keys fall back to the
+/// same defaults as the CLI `serve` command (`127.0.0.1:8080`, log `warn`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpSection {
+    #[serde(default = "default_mcp_host")]
+    pub host: String,
+    #[serde(default = "default_mcp_port")]
+    pub port: u16,
+    #[serde(default = "default_mcp_log_level")]
+    pub log_level: String,
+}
+
+fn default_mcp_host() -> String {
+    "127.0.0.1".to_string()
+}
+
+fn default_mcp_port() -> u16 {
+    8080
+}
+
+fn default_mcp_log_level() -> String {
+    "warn".to_string()
+}
+
+impl Default for McpSection {
+    fn default() -> Self {
+        Self {
+            host: default_mcp_host(),
+            port: default_mcp_port(),
+            log_level: default_mcp_log_level(),
+        }
+    }
+}
+
 /// Root of `data_sources.toml`.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct DataSourcesConfig {
@@ -47,6 +81,8 @@ pub struct DataSourcesConfig {
     pub s3: Option<S3Section>,
     #[serde(default)]
     pub sidebar_collapsed: bool,
+    #[serde(default)]
+    pub mcp: McpSection,
 }
 
 /// The fixed file name used for GUI-side persistence.
@@ -130,6 +166,7 @@ mod tests {
             ],
             s3: None,
             sidebar_collapsed: false,
+            ..Default::default()
         };
         cfg.save_to(&base).unwrap();
         let loaded = DataSourcesConfig::load_from(&base).unwrap();
@@ -186,5 +223,32 @@ mod tests {
         fs::create_dir_all(&base).unwrap();
         fs::write(config_path(&base), "not [valid toml {{{").unwrap();
         assert!(DataSourcesConfig::load_from(&base).is_err());
+    }
+
+    /// Old config files without an `[mcp]` section (or partial keys) load
+    /// the serve defaults: 127.0.0.1:8080, log level `warn`.
+    #[test]
+    fn mcp_section_defaults_and_round_trip() {
+        let (_dir, base) = base();
+        fs::create_dir_all(&base).unwrap();
+        fs::write(config_path(&base), "mounts = []\n").unwrap();
+        let loaded = DataSourcesConfig::load_from(&base).unwrap();
+        assert_eq!(loaded.mcp, McpSection::default());
+        assert_eq!(loaded.mcp.host, "127.0.0.1");
+        assert_eq!(loaded.mcp.port, 8080);
+        assert_eq!(loaded.mcp.log_level, "warn");
+
+        fs::write(config_path(&base), "[mcp]\nport = 9090\n").unwrap();
+        let loaded = DataSourcesConfig::load_from(&base).unwrap();
+        assert_eq!(loaded.mcp.host, "127.0.0.1");
+        assert_eq!(loaded.mcp.port, 9090);
+        assert_eq!(loaded.mcp.log_level, "warn");
+
+        let cfg = DataSourcesConfig {
+            mcp: McpSection { host: "0.0.0.0".into(), port: 7000, log_level: "debug".into() },
+            ..Default::default()
+        };
+        cfg.save_to(&base).unwrap();
+        assert_eq!(DataSourcesConfig::load_from(&base).unwrap(), cfg);
     }
 }

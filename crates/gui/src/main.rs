@@ -63,6 +63,8 @@ struct AddDialog {
     editing_path: Option<String>,
     /// Validation / mount error shown inline in red.
     error: Option<String>,
+    /// A native file-picker is currently open (`浏览…` guard against re-entry).
+    browsing: bool,
     use_ssl: bool,
     file_path: Entity<InputState>,
     file_alias: Entity<InputState>,
@@ -368,6 +370,7 @@ impl AppState {
                 tab: 0,
                 editing_path: None,
                 error: None,
+                browsing: false,
                 use_ssl: false,
                 file_path,
                 file_alias,
@@ -675,6 +678,12 @@ impl AppState {
     /// Opens the native file picker and fills the selected path into the file
     /// tab's path field (routing `s3://` selections to the S3 tab).
     fn browse_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Re-entry guard: a second click while the panel is open would spawn a
+        // second native picker (the first one is still awaiting its result).
+        if self.dialog.browsing {
+            return;
+        }
+        self.dialog.browsing = true;
         let receiver = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
@@ -682,18 +691,19 @@ impl AppState {
             prompt: None,
         });
         cx.spawn_in(window, async move |this, cx| {
-            let Ok(Ok(Some(paths))) = receiver.await else {
-                return;
-            };
-            let Some(selected) = browsed_path_from_selection(&paths) else {
-                return;
-            };
+            // Every outcome (selection, cancel, error) clears the guard.
+            let result = receiver.await;
             let _ = this.update_in(cx, |this, window, cx| {
-                this.dialog.tab = selected.tab;
-                this.dialog.error = None;
-                this.dialog.file_path.update(cx, |state, cx| {
-                    state.set_value(selected.text.clone(), window, cx)
-                });
+                this.dialog.browsing = false;
+                if let Ok(Ok(Some(paths))) = result {
+                    if let Some(selected) = browsed_path_from_selection(&paths) {
+                        this.dialog.tab = selected.tab;
+                        this.dialog.error = None;
+                        this.dialog.file_path.update(cx, |state, cx| {
+                            state.set_value(selected.text.clone(), window, cx)
+                        });
+                    }
+                }
                 cx.notify();
             });
         })

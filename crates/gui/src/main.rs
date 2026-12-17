@@ -13,7 +13,9 @@ use duckanything_core::engine::Engine;
 use duckanything_core::format::{QueryResult, cell_to_string};
 use duckanything_core::security::Config;
 use duckanything_core::s3::S3Config;
+use gpui_kit::base::SelectableText;
 use gpui_kit::component::Disableable as _;
+use gpui_kit::component::Sizable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
@@ -22,7 +24,7 @@ use gpui_kit::component::table::{Column, DataTable, TableDelegate, TableEvent, T
 use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyElement, App, AppContext, ClipboardItem, ClickEvent, Entity, PathPromptOptions,
-    Subscription, Window, WindowOptions, div, px, rgb, rgba,
+    Subscription, TextStyleRefinement, Window, WindowOptions, div, px, rems, rgb, rgba,
 };
 
 use crate::browser::{
@@ -177,6 +179,8 @@ struct AppState {
     detail_columns: Vec<String>,
     detail_values: Vec<String>,
     detail_row_ix: Option<usize>,
+    /// Filters the detail panel fields by column name or value.
+    detail_search: Entity<InputState>,
     /// Non-dialog error/status message shown in the status bar.
     notice: Option<String>,
     dialog: AddDialog,
@@ -243,6 +247,35 @@ fn capture_record_detail(
         .map(|(col_ix, _)| row.get(col_ix).cloned().unwrap_or_default())
         .collect();
     Some((columns.to_vec(), values))
+}
+
+/// Filters the detail panel fields by a case-insensitive substring match on
+/// either the column name or its value. An empty query keeps every field.
+fn filter_record_fields(
+    columns: &[String],
+    values: &[String],
+    query: &str,
+) -> Vec<(String, String)> {
+    let needle = query.to_lowercase();
+    columns
+        .iter()
+        .zip(values.iter())
+        .filter(|(column, value)| {
+            needle.is_empty()
+                || column.to_lowercase().contains(&needle)
+                || value.to_lowercase().contains(&needle)
+        })
+        .map(|(column, value)| (column.clone(), value.clone()))
+        .collect()
+}
+
+/// Text style for selectable detail values (matches the panel's `text_sm`).
+fn detail_value_text_style() -> TextStyleRefinement {
+    TextStyleRefinement {
+        color: Some(rgb(TEXT).into()),
+        font_size: Some(rems(0.875).into()),
+        ..Default::default()
+    }
 }
 
 /// Shared sidebar-label rule for both source kinds: use the alias when it is
@@ -328,6 +361,10 @@ impl AppState {
         browser_prefix_input.update(cx, |state, cx| {
             state.set_placeholder("留空列出 bucket，或 s3://bucket/（回车）", window, cx)
         });
+        let detail_search = cx.new(|cx| InputState::new(window, cx));
+        detail_search.update(cx, |state, cx| {
+            state.set_placeholder("搜索列名或值", window, cx)
+        });
 
         let table = cx.new(|cx| {
             TableState::new(
@@ -370,9 +407,10 @@ impl AppState {
         );
 
         // Double-clicking a result row opens the right-hand detail panel.
-        let table_subscription = cx.subscribe(
+        let table_subscription = cx.subscribe_in(
             &table,
-            |this: &mut AppState, table, event: &TableEvent, cx| {
+            window,
+            |this: &mut AppState, table, event: &TableEvent, window, cx| {
                 if let TableEvent::DoubleClickedRow(row_ix) = event {
                     let row_ix = *row_ix;
                     let detail = {
@@ -385,11 +423,20 @@ impl AppState {
                         this.detail_values = values;
                         this.detail_row_ix = Some(row_ix);
                         this.detail_open = true;
+                        this.detail_search.update(cx, |state, cx| {
+                            state.set_value("", window, cx);
+                        });
                         cx.notify();
                     }
                 }
             },
         );
+        let detail_search_subscription =
+            cx.subscribe(&detail_search, |this: &mut AppState, _, event, cx| {
+                if matches!(event, InputEvent::Change) && this.detail_open {
+                    cx.notify();
+                }
+            });
 
         let mcp_host_init = config.mcp.host.clone();
         let mcp_port_init = config.mcp.port.to_string();
@@ -423,6 +470,7 @@ impl AppState {
             detail_columns: Vec::new(),
             detail_values: Vec::new(),
             detail_row_ix: None,
+            detail_search,
             notice,
             dialog: AddDialog {
                 open: false,
@@ -455,6 +503,7 @@ impl AppState {
                 run_subscription,
                 browser_subscription,
                 table_subscription,
+                detail_search_subscription,
                 quit_subscription,
             ],
         }
@@ -1316,10 +1365,10 @@ impl AppState {
             .detail_row_ix
             .map(|row_ix| format!("行 {}", self.pagination.offset() + row_ix as u64 + 1))
             .unwrap_or_default();
-        let fields = self
-            .detail_columns
-            .iter()
-            .zip(self.detail_values.iter())
+        let query = self.detail_search.read(cx).value();
+        let filtered = filter_record_fields(&self.detail_columns, &self.detail_values, query.as_str());
+        let fields = filtered
+            .into_iter()
             .enumerate()
             .map(|(ix, (column, value))| {
                 div()
@@ -1331,19 +1380,24 @@ impl AppState {
                     .min_w_0()
                     .child(
                         div()
+                            .id(format!("detail-key-{ix}"))
                             .text_xs()
                             .text_color(rgb(TEXT_MUTED))
                             .whitespace_normal()
-                            .child(column.clone()),
+                            .child(column),
                     )
                     .child(
                         div()
-                            .text_sm()
-                            .text_color(rgb(TEXT))
-                            .whitespace_normal()
-                            .child(value.clone()),
+                            .id(format!("detail-value-{ix}"))
+                            .w_full()
+                            .min_w_0()
+                            .child(
+                                SelectableText::new(("detail-val", ix), value)
+                                    .text_style(detail_value_text_style()),
+                            ),
                     )
-            });
+            })
+            .collect::<Vec<_>>();
 
         div()
             .w(px(320.0))
@@ -1371,13 +1425,30 @@ impl AppState {
                             .flex_row()
                             .items_center()
                             .gap_2()
+                            .flex_1()
                             .min_w_0()
-                            .child(div().text_sm().child("记录详情"))
                             .child(
                                 div()
-                                    .text_xs()
-                                    .text_color(rgb(TEXT_MUTED))
-                                    .child(row_label),
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_2()
+                                    .flex_shrink_0()
+                                    .child(div().text_sm().child("记录详情"))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(rgb(TEXT_MUTED))
+                                            .child(row_label),
+                                    ),
+                            )
+                            .child(
+                                div().flex_1().min_w_0().child(
+                                    Input::new(&self.detail_search)
+                                        .aria_label("搜索字段")
+                                        .small()
+                                        .w_full(),
+                                ),
                             ),
                     )
                     .child(
@@ -1391,8 +1462,8 @@ impl AppState {
                             })),
                     ),
             )
-            .child(
-                div()
+            .child({
+                let body = div()
                     .id("detail-body")
                     .flex()
                     .flex_col()
@@ -1402,9 +1473,18 @@ impl AppState {
                     .w_full()
                     .overflow_y_scrollbar()
                     .px_3()
-                    .py_2()
-                    .children(fields),
-            )
+                    .py_2();
+                if fields.is_empty() {
+                    body.child(
+                        div()
+                            .text_sm()
+                            .text_color(rgb(TEXT_MUTED))
+                            .child("无匹配字段"),
+                    )
+                } else {
+                    body.children(fields)
+                }
+            })
             .into_any_element()
     }
 
@@ -2277,6 +2357,45 @@ mod tests {
         assert_eq!(values, vec!["2".to_string(), "bob".to_string()]);
         assert!(capture_record_detail(&columns, &rows, 2).is_none());
         assert!(capture_record_detail(&columns, &rows, 0).is_some());
+    }
+
+    #[test]
+    fn filter_record_fields_matches_key_or_value_case_insensitively() {
+        let columns = vec![
+            "id".to_string(),
+            "name".to_string(),
+            "city".to_string(),
+        ];
+        let values = vec![
+            "1".to_string(),
+            "Alice".to_string(),
+            "Berlin".to_string(),
+        ];
+
+        // Empty query keeps every field in order.
+        assert_eq!(
+            filter_record_fields(&columns, &values, ""),
+            vec![
+                ("id".to_string(), "1".to_string()),
+                ("name".to_string(), "Alice".to_string()),
+                ("city".to_string(), "Berlin".to_string()),
+            ]
+        );
+
+        // Column-name match is case-insensitive.
+        assert_eq!(
+            filter_record_fields(&columns, &values, "NAME"),
+            vec![("name".to_string(), "Alice".to_string())]
+        );
+
+        // Value match is case-insensitive.
+        assert_eq!(
+            filter_record_fields(&columns, &values, "ber"),
+            vec![("city".to_string(), "Berlin".to_string())]
+        );
+
+        // No key or value contains the query.
+        assert!(filter_record_fields(&columns, &values, "zzz").is_empty());
     }
 
     #[test]

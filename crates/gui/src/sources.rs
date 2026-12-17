@@ -1,0 +1,437 @@
+//! Add / edit / remove / restore flows for mounted data sources, plus the
+//! pure helpers used by the add-dialog UI (path classification, validation,
+//! template SQL, S3 rebuild decision).
+//!
+//! Every successful mutation writes `data_sources.toml` immediately (§4.5),
+//! and S3 connection changes rebuild the engine and replay all mounts.
+
+use std::path::{Path, PathBuf};
+
+use duckanything_core::engine::{Engine, MountInfo, MountedFile};
+use duckanything_core::security::Config;
+use duckanything_core::s3::S3Config;
+
+use crate::ds::{DataSourcesConfig, MountRecord, S3Section, s3_section_to_config};
+
+/// Which tab of the add dialog a path belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PathKind {
+    /// Local filesystem path.
+    Local,
+    /// `http://` / `https://` URL (mounted directly, no S3 config needed).
+    Http,
+    /// `s3://` object path (requires the S3 connection settings).
+    S3,
+}
+
+impl PathKind {
+    /// The tab index this kind maps to in the add dialog (0 = 文件, 1 = S3).
+    pub fn tab(self) -> usize {
+        match self {
+            PathKind::Local | PathKind::Http => 0,
+            PathKind::S3 => 1,
+        }
+    }
+}
+
+/// Classifies a user-entered path.
+pub fn classify_path(path: &str) -> PathKind {
+    let lower = path.to_ascii_lowercase();
+    if lower.starts_with("s3://") {
+        PathKind::S3
+    } else if lower.starts_with("http://") || lower.starts_with("https://") {
+        PathKind::Http
+    } else {
+        PathKind::Local
+    }
+}
+
+/// Validates the path field of the add dialog. Empty/blank paths are
+/// rejected; anything else is classified so the caller can auto-switch tabs.
+pub fn validate_path_field(path: &str) -> Result<PathKind, SourceError> {
+    if path.trim().is_empty() {
+        return Err(SourceError::Invalid("路径不能为空".to_string()));
+    }
+    Ok(classify_path(path))
+}
+
+/// The SQL template inserted into the editor when a view is selected.
+pub fn template_sql(view: &str) -> String {
+    format!("SELECT * FROM {view} LIMIT 100")
+}
+
+/// Errors surfaced by the source flows (mount failures, config I/O, form
+/// validation). Displayed as notifications by the UI layer.
+#[derive(Debug)]
+pub enum SourceError {
+    Mount(duckanything_core::error::DuckAnythingError),
+    Io(std::io::Error),
+    Invalid(String),
+}
+
+impl std::fmt::Display for SourceError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            SourceError::Mount(e) => write!(f, "{e}"),
+            SourceError::Io(e) => write!(f, "写入配置失败: {e}"),
+            SourceError::Invalid(msg) => write!(f, "{msg}"),
+        }
+    }
+}
+
+impl From<std::io::Error> for SourceError {
+    fn from(e: std::io::Error) -> Self {
+        SourceError::Io(e)
+    }
+}
+
+/// Finds the engine record for a stored path (matching is by file path, not
+/// by derived view name, because the name depends on mount order).
+fn find_by_path(engine: &Engine, path: &str) -> Option<MountedFile> {
+    engine
+        .list_views()
+        .into_iter()
+        .find(|m| m.file_path == PathBuf::from(path))
+}
+
+/// Mounts `path` (with optional alias) and appends a record to the config,
+/// writing the config to disk immediately.
+pub fn add_mount(
+    engine: &Engine,
+    base: &Path,
+    cfg: &mut DataSourcesConfig,
+    path: &str,
+    alias: Option<&str>,
+) -> Result<MountInfo, SourceError> {
+    validate_path_field(path)?;
+    let info = engine
+        .mount_file(Path::new(path), alias)
+        .map_err(SourceError::Mount)?;
+    cfg.mounts.push(MountRecord {
+        path: path.to_string(),
+        alias: alias.map(str::to_string),
+    });
+    cfg.save_to(base)?;
+    Ok(info)
+}
+
+/// Removes the mount whose stored path is `path`: unmounts in the engine,
+/// drops the record, and writes the config.
+pub fn remove_mount(
+    engine: &Engine,
+    base: &Path,
+    cfg: &mut DataSourcesConfig,
+    path: &str,
+) -> Result<(), SourceError> {
+    if let Some(mounted) = find_by_path(engine, path) {
+        engine
+            .unmount_file(&mounted.view_name)
+            .map_err(SourceError::Mount)?;
+    }
+    let pos = cfg
+        .mounts
+        .iter()
+        .position(|r| r.path == path)
+        .ok_or_else(|| SourceError::Invalid(format!("未找到数据源: {path}")))?;
+    cfg.mounts.remove(pos);
+    cfg.save_to(base)?;
+    Ok(())
+}
+
+/// Edits a mount: unmounts the old entry (ignoring "not mounted" — the old
+/// mount may have failed at startup restore), mounts the new path, replaces
+/// the record in place, and writes the config.
+pub fn edit_mount(
+    engine: &Engine,
+    base: &Path,
+    cfg: &mut DataSourcesConfig,
+    old_path: &str,
+    new_path: &str,
+    new_alias: Option<&str>,
+) -> Result<MountInfo, SourceError> {
+    validate_path_field(new_path)?;
+    let pos = cfg
+        .mounts
+        .iter()
+        .position(|r| r.path == old_path)
+        .ok_or_else(|| SourceError::Invalid(format!("未找到数据源: {old_path}")))?;
+    if let Some(mounted) = find_by_path(engine, old_path) {
+        engine
+            .unmount_file(&mounted.view_name)
+            .map_err(SourceError::Mount)?;
+    }
+    let info = engine
+        .mount_file(Path::new(new_path), new_alias)
+        .map_err(SourceError::Mount)?;
+    cfg.mounts[pos] = MountRecord {
+        path: new_path.to_string(),
+        alias: new_alias.map(str::to_string),
+    };
+    cfg.save_to(base)?;
+    Ok(info)
+}
+
+/// One replayed mount from `data_sources.toml` at startup (or after an S3
+/// rebuild). Failed items stay in the config so a temporary outage does not
+/// lose settings.
+#[derive(Debug)]
+pub struct RestoreOutcome {
+    pub record: MountRecord,
+    pub mounted: Option<MountInfo>,
+    pub error: Option<String>,
+}
+
+impl RestoreOutcome {
+    pub fn ok(&self) -> bool {
+        self.error.is_none()
+    }
+}
+
+/// Replays all `[[mounts]]` records in order against `engine`. Records are
+/// never removed on failure (§4.5: 不自动删除).
+pub fn restore_mounts(engine: &Engine, cfg: &DataSourcesConfig) -> Vec<RestoreOutcome> {
+    cfg.mounts
+        .iter()
+        .cloned()
+        .map(|record| {
+            match engine.mount_file(
+                Path::new(&record.path),
+                record.alias.as_deref(),
+            ) {
+                Ok(info) => RestoreOutcome { record, mounted: Some(info), error: None },
+                Err(e) => RestoreOutcome {
+                    record,
+                    mounted: None,
+                    error: Some(e.to_string()),
+                },
+            }
+        })
+        .collect()
+}
+
+/// Whether an S3 connection change requires an engine rebuild: true when the
+/// new effective config differs from the engine's current one.
+pub fn needs_rebuild(current: &S3Config, next: Option<&S3Config>) -> bool {
+    let empty = S3Config::default();
+    match next {
+        None => *current != empty,
+        Some(next) => next != current,
+    }
+}
+
+/// Applies an S3 connection change from the add dialog's S3 tab:
+/// persist the section → rebuild the engine (`Engine::new_with_s3`) →
+/// replay all mounts from the config. An empty endpoint clears the stored
+/// remote configuration (local-only engine).
+pub fn apply_s3_change(
+    engine_config: &Config,
+    base: &Path,
+    cfg: &mut DataSourcesConfig,
+    section: &S3Section,
+) -> Result<(Engine, Vec<RestoreOutcome>), SourceError> {
+    let s3 = s3_section_to_config(section);
+    cfg.s3 = if s3.is_some() { Some(section.clone()) } else { None };
+    cfg.save_to(base)?;
+    let engine = Engine::new_with_s3(engine_config, s3).map_err(SourceError::Mount)?;
+    let outcomes = restore_mounts(&engine, cfg);
+    Ok((engine, outcomes))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ds::{MountRecord, config_path};
+    use std::fs;
+
+    /// Creates a temp config base + a small CSV fixture, and an Engine.
+    fn fixture() -> (tempfile::TempDir, PathBuf, PathBuf, Engine) {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join("config");
+        let csv = dir.path().join("sales.csv");
+        fs::write(&csv, "id,amount\n1,10\n2,20\n").unwrap();
+        let engine = Engine::new_with_s3(&Config::default(), None).unwrap();
+        (dir, base, csv, engine)
+    }
+
+    /// Test 1: path field validation — empty rejected, kinds classified,
+    /// s3:// maps to the S3 tab (auto-switch), local/http to the file tab.
+    #[test]
+    fn dialog_field_validation() {
+        assert!(matches!(
+            validate_path_field("   "),
+            Err(SourceError::Invalid(_))
+        ));
+        assert_eq!(validate_path_field("/tmp/sales.csv").unwrap(), PathKind::Local);
+        assert_eq!(validate_path_field("/tmp/sales.csv").unwrap().tab(), 0);
+        assert_eq!(
+            validate_path_field("https://example.com/data.csv").unwrap(),
+            PathKind::Http
+        );
+        assert_eq!(
+            validate_path_field("S3://bucket/data.parquet").unwrap(),
+            PathKind::S3
+        );
+        assert_eq!(validate_path_field("s3://bucket/data.parquet").unwrap().tab(), 1);
+        assert_eq!(template_sql("sales"), "SELECT * FROM sales LIMIT 100");
+    }
+
+    /// Test 2: add → edit (old unmounted, new mounted, record replaced) →
+    /// remove (engine empty, record gone) — with immediate config writes.
+    #[test]
+    fn add_edit_remove_flow() {
+        let (_dir, base, csv, engine) = fixture();
+        let mut cfg = DataSourcesConfig::default();
+
+        let info = add_mount(&engine, &base, &mut cfg, csv.to_str().unwrap(), Some("sales"))
+            .unwrap();
+        assert_eq!(info.view_name, "sales");
+        assert_eq!(cfg.mounts.len(), 1);
+        // Written to disk immediately.
+        let on_disk = DataSourcesConfig::load_from(&base).unwrap();
+        assert_eq!(on_disk.mounts.len(), 1);
+
+        // Edit: point the record at a new file with a new alias.
+        let csv2_path = csv.with_file_name("orders.csv");
+        fs::write(&csv2_path, "order_id\n100\n").unwrap();
+        edit_mount(
+            &engine,
+            &base,
+            &mut cfg,
+            csv.to_str().unwrap(),
+            csv2_path.to_str().unwrap(),
+            Some("orders"),
+        )
+        .unwrap();
+        let views: Vec<String> =
+            engine.list_views().into_iter().map(|m| m.view_name).collect();
+        assert_eq!(views, vec!["orders".to_string()]);
+        assert_eq!(cfg.mounts[0].path, csv2_path.to_str().unwrap());
+
+        // Remove.
+        remove_mount(&engine, &base, &mut cfg, csv2_path.to_str().unwrap()).unwrap();
+        assert!(engine.list_views().is_empty());
+        assert!(cfg.mounts.is_empty());
+        assert!(DataSourcesConfig::load_from(&base).unwrap().mounts.is_empty());
+    }
+
+    /// Test 4: S3 add decision — same/empty config reuses the engine (mount
+    /// only); a changed config rebuilds the engine and replays all mounts.
+    #[test]
+    fn s3_add_reuses_or_rebuilds() {
+        let empty = S3Config::default();
+        // No new config + engine has none → no rebuild.
+        assert!(!needs_rebuild(&empty, None));
+        // Same config → no rebuild.
+        let minio = S3Config {
+            endpoint: Some("http://127.0.0.1:9000".into()),
+            access_key_id: Some("k".into()),
+            secret_access_key: Some("s".into()),
+            region: Some("us-east-1".into()),
+            use_ssl: Some(false),
+            url_style: Some("path".into()),
+        };
+        assert!(!needs_rebuild(&minio, Some(&minio)));
+        // First config / changed config → rebuild.
+        assert!(needs_rebuild(&empty, Some(&minio)));
+        assert!(needs_rebuild(&minio, None));
+        assert!(needs_rebuild(&minio, Some(&S3Config {
+            endpoint: Some("http://other:9000".into()),
+            ..minio.clone()
+        })));
+
+        // Full rebuild path: config persisted, new engine, mounts replayed.
+        let (_dir, base, csv, engine) = fixture();
+        let mut cfg = DataSourcesConfig::default();
+        add_mount(&engine, &base, &mut cfg, csv.to_str().unwrap(), Some("sales")).unwrap();
+        let (engine2, outcomes) = apply_s3_change(
+            &Config::default(),
+            &base,
+            &mut cfg,
+            &S3Section {
+                endpoint: Some("http://127.0.0.1:9000".into()),
+                access_key_id: Some("k".into()),
+                secret_access_key: Some("s".into()),
+                region: Some("us-east-1".into()),
+                use_ssl: Some(false),
+                url_style: Some("path".into()),
+            },
+        )
+        .unwrap();
+        // The new engine picked up the S3 config and replayed the mounts.
+        assert_eq!(engine2.s3_config().endpoint.as_deref(), Some("http://127.0.0.1:9000"));
+        assert!(outcomes.iter().all(|o| o.ok()));
+        assert_eq!(
+            engine2.list_views().iter().map(|m| m.view_name.as_str()).collect::<Vec<_>>(),
+            vec!["sales"]
+        );
+        assert_eq!(DataSourcesConfig::load_from(&base).unwrap().s3.is_some(), true);
+
+        // Clearing the endpoint rebuilds a local-only engine.
+        let (engine3, _) = apply_s3_change(
+            &Config::default(),
+            &base,
+            &mut cfg,
+            &S3Section::default(),
+        )
+        .unwrap();
+        assert_eq!(engine3.s3_config(), &S3Config::default());
+        assert_eq!(DataSourcesConfig::load_from(&base).unwrap().s3, None);
+    }
+
+    /// Test 8: startup restore replays mounts in order; the failed record
+    /// (missing file) is kept in the config and reported, not deleted.
+    #[test]
+    fn startup_restore_replays_mounts() {
+        let (_dir, base, csv, engine) = fixture();
+        let missing = csv.with_file_name("gone.csv");
+        let cfg = DataSourcesConfig {
+            mounts: vec![
+                MountRecord { path: missing.to_str().unwrap().into(), alias: None },
+                MountRecord { path: csv.to_str().unwrap().into(), alias: Some("sales".into()) },
+            ],
+            s3: None,
+            sidebar_collapsed: false,
+        };
+        cfg.save_to(&base).unwrap();
+
+        let engine = Engine::new_with_s3(&Config::default(), None).unwrap();
+        let outcomes = restore_mounts(&engine, &cfg);
+        assert_eq!(outcomes.len(), 2);
+        assert!(!outcomes[0].ok());
+        assert!(outcomes[0].error.is_some());
+        assert!(outcomes[1].ok());
+        assert_eq!(outcomes[1].mounted.as_ref().unwrap().view_name, "sales");
+        // Failure kept in the config (no auto-delete).
+        assert_eq!(cfg.mounts.len(), 2);
+        assert_eq!(
+            DataSourcesConfig::load_from(&base).unwrap().mounts.len(),
+            2
+        );
+        // The engine only has the successful mount.
+        assert_eq!(engine.list_views().len(), 1);
+    }
+
+    /// Removing an unknown path is an error, not a silent success.
+    #[test]
+    fn remove_unknown_path_errors() {
+        let (_dir, base, _csv, engine) = fixture();
+        let mut cfg = DataSourcesConfig::default();
+        assert!(matches!(
+            remove_mount(&engine, &base, &mut cfg, "/nope.csv"),
+            Err(SourceError::Invalid(_))
+        ));
+    }
+
+    /// The persisted TOML has the expected `[[mounts]]` shape.
+    #[test]
+    fn persisted_toml_shape() {
+        let (_dir, base, csv, engine) = fixture();
+        let mut cfg = DataSourcesConfig::default();
+        add_mount(&engine, &base, &mut cfg, csv.to_str().unwrap(), None).unwrap();
+        let text = fs::read_to_string(config_path(&base)).unwrap();
+        assert!(text.contains("[[mounts]]"));
+        assert!(text.contains(&format!("path = \"{}\"", csv.display())));
+        // No alias → no alias key.
+        assert!(!text.contains("alias"));
+    }
+}

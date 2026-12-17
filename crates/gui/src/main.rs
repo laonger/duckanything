@@ -278,6 +278,16 @@ fn detail_value_text_style() -> TextStyleRefinement {
     }
 }
 
+/// Text style for the column-name (key) line of a detail field: same size as
+/// the value but in the muted tone used across the app for labels.
+fn detail_key_text_style() -> TextStyleRefinement {
+    TextStyleRefinement {
+        color: Some(rgb(TEXT_MUTED).into()),
+        font_size: Some(rems(0.75).into()),
+        ..Default::default()
+    }
+}
+
 /// Shared sidebar-label rule for both source kinds: use the alias when it is
 /// present and non-blank (trimmed), otherwise the kind-specific fallback
 /// (file stem / view name for files, "S3" for the S3 connection).
@@ -1381,10 +1391,12 @@ impl AppState {
                     .child(
                         div()
                             .id(format!("detail-key-{ix}"))
-                            .text_xs()
-                            .text_color(rgb(TEXT_MUTED))
-                            .whitespace_normal()
-                            .child(column),
+                            .w_full()
+                            .min_w_0()
+                            .child(
+                                SelectableText::new(("detail-key", ix), column.clone())
+                                    .text_style(detail_key_text_style()),
+                            ),
                     )
                     .child(
                         div()

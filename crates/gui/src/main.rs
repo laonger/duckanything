@@ -18,7 +18,7 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_kit::component::scroll::ScrollableElement as _;
-use gpui_kit::component::table::{Column, DataTable, TableDelegate, TableState};
+use gpui_kit::component::table::{Column, DataTable, TableDelegate, TableEvent, TableState};
 use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyElement, App, AppContext, ClipboardItem, ClickEvent, Entity, PathPromptOptions,
@@ -172,6 +172,11 @@ struct AppState {
     query_error: Option<String>,
     /// Result grid backed by the gpui-component `DataTable`.
     table: Entity<TableState<ResultsDelegate>>,
+    /// Row detail side panel (opened by double-clicking a result row).
+    detail_open: bool,
+    detail_columns: Vec<String>,
+    detail_values: Vec<String>,
+    detail_row_ix: Option<usize>,
     /// Non-dialog error/status message shown in the status bar.
     notice: Option<String>,
     dialog: AddDialog,
@@ -222,6 +227,22 @@ fn derived_view_label(path: &str) -> String {
 fn non_empty(value: &str) -> Option<String> {
     let trimmed = value.trim();
     (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
+/// Extracts the column names and formatted cell values of one result row for
+/// the detail panel. Returns `None` when `row_ix` is out of bounds.
+fn capture_record_detail(
+    columns: &[String],
+    rows: &[Vec<String>],
+    row_ix: usize,
+) -> Option<(Vec<String>, Vec<String>)> {
+    let row = rows.get(row_ix)?;
+    let values = columns
+        .iter()
+        .enumerate()
+        .map(|(col_ix, _)| row.get(col_ix).cloned().unwrap_or_default())
+        .collect();
+    Some((columns.to_vec(), values))
 }
 
 /// Shared sidebar-label rule for both source kinds: use the alias when it is
@@ -348,6 +369,28 @@ impl AppState {
             },
         );
 
+        // Double-clicking a result row opens the right-hand detail panel.
+        let table_subscription = cx.subscribe(
+            &table,
+            |this: &mut AppState, table, event: &TableEvent, cx| {
+                if let TableEvent::DoubleClickedRow(row_ix) = event {
+                    let row_ix = *row_ix;
+                    let detail = {
+                        let state = table.read(cx);
+                        let delegate = state.delegate();
+                        capture_record_detail(&delegate.columns, &delegate.rows, row_ix)
+                    };
+                    if let Some((columns, values)) = detail {
+                        this.detail_columns = columns;
+                        this.detail_values = values;
+                        this.detail_row_ix = Some(row_ix);
+                        this.detail_open = true;
+                        cx.notify();
+                    }
+                }
+            },
+        );
+
         let mcp_host_init = config.mcp.host.clone();
         let mcp_port_init = config.mcp.port.to_string();
         let mcp_host_input =
@@ -376,6 +419,10 @@ impl AppState {
             last_base_sql: None,
             query_error: None,
             table,
+            detail_open: false,
+            detail_columns: Vec::new(),
+            detail_values: Vec::new(),
+            detail_row_ix: None,
             notice,
             dialog: AddDialog {
                 open: false,
@@ -407,6 +454,7 @@ impl AppState {
                 subscription,
                 run_subscription,
                 browser_subscription,
+                table_subscription,
                 quit_subscription,
             ],
         }
@@ -1263,6 +1311,103 @@ impl AppState {
             .into_any_element()
     }
 
+    fn render_detail_panel(&self, cx: &Context<Self>) -> AnyElement {
+        let row_label = self
+            .detail_row_ix
+            .map(|row_ix| format!("行 {}", self.pagination.offset() + row_ix as u64 + 1))
+            .unwrap_or_default();
+        let fields = self
+            .detail_columns
+            .iter()
+            .zip(self.detail_values.iter())
+            .enumerate()
+            .map(|(ix, (column, value))| {
+                div()
+                    .id(format!("detail-field-{ix}"))
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .w_full()
+                    .min_w_0()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(TEXT_MUTED))
+                            .whitespace_normal()
+                            .child(column.clone()),
+                    )
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(rgb(TEXT))
+                            .whitespace_normal()
+                            .child(value.clone()),
+                    )
+            });
+
+        div()
+            .w(px(320.0))
+            .h_full()
+            .flex()
+            .flex_col()
+            .bg(rgb(BG_PANEL))
+            .border_l_1()
+            .border_color(rgb(BG_TAB_ACTIVE))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .flex_shrink_0()
+                    .px_3()
+                    .py_2()
+                    .border_b_1()
+                    .border_color(rgb(BG_TAB_ACTIVE))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_2()
+                            .min_w_0()
+                            .child(div().text_sm().child("记录详情"))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(TEXT_MUTED))
+                                    .child(row_label),
+                            ),
+                    )
+                    .child(
+                        Button::new("detail-close")
+                            .label("✕")
+                            .ghost()
+                            .compact()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.detail_open = false;
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .child(
+                div()
+                    .id("detail-body")
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .overflow_y_scrollbar()
+                    .px_3()
+                    .py_2()
+                    .children(fields),
+            )
+            .into_any_element()
+    }
+
     fn render_main(&self, cx: &Context<Self>) -> AnyElement {
         let run_label = if self.running { "执行中…" } else { "▶ 运行 ⌘⏎" };
         let toolbar = div()
@@ -2053,7 +2198,8 @@ impl Render for AppState {
                     .children(
                         browser_visible(&self.config.s3).then(|| self.render_browser(cx)),
                     )
-                    .child(self.render_main(cx)),
+                    .child(self.render_main(cx))
+                    .children(self.detail_open.then(|| self.render_detail_panel(cx))),
             )
             .child(self.render_status_bar());
         if self.dialog.open {
@@ -2118,6 +2264,20 @@ fn main() {
 mod tests {
     use super::*;
     use crate::ds::s3_section_to_config;
+
+    #[test]
+    fn capture_record_detail_extracts_row_and_rejects_out_of_range() {
+        let columns = vec!["id".to_string(), "name".to_string()];
+        let rows = vec![
+            vec!["1".to_string(), "alice".to_string()],
+            vec!["2".to_string(), "bob".to_string()],
+        ];
+        let (cols, values) = capture_record_detail(&columns, &rows, 1).expect("row exists");
+        assert_eq!(cols, vec!["id".to_string(), "name".to_string()]);
+        assert_eq!(values, vec!["2".to_string(), "bob".to_string()]);
+        assert!(capture_record_detail(&columns, &rows, 2).is_none());
+        assert!(capture_record_detail(&columns, &rows, 0).is_some());
+    }
 
     #[test]
     fn alias_label_falls_back_when_blank_or_missing() {

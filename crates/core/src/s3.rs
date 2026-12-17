@@ -94,19 +94,37 @@ impl S3Config {
         self.url_style.as_deref().unwrap_or(DEFAULT_S3_URL_STYLE)
     }
 
+    /// Returns the endpoint in the bare `host[:port]` form DuckDB expects:
+    /// trimmed, without an explicit `http(s)://` scheme and without trailing
+    /// slashes. DuckDB builds request URLs as `{proto}://{endpoint}/{bucket}`,
+    /// so a scheme or trailing slash would yield malformed URLs like
+    /// `http://127.0.0.1:9000//bucket/` and bogus hostname resolution errors.
+    pub fn normalized_endpoint(&self) -> Option<String> {
+        self.endpoint.as_deref().map(|raw| {
+            let trimmed = raw.trim().trim_end_matches('/');
+            trimmed
+                .strip_prefix("https://")
+                .or_else(|| trimmed.strip_prefix("http://"))
+                .unwrap_or(trimmed)
+                .trim_end_matches('/')
+                .to_string()
+        })
+    }
+
     /// DuckDB `SET` statements for this configuration.
     ///
     /// Nothing is emitted when no variable is set. Otherwise every effective
     /// value is set, falling back to the documented defaults for variables
     /// that were omitted, so e.g. setting only the endpoint still selects
-    /// path-style access for MinIO.
+    /// path-style access for MinIO. The endpoint is normalized via
+    /// [`Self::normalized_endpoint`] before being handed to DuckDB.
     pub fn set_statements(&self) -> Vec<String> {
         if !self.is_configured() {
             return Vec::new();
         }
         let mut stmts = Vec::new();
-        if let Some(v) = &self.endpoint {
-            stmts.push(format!("SET s3_endpoint = {}", sql_string_literal(v)));
+        if let Some(v) = self.normalized_endpoint() {
+            stmts.push(format!("SET s3_endpoint = {}", sql_string_literal(&v)));
         }
         if let Some(v) = &self.access_key_id {
             stmts.push(format!("SET s3_access_key_id = {}", sql_string_literal(v)));
@@ -437,6 +455,39 @@ mod tests {
         assert!(stmts.contains("s3_region = 'cn-north-1'"));
         assert!(stmts.contains("s3_use_ssl = false"));
         assert!(stmts.contains("s3_url_style = 'vhost'"));
+    }
+
+    #[test]
+    fn endpoint_is_normalized_for_duckdb() {
+        // Scheme and trailing slashes must not reach DuckDB's s3_endpoint:
+        // DuckDB joins `{proto}://{endpoint}/{bucket}` and would otherwise
+        // request e.g. `http://127.0.0.1:9000//bucket/` (double slash).
+        let cfg = S3Config::from_lookup(lookup(&[(
+            ENV_S3_ENDPOINT,
+            "  http://127.0.0.1:9000/  ",
+        )]))
+        .unwrap();
+        assert_eq!(cfg.normalized_endpoint().as_deref(), Some("127.0.0.1:9000"));
+        let stmts = cfg.set_statements().join("; ");
+        assert!(
+            stmts.contains("s3_endpoint = '127.0.0.1:9000'"),
+            "{stmts}"
+        );
+        assert!(!stmts.contains("http://"), "{stmts}");
+
+        let cfg = S3Config::from_lookup(lookup(&[(
+            ENV_S3_ENDPOINT,
+            "https://minio.example.com",
+        )]))
+        .unwrap();
+        assert_eq!(
+            cfg.normalized_endpoint().as_deref(),
+            Some("minio.example.com")
+        );
+
+        // Bare host:port stays untouched.
+        let cfg = S3Config::from_lookup(lookup(&[(ENV_S3_ENDPOINT, "127.0.0.1:9000")])).unwrap();
+        assert_eq!(cfg.normalized_endpoint().as_deref(), Some("127.0.0.1:9000"));
     }
 
     #[test]

@@ -5,8 +5,12 @@ edition = "2024"
 description = "DuckAnything GUI — query local data files via DuckDB"
 license = "MIT"
 
+# NOTE: bin name must differ from the CLI crate's `duckanything` beyond case:
+# macOS APFS is case-insensitive, so `DuckAnything` and `duckanything` would be
+# the same file in the shared target dir and the two binaries would clobber
+# each other. Hence the design-doc fallback name.
 [[bin]]
-name = "DuckAnything"
+name = "duckanything-gui"
 path = "src/main.rs"
 
 [dependencies]

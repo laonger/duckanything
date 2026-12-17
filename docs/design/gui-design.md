@@ -43,12 +43,13 @@ crates/core/               ← lib "duckanything-core"：engine, error, format,
 crates/mcp/                ← lib "duckanything-mcp"：server, tools, http_compat
                              （现 src/mcp/*，依赖 core）
 crates/cli/                ← bin "duckanything"：main.rs, cli.rs（依赖 core + mcp）
-crates/gui/                ← bin "DuckAnything"：新 GUI（依赖 core）
+crates/gui/                ← bin "duckanything-gui"：新 GUI（依赖 core）
 ```
 
-- CLI 二进制名保持 `duckanything`，命令行用法零影响；GUI 二进制名 `DuckAnything`
-  （应用显示名同为 DuckAnything）。注意 macOS 文件系统大小写不敏感，
-  `target/` 下两个二进制仅大小写不同——若构建冲突，GUI bin 回退为 `duckanything-gui`。
+- CLI 二进制名保持 `duckanything`，命令行用法零影响；GUI 二进制名 `duckanything-gui`
+  （应用显示名/窗口标题仍为 DuckAnything）。注意 macOS 文件系统大小写不敏感，
+  `DuckAnything` 与 `duckanything` 在同一 target 目录是同一个文件，两个二进制会互相
+  覆盖（实测硬链接同 inode）——因此直接采用设计预留的回退名 `duckanything-gui`。
 - 依赖方向：`cli → mcp → core`，`gui → core`；MCP/CLI 与 GUI 互不依赖。
 - 拆分是纯移动 + Cargo.toml 改写，不改任何逻辑代码。
 
@@ -300,4 +301,4 @@ GUI 自己负责保存与恢复：
    endpoint/access key/secret key/region/use_ssl/url_style），不再有独立的 ⚙ S3 设置对话框；
    存 `~/.config/duckanything/data_sources.toml`；Engine 需支持显式传入 `S3Config`
    （不再只读环境变量），连接配置变更后重建 Engine 并恢复挂载
-5. ~~应用名/图标~~ → 已定：GUI 应用名/二进制名 `DuckAnything`，CLI 保持 `duckanything`
+5. ~~应用名/图标~~ → 已定：GUI 应用显示名 `DuckAnything`，二进制名 `duckanything-gui`（macOS 大小写不敏感与 CLI bin 冲突，见上），CLI 保持 `duckanything`

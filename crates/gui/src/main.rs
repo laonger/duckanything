@@ -2705,10 +2705,22 @@ impl Render for AppState {
     }
 }
 
+// Cmd+Q / Cmd+W: gpui apps have no default bindings — declare actions, bind
+// keys and register app-level handlers in `main`. Cmd+W quits the whole app
+// (single-window utility; the in-process MCP server must not outlive the UI).
+gpui_kit::actions!(duckanything, [QuitApp, CloseWindow]);
+
 fn main() {
     gpui_kit::application()
         .with_assets(gpui_kit::assets::Assets)
         .run(|cx| {
+            cx.bind_keys([
+                gpui_kit::KeyBinding::new("cmd-q", QuitApp, None),
+                gpui_kit::KeyBinding::new("cmd-w", CloseWindow, None),
+            ]);
+            cx.on_action(|_: &QuitApp, cx| cx.quit());
+            cx.on_action(|_: &CloseWindow, cx| cx.quit());
+
             gpui_kit::init(cx);
             gpui_kit::component::Theme::change(gpui_kit::component::ThemeMode::Dark, None, cx);
             // Dark default paints input fields at 30% of the `input` token

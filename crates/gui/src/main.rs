@@ -19,6 +19,7 @@ use gpui_kit::component::Sizable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
+use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::table::{Column, DataTable, TableDelegate, TableEvent, TableState};
 use gpui_kit::prelude::*;
@@ -1097,6 +1098,29 @@ impl AppState {
         cx.notify();
     }
 
+    /// Adds an `s3://` file from the browser's right-click menu as a data
+    /// source: mounts it in the engine (httpfs + S3 settings are applied on
+    /// first remote mount) and appends the record to `data_sources.toml`.
+    fn add_s3_source(&mut self, path: String, cx: &mut Context<Self>) {
+        match add_mount(&self.engine, &self.base, &mut self.config, &path, None) {
+            Ok(info) => {
+                self.outcomes.push(RestoreOutcome {
+                    record: MountRecord {
+                        path: path.clone(),
+                        alias: None,
+                    },
+                    mounted: Some(info),
+                    error: None,
+                });
+                self.notice = None;
+            }
+            Err(e) => {
+                self.notice = Some(e.to_string());
+            }
+        }
+        cx.notify();
+    }
+
     fn remove_source(&mut self, path: &str, cx: &mut Context<Self>) {
         match remove_mount(&self.engine, &self.base, &mut self.config, path) {
             Ok(()) => {
@@ -1631,8 +1655,7 @@ impl AppState {
             let icon = if is_dir { "📁" } else { "📄" };
             let label = format!("{icon} {}", display_name(&self.browser.prefix, entry));
             let click_entry = entry.clone();
-            rows.push(
-                div()
+            let row = div()
                     .id(format!("browser-entry-{idx}"))
                     .flex()
                     .flex_row()
@@ -1657,8 +1680,28 @@ impl AppState {
                             this.set_sql(&sql, window, cx);
                             this.run_current_query(cx);
                         }
-                    })),
-            );
+                    }));
+            // File rows get a right-click menu to add the object as a data
+            // source (dirs only drill in, so they get no menu).
+            let row = if is_dir {
+                row.into_any_element()
+            } else {
+                let menu_entry = entry.clone();
+                let entity = cx.entity();
+                row.context_menu(move |menu, _, _| {
+                    let entry = menu_entry.clone();
+                    let entity = entity.clone();
+                    menu.item(PopupMenuItem::new("添加到数据源").on_click(
+                        move |_, _, cx| {
+                            let entry = entry.clone();
+                            let entity = entity.clone();
+                            entity.update(cx, |this, cx| this.add_s3_source(entry, cx));
+                        },
+                    ))
+                })
+                .into_any_element()
+            };
+            rows.push(row);
         }
 
         let body: AnyElement = if self.browser_loading {

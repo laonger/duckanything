@@ -1128,6 +1128,71 @@ impl AppState {
                 )
         });
 
+        // The configured S3 connection is shown as a source row above the
+        // mounted files: clicking it opens the MinIO browser at the bucket
+        // root, the ✎ button opens the add-source dialog on the S3 tab.
+        let s3_config = self.config.s3.as_ref().and_then(s3_section_to_config);
+        let s3_row = s3_config.map(|s3| {
+            let endpoint = s3.normalized_endpoint().unwrap_or_default();
+            div()
+                .id("source-row-s3")
+                .group("source-row-s3")
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap_1()
+                .px(px(8.0))
+                .py(px(4.0))
+                .rounded(px(4.0))
+                .cursor_pointer()
+                .hover(|style| style.bg(rgb(BG_ROW_HOVER)))
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.browser_collapsed = false;
+                    this.open_browser_prefix("s3://", window, cx);
+                }))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .min_w_0()
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(rgb(TEXT))
+                                .truncate()
+                                .child("🪣 S3"),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(TEXT_MUTED))
+                                .truncate()
+                                .child(endpoint),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .opacity(0.0)
+                        .group_hover("source-row-s3", |style| style.opacity(1.0))
+                        .child(
+                            Button::new("source-edit-s3")
+                                .label("✎")
+                                .ghost()
+                                .compact()
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.open_add_dialog(window, cx);
+                                    this.dialog.tab = 1;
+                                    cx.notify();
+                                })),
+                        ),
+                )
+        });
+
         div()
             .w(px(180.0))
             .h_full()
@@ -1142,7 +1207,7 @@ impl AppState {
                     .flex_row()
                     .items_center()
                     .justify_between()
-                    .child(div().text_sm().text_color(rgb(TEXT)).child("文件"))
+                    .child(div().text_sm().text_color(rgb(TEXT)).child("Datasets"))
                     .child(
                         Button::new("sidebar-collapse")
                             .label("◂")
@@ -1166,6 +1231,7 @@ impl AppState {
                     .flex_1()
                     .min_h_0()
                     .overflow_hidden()
+                    .children(s3_row)
                     .children(rows),
             )
             .child(

@@ -1,4 +1,6 @@
-# DuckAnything
+<p align="center"><img src="assets/duckanything.png" width="128" alt="DuckAnything 图标"></p>
+
+<h1 align="center">DuckAnything</h1>
 
 一个桌面数据查询工具：把本地文件（CSV / JSON / Parquet / SQLite / DuckDB 数据库）和 S3 / MinIO 上的对象挂载为数据源，直接用 SQL 查询，无需写任何代码。
 

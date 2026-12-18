@@ -3493,6 +3493,10 @@ fn main() {
             // the token so inputs read as distinct fields.
             gpui_kit::component::Theme::update(cx, |theme| {
                 theme.input = rgb(0x4a4d55).into();
+                // Line-number gutter: gray tone close to the SQL editor box.
+                let mut style = (*theme.highlight_theme).clone();
+                style.style.editor_gutter_background = Some(rgb(0x2a2d33).into());
+                theme.highlight_theme = Arc::new(style);
             });
 
             let base = config_base();

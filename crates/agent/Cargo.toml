@@ -1,0 +1,17 @@
+[package]
+name = "duckanything-agent"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "ReAct natural-language-to-SQL agent core for DuckAnything"
+
+[dependencies]
+duckanything-core = { path = "../core" }
+chrono = "0.4"
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+
+[dev-dependencies]
+httpmock = "0.9"

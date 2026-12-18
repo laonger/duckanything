@@ -230,7 +230,19 @@ impl OpenAiCompatClient {
                     _ => Err(AgentError::Http { status, message }),
                 }
             }
-            OpenAIError::JSONDeserialize(_, raw) => parse_chat_response(&raw),
+            // The SDK collapses "non-2xx with an unparseable body" and
+            // "2xx with an unparseable body" into this variant without the
+            // status. An empty body is almost always a 4xx (most commonly a
+            // 404 from a wrong path — 5xx bodies arrive via ApiError with
+            // their status intact), so surface it as NotFound instead of the
+            // misleading "无法解析模型响应" copy.
+            OpenAIError::JSONDeserialize(_, raw) => {
+                if raw.trim().is_empty() {
+                    Err(AgentError::NotFound("响应体为空".to_string()))
+                } else {
+                    parse_chat_response(&raw)
+                }
+            }
             other => Err(AgentError::Network(other.to_string())),
         }
     }
@@ -598,6 +610,25 @@ mod tests {
         mock_404.assert();
         assert!(matches!(err, AgentError::NotFound(_)), "{err:?}");
         assert!(err.to_string().contains("404"));
+
+        // 404 with an EMPTY body (e.g. opencode gateway without /v1):
+        // the SDK cannot parse the error body and drops the status, so the
+        // JSONDeserialize fallback must surface NotFound, not InvalidResponse.
+        let mock_404_empty = server.mock(|when, then| {
+            when.method(POST).path("/empty404/chat/completions");
+            then.status(404);
+        });
+        let client = OpenAiCompatClient::new(&config(format!(
+            "{}/empty404",
+            server.base_url()
+        )))
+        .unwrap();
+        let err = client
+            .chat(&[ChatMessage::user("hi")], &tool_schemas())
+            .unwrap_err();
+        mock_404_empty.assert();
+        assert!(matches!(err, AgentError::NotFound(_)), "{err:?}");
+        assert!(err.to_string().contains("404"), "{err}");
 
         // Timeout -> Timeout
         let mock_slow = server.mock(|when, then| {

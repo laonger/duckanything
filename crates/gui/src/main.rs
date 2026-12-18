@@ -5,7 +5,9 @@
 //! sidebar lists restored/mounted data sources and opens the dual-tab
 //! "add data source" dialog (file / S3).
 
+use std::cell::Cell;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -14,7 +16,7 @@ use duckanything_core::engine::FileFormat;
 use duckanything_core::format::{QueryResult, cell_to_string};
 use duckanything_core::security::Config;
 use duckanything_mcp::server::EngineSlot;
-use gpui_kit::base::SelectableText;
+use gpui_kit::base::{ElementExt as _, SelectableText};
 use gpui_kit::component::Disableable as _;
 use gpui_kit::component::Sizable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -25,8 +27,9 @@ use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::table::{Column, DataTable, TableDelegate, TableEvent, TableState};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, App, AppContext, ClickEvent, ClipboardItem, Entity, PathPromptOptions,
-    Subscription, TextStyleRefinement, Window, WindowOptions, div, px, rems, rgb, rgba,
+    AnyElement, App, AppContext, ClickEvent, ClipboardItem, DragMoveEvent, Entity, MouseButton,
+    PathPromptOptions, Subscription, TextStyleRefinement, Window, WindowOptions, div, px, rems,
+    rgb, rgba,
 };
 
 use crate::agent::{AgentUi, FocusArea};
@@ -36,6 +39,9 @@ use crate::browser::{
 };
 use crate::ds::{
     DataSourcesConfig, MountRecord, S3Section, s3_section_to_config, unique_connection_id,
+};
+use crate::layout::{
+    Divider, PanelHeights, RESULTS_MAX, RESULTS_MIN, apply_divider_drag, initial_heights,
 };
 use crate::mcp_panel::{
     HEALTH_TIMEOUT, LOG_LEVELS, McpService, McpStatus, endpoint_urls, stdio_snippet,
@@ -60,6 +66,21 @@ const TEXT: u32 = 0xe6e6e6;
 const TEXT_MUTED: u32 = 0x9aa0a6;
 const TEXT_ERROR: u32 = 0xff6b6b;
 const TEXT_DISABLED: u32 = 0x7a7f88;
+
+/// Payload of an active main-panel divider drag. `last_y` is shared with the
+/// drag ghost's clone so `on_drag_move` can turn absolute mouse positions
+/// into incremental vertical deltas.
+#[derive(Clone)]
+struct DividerDrag {
+    divider: Divider,
+    last_y: Rc<Cell<f32>>,
+}
+
+impl Render for DividerDrag {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+    }
+}
 
 /// Form state of the "add data source" dialog (dual tab: 文件 / S3).
 struct AddDialog {
@@ -172,6 +193,13 @@ struct AppState {
     outcomes: Vec<RestoreOutcome>,
     /// Multi-line SQL editor state.
     sql_input: Entity<TextareaState>,
+    /// Height in pixels of the SQL editor textarea; dragged via the divider
+    /// between the Agent panel and the editor (clamped to `layout::SQL_EDITOR_*`).
+    sql_editor_height: f32,
+    /// Last measured height of the results area. The area itself stays a
+    /// `flex_1` child so it absorbs window resizes; this lets the SQL/results
+    /// divider stop at `RESULTS_MIN`/`RESULTS_MAX` against its real height.
+    results_height: Rc<Cell<f32>>,
     /// Agent panel state: question box, live status, config and settings dialog.
     agent: AgentUi,
     /// A page query (or its background `count(*)`) is in flight.
@@ -528,6 +556,7 @@ impl AppState {
         });
 
         let engine_slot = EngineSlot::new(Arc::clone(&engine));
+        let initial_heights = initial_heights();
 
         Self {
             engine,
@@ -536,6 +565,8 @@ impl AppState {
             base,
             outcomes,
             sql_input,
+            sql_editor_height: initial_heights.sql_editor,
+            results_height: Rc::new(Cell::new(initial_heights.results)),
             agent,
             running: false,
             pagination: Pagination::new(PAGE_SIZE),
@@ -1920,6 +1951,63 @@ impl AppState {
             .into_any_element()
     }
 
+    /// Applies an incremental vertical drag delta to the two regions next to
+    /// `divider`, stopping at their bounds.
+    fn drag_divider(&mut self, divider: Divider, delta_y: f32, cx: &mut Context<Self>) {
+        let before = PanelHeights {
+            agent_question: self.agent.question_height,
+            sql_editor: self.sql_editor_height,
+            results: self.results_height.get(),
+        };
+        let after = apply_divider_drag(before, divider, delta_y);
+        if after == before {
+            return;
+        }
+        self.agent.question_height = after.agent_question;
+        self.sql_editor_height = after.sql_editor;
+        if divider == Divider::SqlResults {
+            self.results_height.set(after.results);
+        }
+        cx.notify();
+    }
+
+    /// Renders a draggable separator between two main-panel regions. The 6px
+    /// band is the hit area (row-resize cursor, hover highlight) and the
+    /// visible line is 1px. Dragging uses GPUI's drag gesture; the main
+    /// container's `on_drag_move` turns it into height deltas.
+    fn render_panel_divider(
+        &self,
+        id: &'static str,
+        divider: Divider,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let drag = DividerDrag {
+            divider,
+            last_y: Rc::new(Cell::new(0.0)),
+        };
+        div()
+            .id(id)
+            .w_full()
+            .h(px(6.0))
+            .flex_none()
+            .flex()
+            .items_center()
+            .cursor_row_resize()
+            .occlude()
+            .hover(|style| style.bg(rgb(BG_ROW_HOVER)))
+            .child(div().w_full().h(px(1.0)).bg(rgb(BG_TAB_ACTIVE)))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|_, _, _, cx| cx.stop_propagation()),
+            )
+            .on_drag(drag, |drag, _, window, cx| {
+                drag.last_y.set(window.mouse_position().y.as_f32());
+                cx.stop_propagation();
+                cx.new(|_| drag.clone())
+            })
+            .into_any_element()
+    }
+
     fn render_main(&self, cx: &Context<Self>) -> AnyElement {
         let run_label = if self.running {
             "执行中…"
@@ -1955,12 +2043,21 @@ impl AppState {
             .child(
                 Textarea::new(&self.sql_input)
                     .aria_label("SQL 编辑器")
-                    .h(px(60.0))
+                    .h(px(self.sql_editor_height))
                     .w_full(),
             );
 
+        let sql_region = div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .flex_shrink_0()
+            .gap_2()
+            .child(toolbar)
+            .child(editor);
+
         let has_columns = !self.table.read(cx).delegate().columns.is_empty();
-        let results: AnyElement = if has_columns {
+        let results_content: AnyElement = if has_columns {
             div()
                 .flex_1()
                 .min_h_0()
@@ -1988,6 +2085,23 @@ impl AppState {
                 .into_any_element()
         };
 
+        // The results area is the flexible slot that absorbs window resizes;
+        // its measured height feeds divider clamping so it stays within
+        // RESULTS_MIN..=RESULTS_MAX.
+        let results_measure = self.results_height.clone();
+        let results_region = div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h(px(RESULTS_MIN))
+            .max_h(px(RESULTS_MAX))
+            .min_w_0()
+            .w_full()
+            .child(results_content)
+            .on_prepaint(move |bounds, _, _| {
+                results_measure.set(bounds.size.height.as_f32());
+            });
+
         let page_label = match self.pagination.page_count() {
             Some(pages) => format!("第 {}/{} 页", self.pagination.page + 1, pages),
             None => format!("第 {} 页", self.pagination.page + 1),
@@ -1997,6 +2111,7 @@ impl AppState {
         let pagination_bar = div()
             .flex()
             .flex_row()
+            .flex_shrink_0()
             .items_center()
             .gap_2()
             .child(
@@ -2036,14 +2151,37 @@ impl AppState {
             .min_h_0()
             .flex()
             .flex_col()
-            .gap_2()
+            .gap_1()
             .p_4()
             .bg(rgb(BG_MAIN))
             .child(self.render_agent_panel(cx))
-            .child(toolbar)
-            .child(editor)
-            .child(results)
+            .child(self.render_panel_divider(
+                "divider-agent-sql",
+                Divider::AgentSql,
+                cx,
+            ))
+            .child(sql_region)
+            .child(self.render_panel_divider(
+                "divider-sql-results",
+                Divider::SqlResults,
+                cx,
+            ))
+            .child(results_region)
             .child(pagination_bar)
+            .on_drag_move::<DividerDrag>(cx.listener(
+                |this, event: &DragMoveEvent<DividerDrag>, _window, cx| {
+                    let (divider, delta_y) = {
+                        let drag = event.drag(cx);
+                        let y = event.event.position.y.as_f32();
+                        let delta_y = y - drag.last_y.replace(y);
+                        (drag.divider, delta_y)
+                    };
+                    cx.stop_propagation();
+                    if delta_y != 0.0 {
+                        this.drag_divider(divider, delta_y, cx);
+                    }
+                },
+            ))
             .into_any_element()
     }
 
@@ -3088,6 +3226,7 @@ mod agent;
 mod agent_config;
 mod browser;
 mod ds;
+mod layout;
 mod mcp_panel;
 mod query;
 mod sources;

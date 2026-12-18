@@ -26,7 +26,7 @@ use gpui_kit::prelude::*;
 use gpui_kit::{AnyElement, Context, Entity, Window, div, px, rgb, rgba};
 
 use crate::agent_config::{is_configured, save};
-use crate::{AppState, BG_DIALOG, BG_EDITOR, TEXT, TEXT_ERROR, TEXT_MUTED, field_label};
+use crate::{AppState, BG_DIALOG, BG_EDITOR, TEXT, TEXT_ERROR, TEXT_MUTED, field_label, layout};
 
 /// Guide-state copy shown while Base URL or Model is missing.
 pub(crate) const GUIDE_TEXT: &str =
@@ -481,6 +481,9 @@ pub(crate) struct AgentSettingsFields {
 /// All Agent-panel state owned by [`AppState`].
 pub(crate) struct AgentUi {
     pub(crate) question: Entity<TextareaState>,
+    /// Height in pixels of the Agent question box; dragged via the divider
+    /// below the panel (clamped to `layout::AGENT_QUESTION_*`).
+    pub(crate) question_height: f32,
     pub(crate) config: AgentConfig,
     pub(crate) running: bool,
     pub(crate) status: Option<String>,
@@ -522,9 +525,11 @@ impl AgentUi {
                 cx,
             )
         });
+        let initial_heights = layout::initial_heights();
         let send_samples = config.send_samples;
         Self {
             question,
+            question_height: initial_heights.agent_question,
             config,
             running: false,
             status: None,
@@ -861,6 +866,7 @@ impl AppState {
             .w_full()
             .flex()
             .flex_col()
+            .flex_shrink_0()
             .gap_2()
             .child(header)
             .child(
@@ -872,7 +878,7 @@ impl AppState {
                     .child(
                         Textarea::new(&self.agent.question)
                             .aria_label("询问 Agent")
-                            .h(px(64.0))
+                            .h(px(self.agent.question_height))
                             .w_full()
                             .disabled(disabled),
                     ),

@@ -779,7 +779,11 @@ impl AppState {
                     )
                     .child(
                         Button::new("agent-send")
-                            .label(if running { "发送中…" } else { "发送" })
+                            .label(if running {
+                                "发送中…".to_string()
+                            } else {
+                                "➤ 发送 ⌘⏎".to_string()
+                            })
                             .primary()
                             .xsmall()
                             .compact()

@@ -164,6 +164,17 @@ pub struct OpenAiCompatClient {
     timeout: Duration,
 }
 
+/// Returns `true` when the base URL's last path segment is a version segment
+/// like `v1`, `v3`, `v4` (智谱 `/v4`, 火山 Ark `/api/plan/v3`). Such base URLs
+/// already point at the API root and must not get another `/v1` appended.
+fn is_versioned_base_url(url: &str) -> bool {
+    url.rsplit('/').next().is_some_and(|seg| {
+        seg.len() > 1
+            && seg.starts_with('v')
+            && seg[1..].chars().all(|c| c.is_ascii_digit())
+    })
+}
+
 impl OpenAiCompatClient {
     /// Builds a client with the default 60s timeout.
     pub fn new(config: &AgentConfig) -> Result<Self, AgentError> {
@@ -172,20 +183,29 @@ impl OpenAiCompatClient {
 
     /// Builds a client with a custom timeout (used by tests).
     pub fn with_timeout(config: &AgentConfig, timeout: Duration) -> Result<Self, AgentError> {
-        let base = config.base_url.trim().trim_end_matches('/');
-        if base.is_empty() {
+        let trimmed = config.base_url.trim().trim_end_matches('/');
+        if trimmed.is_empty() {
             return Err(AgentError::Config("Base URL 不能为空".to_string()));
         }
         if config.model.trim().is_empty() {
             return Err(AgentError::Config("Model 不能为空".to_string()));
         }
+        // async-openai concatenates `api_base + "/chat/completions"` verbatim,
+        // so a plain base URL needs `/v1` appended; base URLs that already end
+        // in a version segment (智谱 `/v4`, 火山 Ark `/api/plan/v3`, opencode
+        // `/v1`) are used as-is.
+        let base = if is_versioned_base_url(trimmed) {
+            trimmed.to_string()
+        } else {
+            format!("{trimmed}/v1")
+        };
         let http = reqwest::Client::builder()
             .timeout(timeout)
             .build()
             .map_err(|e| AgentError::Network(format!("无法初始化 HTTP 客户端: {e}")))?;
         let openai_config = OpenAIConfig::new()
             .with_api_key(config.api_key.clone())
-            .with_api_base(base);
+            .with_api_base(base.clone());
         // `with_http_client` installs async-openai's default retry layer (3 retries
         // on 429/5xx/connect errors). We bypass it to keep one request per call.
         let client = Client::with_config(openai_config)
@@ -557,7 +577,7 @@ mod tests {
     fn llm_parses_plain_text_response() {
         let server = MockServer::start();
         let mock = server.mock(|when, then| {
-            when.method(POST).path("/chat/completions");
+            when.method(POST).path("/v1/chat/completions");
             then.status(200)
                 .header("content-type", "application/json")
                 .json_body(json!({
@@ -576,12 +596,67 @@ mod tests {
     }
 
     #[test]
+    fn llm_versioned_base_url_used_as_is() {
+        // 智谱等厂商的 base URL 以 /v4 结尾：不得重复追加 /v1。
+        let server = MockServer::start();
+        let mock = server.mock(|when, then| {
+            when.method(POST).path("/v4/chat/completions");
+            then.status(200)
+                .header("content-type", "application/json")
+                .json_body(json!({
+                    "choices": [{
+                        "message": { "role": "assistant", "content": "ok" }
+                    }]
+                }));
+        });
+        let client = OpenAiCompatClient::new(&config(format!("{}/v4", server.base_url())))
+            .unwrap();
+        let response = client.chat(&[ChatMessage::user("hi")], &tool_schemas()).unwrap();
+        mock.assert();
+        assert_eq!(response.content.as_deref(), Some("ok"));
+    }
+
+    #[test]
+    fn llm_versioned_base_url_with_path_prefix() {
+        // 火山 Ark 风格：/api/plan/v3 —— 版本段在末尾但前面有路径前缀。
+        let server = MockServer::start();
+        let mock = server.mock(|when, then| {
+            when.method(POST).path("/api/plan/v3/chat/completions");
+            then.status(200)
+                .header("content-type", "application/json")
+                .json_body(json!({
+                    "choices": [{
+                        "message": { "role": "assistant", "content": "ok" }
+                    }]
+                }));
+        });
+        let client =
+            OpenAiCompatClient::new(&config(format!("{}/api/plan/v3", server.base_url()))).unwrap();
+        let response = client.chat(&[ChatMessage::user("hi")], &tool_schemas()).unwrap();
+        mock.assert();
+        assert_eq!(response.content.as_deref(), Some("ok"));
+    }
+
+    #[test]
+    fn is_versioned_base_url_cases() {
+        assert!(is_versioned_base_url("https://open.bigmodel.cn/api/paas/v4"));
+        assert!(is_versioned_base_url("https://ark.cn-beijing.volces.com/api/plan/v3"));
+        assert!(is_versioned_base_url("https://api.deepseek.com/v1"));
+        assert!(is_versioned_base_url("https://x.test/v12"));
+        assert!(!is_versioned_base_url("https://api.openai.com"));
+        assert!(!is_versioned_base_url("https://opencode.ai/inference/go/openai"));
+        assert!(!is_versioned_base_url("https://x.test/v1beta"));
+        assert!(!is_versioned_base_url("https://x.test/v"));
+        assert!(!is_versioned_base_url("https://x.test/version"));
+    }
+
+    #[test]
     fn llm_error_mapping() {
         let server = MockServer::start();
 
         // 401 -> Unauthorized
         let mock_401 = server.mock(|when, then| {
-            when.method(POST).path("/unauthorized/chat/completions");
+            when.method(POST).path("/unauthorized/v1/chat/completions");
             then.status(401).body("{\"error\":{\"message\":\"invalid api key\"}}");
         });
         let client = OpenAiCompatClient::new(&config(format!(
@@ -598,7 +673,7 @@ mod tests {
 
         // 404 -> NotFound
         let mock_404 = server.mock(|when, then| {
-            when.method(POST).path("/missing/chat/completions");
+            when.method(POST).path("/missing/v1/chat/completions");
             then.status(404)
                 .body("{\"error\":{\"message\":\"model not found\"}}");
         });
@@ -615,7 +690,7 @@ mod tests {
         // the SDK cannot parse the error body and drops the status, so the
         // JSONDeserialize fallback must surface NotFound, not InvalidResponse.
         let mock_404_empty = server.mock(|when, then| {
-            when.method(POST).path("/empty404/chat/completions");
+            when.method(POST).path("/empty404/v1/chat/completions");
             then.status(404);
         });
         let client = OpenAiCompatClient::new(&config(format!(
@@ -632,7 +707,7 @@ mod tests {
 
         // Timeout -> Timeout
         let mock_slow = server.mock(|when, then| {
-            when.method(POST).path("/slow/chat/completions");
+            when.method(POST).path("/slow/v1/chat/completions");
             then.status(200)
                 .header("content-type", "application/json")
                 .body("{}")
@@ -652,7 +727,7 @@ mod tests {
 
         // Non-JSON 200 response -> InvalidResponse
         let mock_bad = server.mock(|when, then| {
-            when.method(POST).path("/bad/chat/completions");
+            when.method(POST).path("/bad/v1/chat/completions");
             then.status(200)
                 .header("content-type", "application/json")
                 .body("<html>not json</html>");
@@ -671,7 +746,7 @@ mod tests {
     fn llm_other_http_error_and_config_validation() {
         let server = MockServer::start();
         let mock_500 = server.mock(|when, then| {
-            when.method(POST).path("/err/chat/completions");
+            when.method(POST).path("/err/v1/chat/completions");
             then.status(500).body("server exploded");
         });
         let client =

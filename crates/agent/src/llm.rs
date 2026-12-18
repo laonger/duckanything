@@ -1,14 +1,30 @@
 //! OpenAI-compatible chat completion client.
 //!
 //! `LlmClient` is the seam the ReAct loop talks to; `OpenAiCompatClient` is
-//! the production implementation using `reqwest` blocking (the GUI runs it on
-//! a background thread, so this crate does not depend on a tokio runtime).
-//! OpenAI tool-calling wire types live here as well.
+//! the production implementation backed by the `async-openai` crate. The
+//! public interface stays synchronous: the client embeds a single-threaded
+//! tokio runtime and drives async requests with `block_on` (the GUI calls it
+//! from a background thread). OpenAI tool-calling wire types live here too.
 
 use std::time::Duration;
 
+use async_openai::config::OpenAIConfig;
+use async_openai::error::OpenAIError;
+use async_openai::middleware::ReqwestService;
+use async_openai::types::chat::{
+    ChatCompletionMessageToolCalls, ChatCompletionRequestAssistantMessage,
+    ChatCompletionRequestAssistantMessageContent, ChatCompletionRequestMessage,
+    ChatCompletionRequestSystemMessage, ChatCompletionRequestSystemMessageContent,
+    ChatCompletionRequestToolMessage, ChatCompletionRequestToolMessageContent,
+    ChatCompletionRequestUserMessage, ChatCompletionRequestUserMessageContent,
+    ChatCompletionResponseMessage, ChatCompletionToolChoiceOption, ChatCompletionTools,
+    CreateChatCompletionRequestArgs, CreateChatCompletionResponse, ToolChoiceOptions,
+};
+use async_openai::Client;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
-use serde_json::{Value, json};
+use serde_json::Value;
+#[cfg(test)]
+use serde_json::json;
 
 use crate::types::{AgentConfig, AgentError};
 
@@ -141,9 +157,9 @@ pub trait LlmClient {
 
 /// Blocking OpenAI-compatible `/chat/completions` client.
 pub struct OpenAiCompatClient {
-    client: reqwest::blocking::Client,
+    client: Client<OpenAIConfig>,
+    runtime: tokio::runtime::Runtime,
     endpoint: String,
-    api_key: String,
     model: String,
     timeout: Duration,
 }
@@ -163,58 +179,173 @@ impl OpenAiCompatClient {
         if config.model.trim().is_empty() {
             return Err(AgentError::Config("Model 不能为空".to_string()));
         }
-        let client = reqwest::blocking::Client::builder()
+        let http = reqwest::Client::builder()
             .timeout(timeout)
             .build()
             .map_err(|e| AgentError::Network(format!("无法初始化 HTTP 客户端: {e}")))?;
+        let openai_config = OpenAIConfig::new()
+            .with_api_key(config.api_key.clone())
+            .with_api_base(base);
+        // `with_http_client` installs async-openai's default retry layer (3 retries
+        // on 429/5xx/connect errors). We bypass it to keep one request per call.
+        let client = Client::with_config(openai_config)
+            .with_http_service(ReqwestService::new(http));
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|e| AgentError::Network(format!("无法初始化异步运行时: {e}")))?;
         Ok(Self {
             client,
+            runtime,
             endpoint: format!("{base}/chat/completions"),
-            api_key: config.api_key.clone(),
             model: config.model.clone(),
             timeout,
         })
     }
 
-    fn map_transport_error(&self, err: reqwest::Error) -> AgentError {
-        if err.is_timeout() {
-            let secs = self.timeout.as_secs_f64().ceil() as u64;
-            AgentError::Timeout(secs.max(1))
-        } else if err.is_connect() {
-            AgentError::Network(format!("无法连接到 {}: {err}", self.endpoint))
-        } else {
-            AgentError::Network(err.to_string())
+    fn map_error(&self, err: OpenAIError) -> Result<AssistantMessage, AgentError> {
+        match err {
+            OpenAIError::Reqwest(e) => {
+                if e.is_timeout() {
+                    let secs = self.timeout.as_secs_f64().ceil() as u64;
+                    Err(AgentError::Timeout(secs.max(1)))
+                } else if e.is_connect() {
+                    Err(AgentError::Network(format!(
+                        "无法连接到 {}: {e}",
+                        self.endpoint
+                    )))
+                } else {
+                    Err(AgentError::Network(e.to_string()))
+                }
+            }
+            OpenAIError::ApiError(resp) => {
+                let status = resp.status_code.as_u16();
+                let message = truncate(&resp.api_error.message, 300);
+                match status {
+                    401 => Err(AgentError::Unauthorized),
+                    404 => Err(AgentError::NotFound(format!(
+                        "{} → {}",
+                        self.endpoint, message
+                    ))),
+                    _ => Err(AgentError::Http { status, message }),
+                }
+            }
+            OpenAIError::JSONDeserialize(_, raw) => parse_chat_response(&raw),
+            other => Err(AgentError::Network(other.to_string())),
         }
     }
 }
 
+fn to_request_message(msg: &ChatMessage) -> Result<ChatCompletionRequestMessage, AgentError> {
+    let text = msg.content.clone().unwrap_or_default();
+    match msg.role.as_str() {
+        "system" => Ok(ChatCompletionRequestMessage::System(
+            ChatCompletionRequestSystemMessage {
+                content: ChatCompletionRequestSystemMessageContent::Text(text),
+                name: None,
+            },
+        )),
+        "user" => Ok(ChatCompletionRequestMessage::User(
+            ChatCompletionRequestUserMessage {
+                content: ChatCompletionRequestUserMessageContent::Text(text),
+                name: None,
+            },
+        )),
+        "assistant" => {
+            let tool_calls = match &msg.tool_calls {
+                Some(calls) if !calls.is_empty() => {
+                    let mut out = Vec::with_capacity(calls.len());
+                    for call in calls {
+                        let value = serde_json::to_value(call).map_err(|e| {
+                            AgentError::Config(format!("工具调用序列化失败: {e}"))
+                        })?;
+                        let parsed =
+                            serde_json::from_value::<ChatCompletionMessageToolCalls>(value)
+                                .map_err(|e| {
+                                    AgentError::Config(format!("工具调用格式无效: {e}"))
+                                })?;
+                        out.push(parsed);
+                    }
+                    Some(out)
+                }
+                _ => None,
+            };
+            Ok(ChatCompletionRequestMessage::Assistant(
+                ChatCompletionRequestAssistantMessage {
+                    content: msg
+                        .content
+                        .clone()
+                        .map(ChatCompletionRequestAssistantMessageContent::Text),
+                    tool_calls,
+                    ..Default::default()
+                },
+            ))
+        }
+        "tool" => Ok(ChatCompletionRequestMessage::Tool(
+            ChatCompletionRequestToolMessage {
+                content: ChatCompletionRequestToolMessageContent::Text(text),
+                tool_call_id: msg.tool_call_id.clone().unwrap_or_default(),
+            },
+        )),
+        other => Err(AgentError::Config(format!("不支持的消息角色: {other}"))),
+    }
+}
+
+fn map_response_message(
+    message: ChatCompletionResponseMessage,
+) -> Result<AssistantMessage, AgentError> {
+    let content = message.content.filter(|s| !s.is_empty());
+    let mut tool_calls = Vec::new();
+    if let Some(calls) = message.tool_calls {
+        for call in calls {
+            if let ChatCompletionMessageToolCalls::Function(tc) = call {
+                tool_calls.push(ToolCallRequest {
+                    id: tc.id,
+                    name: tc.function.name,
+                    arguments: tc.function.arguments,
+                });
+            }
+        }
+    }
+    if content.is_none() && tool_calls.is_empty() {
+        return Err(AgentError::InvalidResponse(
+            "响应中既没有文本内容也没有 tool_calls".to_string(),
+        ));
+    }
+    Ok(AssistantMessage {
+        content,
+        tool_calls,
+    })
+}
+
+fn map_response(response: CreateChatCompletionResponse) -> Result<AssistantMessage, AgentError> {
+    let first = response
+        .choices
+        .into_iter()
+        .next()
+        .ok_or_else(|| AgentError::InvalidResponse("响应 choices 为空".to_string()))?;
+    map_response_message(first.message)
+}
+
 impl LlmClient for OpenAiCompatClient {
     fn chat(&self, messages: &[ChatMessage], tools: &Value) -> Result<AssistantMessage, AgentError> {
-        let body = json!({
-            "model": self.model,
-            "messages": messages,
-            "tools": tools,
-            "tool_choice": "auto",
-        });
-        let response = self
-            .client
-            .post(&self.endpoint)
-            .bearer_auth(&self.api_key)
-            .json(&body)
-            .send()
-            .map_err(|e| self.map_transport_error(e))?;
-        let status = response.status();
-        let text = response
-            .text()
-            .map_err(|e| self.map_transport_error(e))?;
-        match status.as_u16() {
-            401 => Err(AgentError::Unauthorized),
-            404 => Err(AgentError::NotFound(truncate(&text, 300))),
-            code if !(200..300).contains(&code) => Err(AgentError::Http {
-                status: code,
-                message: truncate(&text, 300),
-            }),
-            _ => parse_chat_response(&text),
+        let request_messages = messages
+            .iter()
+            .map(to_request_message)
+            .collect::<Result<Vec<_>, _>>()?;
+        let tool_defs: Vec<ChatCompletionTools> = serde_json::from_value(tools.clone())
+            .map_err(|e| AgentError::Config(format!("工具 schema 无效: {e}")))?;
+        let request = CreateChatCompletionRequestArgs::default()
+            .model(self.model.clone())
+            .messages(request_messages)
+            .tools(tool_defs)
+            .tool_choice(ChatCompletionToolChoiceOption::Mode(ToolChoiceOptions::Auto))
+            .build()
+            .map_err(|e| AgentError::Config(format!("无法构造请求: {e}")))?;
+
+        match self.runtime.block_on(self.client.chat().create(request)) {
+            Ok(response) => map_response(response),
+            Err(err) => self.map_error(err),
         }
     }
 }

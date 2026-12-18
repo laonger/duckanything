@@ -78,8 +78,8 @@ pub fn error_copy(err: &AgentError) -> String {
         AgentError::Unauthorized => {
             "认证失败 (401)：API Key 无效或已过期，请在 ⚙ Agent 设置 中检查".to_string()
         }
-        AgentError::NotFound(_) => {
-            "接口地址不存在 (404)，请检查 Base URL 是否以 /v1 结尾".to_string()
+        AgentError::NotFound(detail) => {
+            format!("接口地址不存在 (404)：{detail}。请检查 Base URL 是否以 /v1 结尾")
         }
         AgentError::Timeout(secs) => {
             format!("请求超时（{secs}s），请检查网络或稍后重试")

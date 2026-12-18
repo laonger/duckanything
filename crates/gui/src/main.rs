@@ -10,6 +10,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use duckanything_core::engine::Engine;
+use duckanything_core::engine::FileFormat;
 use duckanything_core::format::{QueryResult, cell_to_string};
 use duckanything_core::security::Config;
 use duckanything_mcp::server::EngineSlot;
@@ -1538,6 +1539,10 @@ impl AppState {
 
             let click_view = view_name.clone();
             let click_views = outcome.mounted.as_ref().map(|info| info.views.clone());
+            let click_is_db = outcome
+                .mounted
+                .as_ref()
+                .is_some_and(|info| matches!(info.format, FileFormat::Sqlite | FileFormat::DuckDb));
             let click_ok = !failed;
             let click_path = path.clone();
             let edit_path = path.clone();
@@ -1558,10 +1563,15 @@ impl AppState {
                 .cursor_pointer()
                 .hover(|style| style.bg(rgb(BG_ROW_HOVER)))
                 .on_click(cx.listener(move |this, _, window, cx| {
-                    // Multi-table mounts (SQLite/DuckDB databases): the stem
-                    // alone is not queryable, so open the table browser and
-                    // let the user pick a table instead of guessing one.
-                    if click_views.as_ref().is_some_and(|views| views.len() > 1) {
+                    // Database mounts (SQLite/DuckDB): the stem alone is not
+                    // queryable, so open the table browser and let the user
+                    // pick a table — even for single-table files, so the
+                    // behavior is consistent for every database mount.
+                    if click_is_db
+                        || click_views
+                            .as_ref()
+                            .is_some_and(|views| views.len() > 1)
+                    {
                         this.table_browser_path = Some(click_path.clone());
                         this.browser_open = false;
                         cx.notify();

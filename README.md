@@ -1,4 +1,4 @@
-<p align="center"><img src="assets/duckanything.png" width="128" alt="DuckAnything 图标"></p>
+<p align="center"><img src="assets/duckanything_small.png" width="128" alt="DuckAnything 图标"></p>
 
 <h1 align="center">DuckAnything</h1>
 

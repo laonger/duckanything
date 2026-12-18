@@ -22,7 +22,7 @@ use gpui_kit::component::Disableable as _;
 use gpui_kit::component::Sizable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
-use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
+use gpui_kit::component::input::{Editor, EditorState, Input, InputEvent, InputState};
 use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::table::{Column, DataTable, TableDelegate, TableEvent, TableState};
@@ -207,7 +207,7 @@ struct AppState {
     base: PathBuf,
     outcomes: Vec<RestoreOutcome>,
     /// Multi-line SQL editor state.
-    sql_input: Entity<TextareaState>,
+    sql_input: Entity<EditorState>,
     /// Height in pixels of the SQL editor textarea; dragged via the divider
     /// between the Agent panel and the editor (clamped to `layout::SQL_EDITOR_*`).
     sql_editor_height: f32,
@@ -498,7 +498,7 @@ impl AppState {
         let region = cx.new(|cx| InputState::new(window, cx).default_value("us-east-1"));
         let url_style = cx.new(|cx| InputState::new(window, cx).default_value("path"));
 
-        let sql_input = cx.new(|cx| TextareaState::new(window, cx));
+        let sql_input = cx.new(|cx| EditorState::new(window, cx).language("sql"));
         sql_input.update(cx, |state, cx| {
             state.set_placeholder("输入 SQL，⌘⏎ 执行（点击左侧数据源插入模板）", window, cx)
         });
@@ -2151,7 +2151,9 @@ impl AppState {
             .bg(rgb(BG_EDITOR))
             .p_2()
             .child(
-                Textarea::new(&self.sql_input)
+                Editor::new(&self.sql_input)
+                    .appearance(false)
+                    .bordered(false)
                     .aria_label("SQL 编辑器")
                     .h(px(self.sql_editor_height))
                     .w_full(),

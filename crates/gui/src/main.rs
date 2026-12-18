@@ -45,8 +45,8 @@ use crate::query::{
 };
 use crate::sources::{
     RestoreOutcome, SourceError, add_mount, apply_s3_change, build_engine, edit_mount,
-    find_by_path, remove_mount, remove_s3_connection, restore_mounts, template_sql,
-    template_sql_for_views, validate_path_field,
+    find_by_path, remove_mount, remove_s3_connection, restore_mounts, short_view_name,
+    template_sql, template_sql_for_views, validate_path_field,
 };
 
 const BG_MAIN: u32 = 0x1e1f22;
@@ -208,6 +208,11 @@ struct AppState {
     browser_open: bool,
     /// S3 connection id the browser panel is currently browsing.
     browser_connection_id: Option<String>,
+    /// Table browser panel: shows the queryable views of the mounted file at
+    /// this path. Opened by clicking a data source row whose mount has
+    /// multiple tables (SQLite/DuckDB databases); single-table files keep
+    /// the direct "fill SQL" behavior.
+    table_browser_path: Option<String>,
     /// A `list_remote_files` call is in flight.
     browser_loading: bool,
     /// Bumped per listing so stale background results are ignored.
@@ -567,6 +572,7 @@ impl AppState {
             browser_prefix_input,
             browser_open: false,
             browser_connection_id: None,
+            table_browser_path: None,
             browser_loading: false,
             browser_generation: 0,
             mcp_dialog_open: false,
@@ -1401,6 +1407,9 @@ impl AppState {
         match remove_mount(&self.engine, &self.base, &mut self.config, path) {
             Ok(()) => {
                 self.outcomes.retain(|o| o.record.path != path);
+                if self.table_browser_path.as_deref() == Some(path) {
+                    self.table_browser_path = None;
+                }
                 self.notice = None;
                 if let Some(view) = view_name {
                     let sql = self.sql_input.read(cx).value().to_string();
@@ -1444,6 +1453,13 @@ impl AppState {
                 self.outcomes = outcomes;
                 if self.browser_connection_id.as_deref() == Some(id) {
                     self.reset_browser();
+                }
+                if self
+                    .table_browser_path
+                    .as_ref()
+                    .is_some_and(|p| !self.outcomes.iter().any(|o| o.record.path == *p))
+                {
+                    self.table_browser_path = None;
                 }
                 self.notice = None;
                 let hit = sql_before.contains(id)
@@ -1523,6 +1539,7 @@ impl AppState {
             let click_view = view_name.clone();
             let click_views = outcome.mounted.as_ref().map(|info| info.views.clone());
             let click_ok = !failed;
+            let click_path = path.clone();
             let edit_path = path.clone();
             let edit_alias = outcome.record.alias.clone();
             let remove_path = path.clone();
@@ -1541,6 +1558,15 @@ impl AppState {
                 .cursor_pointer()
                 .hover(|style| style.bg(rgb(BG_ROW_HOVER)))
                 .on_click(cx.listener(move |this, _, window, cx| {
+                    // Multi-table mounts (SQLite/DuckDB databases): the stem
+                    // alone is not queryable, so open the table browser and
+                    // let the user pick a table instead of guessing one.
+                    if click_views.as_ref().is_some_and(|views| views.len() > 1) {
+                        this.table_browser_path = Some(click_path.clone());
+                        this.browser_open = false;
+                        cx.notify();
+                        return;
+                    }
                     let sql = match click_views.as_ref() {
                         Some(views) => template_sql_for_views(views, &click_view),
                         None => template_sql(&click_view),
@@ -1645,6 +1671,7 @@ impl AppState {
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.browser_connection_id = Some(click_id.clone());
                             this.browser_open = true;
+                            this.table_browser_path = None;
                             this.open_browser_prefix("s3://", window, cx);
                         }))
                         .child(
@@ -2189,6 +2216,123 @@ impl AppState {
             .into_any_element()
     }
 
+    /// Table browser panel: lists the queryable views of the mounted file at
+    /// [`Self::table_browser_path`], mirroring the S3 file browser panel
+    /// ([`Self::render_browser`]). Single click fills the SQL editor with a
+    /// preview query; double click fills it and runs it immediately.
+    fn render_table_browser(&self, cx: &Context<Self>) -> AnyElement {
+        let Some(path) = self.table_browser_path.as_deref() else {
+            return div().into_any_element();
+        };
+        let Some(outcome) = self.outcomes.iter().find(|o| o.record.path == path) else {
+            // Removed since the panel was opened; the flag is cleared in the
+            // remove flows, this is just a render-time safety net.
+            return div().into_any_element();
+        };
+        let display = alias_or_fallback(
+            outcome.record.alias.as_deref(),
+            &outcome
+                .mounted
+                .as_ref()
+                .map(|info| info.view_name.clone())
+                .unwrap_or_default(),
+        );
+
+        let rows: Vec<AnyElement> = match outcome.mounted.as_ref() {
+            None => vec![
+                div()
+                    .text_xs()
+                    .text_color(rgb(TEXT_MUTED))
+                    .child("（未挂载）")
+                    .into_any_element(),
+            ],
+            Some(info) if info.views.is_empty() => vec![
+                div()
+                    .text_xs()
+                    .text_color(rgb(TEXT_MUTED))
+                    .child("（没有可查询的表）")
+                    .into_any_element(),
+            ],
+            Some(info) => info
+                .views
+                .iter()
+                .enumerate()
+                .map(|(idx, view)| {
+                    let label = short_view_name(view, &info.view_name);
+                    let click_view = view.clone();
+                    div()
+                        .id(format!("table-entry-{idx}"))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .px(px(6.0))
+                        .py(px(4.0))
+                        .rounded(px(4.0))
+                        .cursor_pointer()
+                        .hover(|style| style.bg(rgb(BG_ROW_HOVER)))
+                        .text_xs()
+                        .text_color(rgb(TEXT))
+                        .overflow_hidden()
+                        .child(format!("📄 {label}"))
+                        .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                            this.set_sql(&template_sql(&click_view), window, cx);
+                            this.browser_open = false;
+                            if event.click_count() >= 2 {
+                                this.run_current_query(cx);
+                            } else {
+                                cx.notify();
+                            }
+                        }))
+                        .into_any_element()
+                })
+                .collect(),
+        };
+
+        div()
+            .w(px(200.0))
+            .h_full()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .p_2()
+            .bg(rgb(BG_PANEL))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(rgb(TEXT))
+                            .truncate()
+                            .child(format!("{display} 表")),
+                    )
+                    .child(
+                        Button::new("table-browser-collapse")
+                            .label("◂")
+                            .ghost()
+                            .compact()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.table_browser_path = None;
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scrollbar()
+                    .children(rows),
+            )
+            .into_any_element()
+    }
+
     fn render_status_bar(&self) -> AnyElement {
         let (text, color) = match (&self.query_error, &self.notice) {
             (Some(error), _) => (format!("✗ {error}"), TEXT_ERROR),
@@ -2719,6 +2863,11 @@ impl Render for AppState {
                                 self.browser_connection_id.as_deref(),
                             ))
                         .then(|| self.render_browser(cx)),
+                    )
+                    .children(
+                        self.table_browser_path
+                            .is_some()
+                            .then(|| self.render_table_browser(cx)),
                     )
                     .child(self.render_main(cx))
                     .children(self.detail_open.then(|| self.render_detail_panel(cx))),

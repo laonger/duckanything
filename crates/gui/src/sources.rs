@@ -80,6 +80,16 @@ pub fn template_sql_for_views(views: &[String], view_name: &str) -> String {
     }
 }
 
+/// Display name for a view in the table browser: strips the mount's
+/// `{stem}_` prefix when present (`shop.sqlite` → `shop_items` shows as
+/// `items`), keeping the full name when the view does not start with the
+/// stem.
+pub fn short_view_name<'a>(view: &'a str, stem: &str) -> &'a str {
+    view.strip_prefix(stem)
+        .and_then(|rest| rest.strip_prefix('_'))
+        .unwrap_or(view)
+}
+
 /// Errors surfaced by the source flows (mount failures, config I/O, form
 /// validation). Displayed as notifications by the UI layer.
 #[derive(Debug)]
@@ -465,6 +475,23 @@ mod tests {
             template_sql_for_views(&[], "sales"),
             "SELECT * FROM sales LIMIT 100"
         );
+    }
+
+    #[test]
+    fn short_view_name_strips_stem_prefix() {
+        // SQLite: `shop.sqlite` → views `shop_items`, `shop_orders`.
+        assert_eq!(short_view_name("shop_items", "shop"), "items");
+        assert_eq!(short_view_name("shop_orders", "shop"), "orders");
+        // DuckDB: stem `db` → view `db_schema_table` shows `schema_table`.
+        assert_eq!(
+            short_view_name("db_gaokao3500_sorted_2_gaokao3500_sorted", "db"),
+            "gaokao3500_sorted_2_gaokao3500_sorted"
+        );
+        // View not derived from the stem (or exactly the stem): unchanged.
+        assert_eq!(short_view_name("other", "shop"), "other");
+        assert_eq!(short_view_name("shop", "shop"), "shop");
+        // Stem is a prefix but the next char is not `_`: unchanged.
+        assert_eq!(short_view_name("shopping", "shop"), "shopping");
     }
 
     /// Test 2: add → edit (old unmounted, new mounted, record replaced) →

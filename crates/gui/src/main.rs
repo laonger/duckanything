@@ -1567,11 +1567,7 @@ impl AppState {
                     // queryable, so open the table browser and let the user
                     // pick a table — even for single-table files, so the
                     // behavior is consistent for every database mount.
-                    if click_is_db
-                        || click_views
-                            .as_ref()
-                            .is_some_and(|views| views.len() > 1)
-                    {
+                    if click_is_db || click_views.as_ref().is_some_and(|views| views.len() > 1) {
                         this.table_browser_path = Some(click_path.clone());
                         this.browser_open = false;
                         cx.notify();

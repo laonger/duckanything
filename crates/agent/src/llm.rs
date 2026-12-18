@@ -236,6 +236,28 @@ fn is_versioned_base_url(url: &str) -> bool {
     })
 }
 
+/// Applies user-configured custom headers to an `OpenAIConfig`. Blank pairs
+/// are skipped; an invalid header name/value aborts client construction with
+/// a config error so the problem surfaces before any request is made.
+fn apply_custom_headers(
+    mut cfg: OpenAIConfig,
+    headers: &[(String, String)],
+) -> Result<OpenAIConfig, AgentError> {
+    for (key, value) in headers {
+        let key = key.trim();
+        let value = value.trim();
+        if key.is_empty() || value.is_empty() {
+            continue;
+        }
+        let name = reqwest::header::HeaderName::from_bytes(key.as_bytes())
+            .map_err(|e| AgentError::Config(format!("自定义请求头 {key} 无效: {e}")))?;
+        cfg = cfg
+            .with_header(name, value.to_string())
+            .map_err(|e| AgentError::Config(format!("自定义请求头 {key} 无效: {e}")))?;
+    }
+    Ok(cfg)
+}
+
 impl OpenAiCompatClient {
     /// Builds a client with the default 60s timeout.
     pub fn new(config: &AgentConfig) -> Result<Self, AgentError> {
@@ -264,9 +286,12 @@ impl OpenAiCompatClient {
             .timeout(timeout)
             .build()
             .map_err(|e| AgentError::Network(format!("无法初始化 HTTP 客户端: {e}")))?;
-        let openai_config = OpenAIConfig::new()
-            .with_api_key(config.api_key.clone())
-            .with_api_base(base.clone());
+        let openai_config = apply_custom_headers(
+            OpenAIConfig::new()
+                .with_api_key(config.api_key.clone())
+                .with_api_base(base.clone()),
+            &config.custom_headers,
+        )?;
         let last_status = Arc::new(Mutex::new(None));
         // `with_http_client` installs async-openai's default retry layer (3 retries
         // on 429/5xx/connect errors). We bypass it to keep one request per call,
@@ -285,9 +310,12 @@ impl OpenAiCompatClient {
         // the `/v1` path — remember a fallback client to retry against.
         let (fallback, fallback_endpoint) = match base.strip_suffix("/v1") {
             Some(fb_base) => {
-                let fb_config = OpenAIConfig::new()
-                    .with_api_key(config.api_key.clone())
-                    .with_api_base(fb_base.to_string());
+                let fb_config = apply_custom_headers(
+                    OpenAIConfig::new()
+                        .with_api_key(config.api_key.clone())
+                        .with_api_base(fb_base.to_string()),
+                    &config.custom_headers,
+                )?;
                 let fb_client = Client::with_config(fb_config).with_http_service(StatusRecorder {
                     inner: ReqwestService::new(http.clone()),
                     status: last_status.clone(),
@@ -611,6 +639,7 @@ mod tests {
             api_key: "sk-test".to_string(),
             model: "deepseek-chat".to_string(),
             send_samples: false,
+            custom_headers: Vec::new(),
         }
     }
 
@@ -701,6 +730,41 @@ mod tests {
         assert_eq!(response.tool_calls[0].id, "call_abc");
         assert_eq!(response.tool_calls[0].name, "describe_view");
         assert_eq!(response.tool_calls[0].arguments, "{\"view\":\"sales\"}");
+    }
+
+    #[test]
+    fn llm_sends_custom_headers() {
+        let server = MockServer::start();
+        let mock = server.mock(|when, then| {
+            when.method(POST)
+                .path("/v1/chat/completions")
+                .header("x-opencode-session", "sess-123");
+            then.status(200)
+                .header("content-type", "application/json")
+                .json_body(json!({
+                    "id": "chatcmpl-2",
+                    "object": "chat.completion",
+                    "choices": [{
+                        "index": 0,
+                        "message": {"role": "assistant", "content": "好的"},
+                        "finish_reason": "stop"
+                    }]
+                }));
+        });
+
+        let mut cfg = config(format!("{}/v1/", server.base_url()));
+        cfg.custom_headers = vec![(
+            "x-opencode-session".to_string(),
+            "sess-123".to_string(),
+        )];
+        let client = OpenAiCompatClient::new(&cfg).expect("client should build");
+        client.chat(&[ChatMessage::user("hi")], &tool_schemas()).unwrap();
+        mock.assert();
+
+        // Blank pairs are ignored and never abort construction.
+        let mut blank = config("http://localhost".to_string());
+        blank.custom_headers = vec![("  ".to_string(), "v".to_string())];
+        assert!(OpenAiCompatClient::new(&blank).is_ok());
     }
 
     #[test]

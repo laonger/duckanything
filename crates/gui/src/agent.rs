@@ -24,9 +24,7 @@ use gpui_kit::prelude::*;
 use gpui_kit::{AnyElement, Context, Entity, Window, div, px, rgb, rgba};
 
 use crate::agent_config::{is_configured, save};
-use crate::{
-    AppState, BG_DIALOG, BG_EDITOR, BG_PANEL, TEXT, TEXT_ERROR, TEXT_MUTED, field_label,
-};
+use crate::{AppState, BG_DIALOG, BG_EDITOR, BG_PANEL, TEXT, TEXT_ERROR, TEXT_MUTED, field_label};
 
 /// Guide-state copy shown while Base URL or Model is missing.
 pub(crate) const GUIDE_TEXT: &str =
@@ -257,6 +255,7 @@ pub(crate) struct AgentSettingsForm {
     pub api_key: String,
     pub model: String,
     pub send_samples: bool,
+    pub custom_headers: Vec<(String, String)>,
 }
 
 impl AgentSettingsForm {
@@ -266,6 +265,7 @@ impl AgentSettingsForm {
             api_key: cfg.api_key.clone(),
             model: cfg.model.clone(),
             send_samples: cfg.send_samples,
+            custom_headers: cfg.custom_headers.clone(),
         }
     }
 
@@ -274,12 +274,14 @@ impl AgentSettingsForm {
         api_key: &str,
         model: &str,
         send_samples: bool,
+        custom_headers: Vec<(String, String)>,
     ) -> Self {
         Self {
             base_url: base_url.to_string(),
             api_key: api_key.to_string(),
             model: model.to_string(),
             send_samples,
+            custom_headers,
         }
     }
 
@@ -300,8 +302,40 @@ impl AgentSettingsForm {
             api_key: self.api_key.trim().to_string(),
             model,
             send_samples: self.send_samples,
+            custom_headers: self.custom_headers.clone(),
         })
     }
+}
+
+/// Parses the "自定义请求头" textarea: one `名称: 值` pair per line, `#`/`//`
+/// comment lines ignored, blank lines skipped. Entries without a separator
+/// are dropped (the dialog hint documents the format).
+pub(crate) fn parse_headers_text(text: &str) -> Vec<(String, String)> {
+    text.lines()
+        .filter_map(|line| {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') || line.starts_with("//") {
+                return None;
+            }
+            let (key, value) = line.split_once(':')?;
+            let key = key.trim().to_string();
+            let value = value.trim().to_string();
+            if key.is_empty() || value.is_empty() {
+                return None;
+            }
+            Some((key, value))
+        })
+        .collect()
+}
+
+/// Renders parsed header pairs back into textarea text (one `名称: 值` per
+/// line) so reopening the dialog pre-fills what was saved.
+pub(crate) fn serialize_headers_text(headers: &[(String, String)]) -> String {
+    headers
+        .iter()
+        .map(|(key, value)| format!("{key}: {value}"))
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// Badge text for a mounted file format in tool results.
@@ -429,6 +463,7 @@ pub(crate) struct AgentSettingsFields {
     pub(crate) base_url: Entity<InputState>,
     pub(crate) api_key: Entity<InputState>,
     pub(crate) model: Entity<InputState>,
+    pub(crate) custom_headers: Entity<InputState>,
     pub(crate) send_samples: bool,
 }
 
@@ -454,11 +489,23 @@ impl AgentUi {
     ) -> Self {
         let question = cx.new(|cx| TextareaState::new(window, cx));
         question.update(cx, |state, cx| {
-            state.set_placeholder("输入问题，⌘⏎ 提交（例如：上个月销售额最高的前 5 个城市）", window, cx)
+            state.set_placeholder(
+                "输入问题，⌘⏎ 提交（例如：上个月销售额最高的前 5 个城市）",
+                window,
+                cx,
+            )
         });
         let base_url = cx.new(|cx| InputState::new(window, cx));
         let api_key = cx.new(|cx| InputState::new(window, cx).masked(true));
         let model = cx.new(|cx| InputState::new(window, cx));
+        let custom_headers = cx.new(|cx| InputState::new(window, cx));
+        custom_headers.update(cx, |state, cx| {
+            state.set_placeholder(
+                "每行一条：名称: 值\nx-opencode-session: sess-123",
+                window,
+                cx,
+            )
+        });
         let send_samples = config.send_samples;
         Self {
             question,
@@ -472,6 +519,7 @@ impl AgentUi {
                 base_url,
                 api_key,
                 model,
+                custom_headers,
                 send_samples,
             },
             settings_error: load_error,
@@ -509,12 +557,7 @@ impl AppState {
         self.submit_question(question, window, cx);
     }
 
-    fn submit_question(
-        &mut self,
-        question: String,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn submit_question(&mut self, question: String, window: &mut Window, cx: &mut Context<Self>) {
         let configured = is_configured(&self.agent.config);
         let has_views = self
             .engine
@@ -573,9 +616,16 @@ impl AppState {
                 engine,
                 send_samples,
             };
-            run_agent(&client, &mut runtime, &config, &views, &question, move |event| {
-                let _ = event_tx.send(event);
-            })
+            run_agent(
+                &client,
+                &mut runtime,
+                &config,
+                &views,
+                &question,
+                move |event| {
+                    let _ = event_tx.send(event);
+                },
+            )
         });
 
         cx.spawn_in(window, async move |this, cx| {
@@ -636,6 +686,9 @@ impl AppState {
             .settings
             .model
             .update(cx, |state, cx| state.set_value(form.model, window, cx));
+        self.agent.settings.custom_headers.update(cx, |state, cx| {
+            state.set_value(serialize_headers_text(&form.custom_headers), window, cx)
+        });
         self.agent.settings.send_samples = form.send_samples;
         self.agent.settings_error = None;
         self.agent.settings_open = true;
@@ -654,6 +707,7 @@ impl AppState {
             self.agent.settings.api_key.read(cx).value().as_ref(),
             self.agent.settings.model.read(cx).value().as_ref(),
             self.agent.settings.send_samples,
+            parse_headers_text(self.agent.settings.custom_headers.read(cx).value().as_ref()),
         );
         let cfg = match form.validate() {
             Ok(cfg) => cfg,
@@ -820,6 +874,19 @@ impl AppState {
                     .aria_label("Model")
                     .w_full(),
             )
+            .child(field_label("自定义请求头"))
+            .child(
+                Input::new(&self.agent.settings.custom_headers)
+                    .id("agent-settings-custom-headers")
+                    .aria_label("自定义请求头")
+                    .w_full(),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(TEXT_MUTED))
+                    .child("每行一条，格式 `名称: 值`（如 x-opencode-session: sess-123），随每次请求发送。留空则不发送额外请求头。"),
+            )
             .child(
                 Checkbox::new("agent-send-samples")
                     .label("发送样例数据")
@@ -894,6 +961,7 @@ mod tests {
             api_key: "sk-test".to_string(),
             model: "deepseek-chat".to_string(),
             send_samples: false,
+            custom_headers: vec![("x-opencode-session".to_string(), "sess-123".to_string())],
         }
     }
 
@@ -913,7 +981,10 @@ mod tests {
             SubmitDecision::Send
         );
         // Initial status as soon as the loop starts.
-        assert_eq!(status_text_for_event(&AgentEvent::Thinking), "⟳ 正在生成 SQL…");
+        assert_eq!(
+            status_text_for_event(&AgentEvent::Thinking),
+            "⟳ 正在生成 SQL…"
+        );
         // Loading guard: a second submission while running is ignored.
         assert_eq!(
             decide_submit(true, true, true, "再来一次"),
@@ -962,7 +1033,12 @@ mod tests {
         assert_eq!(effects.editor_sql, None);
         assert!(!effects.auto_run);
         assert!(effects.show_retry);
-        assert!(effects.status.unwrap().contains("我还需要更多信息才能生成 SQL。"));
+        assert!(
+            effects
+                .status
+                .unwrap()
+                .contains("我还需要更多信息才能生成 SQL。")
+        );
         // Empty reply still yields a readable hint.
         let empty = outcome_effects(&AgentOutcome::MaxTurns {
             text: "  ".to_string(),
@@ -1004,7 +1080,10 @@ mod tests {
         // is shown; the SQL editor/result area is never gated by this state.
         let cfg = configured();
         assert!(!input_disabled(&cfg, false));
-        assert_eq!(status_line(true, false, Some("✓ 完成，耗时 1.0s")), "✓ 完成，耗时 1.0s");
+        assert_eq!(
+            status_line(true, false, Some("✓ 完成，耗时 1.0s")),
+            "✓ 完成，耗时 1.0s"
+        );
         assert_eq!(status_line(true, true, None), "⟳ 正在生成 SQL…");
         assert_eq!(status_line(true, false, None), "");
     }
@@ -1017,12 +1096,32 @@ mod tests {
         );
         assert_eq!(NO_VIEWS_TEXT, "请先在左侧添加数据源");
         // Empty question is rejected before any view / loop work.
-        assert_eq!(decide_submit(true, false, true, "   "), SubmitDecision::Empty);
+        assert_eq!(
+            decide_submit(true, false, true, "   "),
+            SubmitDecision::Empty
+        );
         // Guide state takes precedence over everything else.
         assert_eq!(
             decide_submit(false, false, false, "  "),
             SubmitDecision::Guided
         );
+    }
+
+    #[test]
+    fn headers_text_parse_and_serialize_roundtrip() {
+        let parsed = parse_headers_text(
+            "  x-opencode-session:  sess-123 \n\n# 注释\n// note\nno-separator\n:empty-key\nk:\n",
+        );
+        assert_eq!(
+            parsed,
+            vec![("x-opencode-session".to_string(), "sess-123".to_string())]
+        );
+        assert_eq!(
+            serialize_headers_text(&parsed),
+            "x-opencode-session: sess-123"
+        );
+        assert!(parse_headers_text("").is_empty());
+        assert!(parse_headers_text("   \n# c\n// c2\n").is_empty());
     }
 
     #[test]
@@ -1033,8 +1132,13 @@ mod tests {
             " sk-test ",
             " deepseek-chat ",
             true,
+            parse_headers_text("x-opencode-session: sess-123\n\n# comment\nbad-line-no-colon"),
         );
         let cfg = form.validate().expect("valid form");
+        assert_eq!(
+            cfg.custom_headers,
+            vec![("x-opencode-session".to_string(), "sess-123".to_string())]
+        );
         assert_eq!(cfg.base_url, "https://api.deepseek.com/v1");
         assert_eq!(cfg.api_key, "sk-test");
         assert_eq!(cfg.model, "deepseek-chat");
@@ -1054,9 +1158,10 @@ mod tests {
         assert!(refilled.send_samples);
 
         // Required fields: Base URL and Model.
-        let missing_base = AgentSettingsForm::from_values(" ", "", "m", false);
+        let missing_base = AgentSettingsForm::from_values(" ", "", "m", false, Vec::new());
         assert!(missing_base.validate().unwrap_err().contains("Base URL"));
-        let missing_model = AgentSettingsForm::from_values("https://x/v1", "", " ", false);
+        let missing_model =
+            AgentSettingsForm::from_values("https://x/v1", "", " ", false, Vec::new());
         assert!(missing_model.validate().unwrap_err().contains("Model"));
 
         // Save failures (e.g. base path is a regular file) are surfaced as
@@ -1076,10 +1181,19 @@ mod tests {
             route_cmd_enter(FocusArea::SqlEditor, true),
             ShortcutAction::RunSql
         );
-        assert_eq!(route_cmd_enter(FocusArea::Other, true), ShortcutAction::None);
+        assert_eq!(
+            route_cmd_enter(FocusArea::Other, true),
+            ShortcutAction::None
+        );
         // Plain Enter never triggers the shortcuts in either editor.
-        assert_eq!(route_cmd_enter(FocusArea::AgentAsk, false), ShortcutAction::None);
-        assert_eq!(route_cmd_enter(FocusArea::SqlEditor, false), ShortcutAction::None);
+        assert_eq!(
+            route_cmd_enter(FocusArea::AgentAsk, false),
+            ShortcutAction::None
+        );
+        assert_eq!(
+            route_cmd_enter(FocusArea::SqlEditor, false),
+            ShortcutAction::None
+        );
     }
 
     #[test]
@@ -1097,7 +1211,10 @@ mod tests {
         assert!(desc.contains("city"));
         assert!(desc.contains("VARCHAR"));
         assert!(desc.contains("amount"));
-        assert!(!desc.contains("上海"), "samples must be gated off by default");
+        assert!(
+            !desc.contains("上海"),
+            "samples must be gated off by default"
+        );
         assert!(rt.describe_view("missing_view").is_err());
 
         // Write SQL is rejected before touching the engine.
@@ -1140,7 +1257,7 @@ mod tests {
 
     #[test]
     fn events_stream_drives_status_line_in_order() {
-        let events = vec![
+        let events = [
             AgentEvent::Thinking,
             AgentEvent::ToolCall {
                 tool: "describe_view".to_string(),
@@ -1185,7 +1302,9 @@ mod tests {
 
     #[test]
     fn repair_status_flow_shows_attempt_numbers_and_error_summary() {
-        use duckanything_agent::{AgentError, AssistantMessage, ChatMessage, LlmClient, ToolCallRequest};
+        use duckanything_agent::{
+            AgentError, AssistantMessage, ChatMessage, LlmClient, ToolCallRequest,
+        };
         use std::cell::RefCell;
         use std::collections::VecDeque;
 
@@ -1243,9 +1362,14 @@ mod tests {
         };
         let mut events = Vec::new();
         let cfg = configured();
-        let outcome = run_agent(&client, &mut runtime, &cfg, &[], "销售额最高的城市", |event| {
-            events.push(event)
-        });
+        let outcome = run_agent(
+            &client,
+            &mut runtime,
+            &cfg,
+            &[],
+            "销售额最高的城市",
+            |event| events.push(event),
+        );
         assert!(matches!(outcome, AgentOutcome::Sql { .. }));
 
         assert!(matches!(
@@ -1294,7 +1418,10 @@ mod tests {
 
         let unauthorized = error_copy(&AgentError::Unauthorized);
         assert!(unauthorized.contains("401"), "{unauthorized}");
-        assert!(unauthorized.contains("API Key 无效或已过期"), "{unauthorized}");
+        assert!(
+            unauthorized.contains("API Key 无效或已过期"),
+            "{unauthorized}"
+        );
         assert!(unauthorized.contains("⚙ Agent 设置"), "{unauthorized}");
 
         let not_found = error_copy(&AgentError::NotFound(
@@ -1358,7 +1485,10 @@ mod tests {
 
         // Guide copy wins while unconfigured, regardless of stored/running state.
         assert_eq!(status_line(false, false, None), GUIDE_TEXT);
-        assert_eq!(status_line(false, true, Some("⟳ 正在生成 SQL…")), GUIDE_TEXT);
+        assert_eq!(
+            status_line(false, true, Some("⟳ 正在生成 SQL…")),
+            GUIDE_TEXT
+        );
         // Once configured, the no-views hint is shown verbatim from status.
         assert_eq!(status_line(true, false, Some(NO_VIEWS_TEXT)), NO_VIEWS_TEXT);
         assert_eq!(status_tone(NO_VIEWS_TEXT), StatusTone::Muted);

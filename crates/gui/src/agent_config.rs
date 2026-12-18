@@ -35,24 +35,14 @@ pub fn config_path(base: &Path) -> PathBuf {
 
 /// Deserialization view of `[agent]` with per-field defaults so a partial
 /// section (missing keys) never fails.
-#[derive(Deserialize)]
+#[derive(Deserialize, Default)]
 #[serde(default)]
 struct AgentSection {
     base_url: String,
     api_key: String,
     model: String,
     send_samples: bool,
-}
-
-impl Default for AgentSection {
-    fn default() -> Self {
-        Self {
-            base_url: String::new(),
-            api_key: String::new(),
-            model: String::new(),
-            send_samples: false,
-        }
-    }
+    headers: std::collections::HashMap<String, String>,
 }
 
 /// Loads the `[agent]` section from `base/duckanything.toml`. A missing file
@@ -69,15 +59,15 @@ pub fn load(base: &Path) -> Result<AgentConfig, std::io::Error> {
     let Some(section) = root.get(SECTION) else {
         return Ok(AgentConfig::default());
     };
-    let parsed: AgentSection = section
-        .clone()
-        .try_into()
-        .map_err(|e| std::io::Error::other(format!("parsing [agent] in {}: {e}", path.display())))?;
+    let parsed: AgentSection = section.clone().try_into().map_err(|e| {
+        std::io::Error::other(format!("parsing [agent] in {}: {e}", path.display()))
+    })?;
     Ok(AgentConfig {
         base_url: parsed.base_url,
         api_key: parsed.api_key,
         model: parsed.model,
         send_samples: parsed.send_samples,
+        custom_headers: parsed.headers.into_iter().collect(),
     })
 }
 
@@ -107,6 +97,13 @@ pub fn save(base: &Path, cfg: &AgentConfig) -> Result<(), std::io::Error> {
         "send_samples".to_string(),
         toml::Value::Boolean(cfg.send_samples),
     );
+    if !cfg.custom_headers.is_empty() {
+        let mut headers = toml::Table::new();
+        for (key, value) in &cfg.custom_headers {
+            headers.insert(key.clone(), toml::Value::String(value.clone()));
+        }
+        section.insert("headers".to_string(), toml::Value::Table(headers));
+    }
     root.insert(SECTION.to_string(), toml::Value::Table(section));
 
     fs::create_dir_all(base)?;
@@ -132,6 +129,7 @@ mod tests {
             api_key: "sk-test".to_string(),
             model: "deepseek-chat".to_string(),
             send_samples: true,
+            custom_headers: vec![("x-opencode-session".to_string(), "sess-123".to_string())],
         }
     }
 
@@ -153,6 +151,9 @@ base_url = "https://api.deepseek.com/v1"
 api_key = "sk-test"
 model = "deepseek-chat"
 send_samples = true
+
+[agent.headers]
+x-opencode-session = "sess-123"
 "#,
         )
         .unwrap();

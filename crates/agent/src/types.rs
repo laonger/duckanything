@@ -15,6 +15,10 @@ pub struct AgentConfig {
     pub api_key: String,
     pub model: String,
     pub send_samples: bool,
+    /// Extra HTTP headers attached to every request (some gateways require
+    /// e.g. `x-opencode-session`). Empty key/value pairs are ignored.
+    #[serde(default)]
+    pub custom_headers: Vec<(String, String)>,
 }
 
 /// Progress events emitted by the ReAct loop for the UI status line.

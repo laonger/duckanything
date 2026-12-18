@@ -313,6 +313,7 @@ mod tests {
             api_key: "test-key".to_string(),
             model: "test-model".to_string(),
             send_samples: false,
+            custom_headers: Vec::new(),
         }
     }
 

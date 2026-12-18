@@ -4,6 +4,8 @@
 
 一个桌面数据查询工具：把本地文件（CSV / JSON / Parquet / SQLite / DuckDB 数据库）和 S3 / MinIO 上的对象挂载为数据源，直接用 SQL 查询，无需写任何代码。
 
+<p align="center"><img src="assets/screenshot.png" width="824" alt="DuckAnything 界面截图"></p>
+
 ## 功能总览
 
 - **多格式数据源**：添加本地文件即可查询，支持 CSV、JSON、Parquet、SQLite（`.sqlite` / `.sqlite3`）、DuckDB 数据库（`.db` / `.duckdb`）。SQLite 和 DuckDB 数据库里的每张表都会作为独立数据集出现。

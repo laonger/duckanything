@@ -42,8 +42,8 @@ use crate::export::{ExportFormat, ExportOptions, ExportResult};
 use crate::format::{Cell, QueryResult, cell_to_string};
 use crate::s3::S3Config;
 use crate::security::{
-    Config, is_readonly_sql, is_remote_path, validate_export_path, validate_identifier,
-    validate_path,
+    Config, is_readonly_sql, is_remote_path, validate_export_path, validate_export_target_common,
+    validate_identifier, validate_path,
 };
 use crate::sqlite::{SqliteReader, SqliteTableData, assign_view_names};
 
@@ -582,12 +582,16 @@ impl Engine {
             let guard = self.inner.lock().unwrap();
             guard.mounted.iter().map(|m| m.file_path.clone()).collect()
         };
-        validate_export_path(
-            target,
-            self.export_dir.as_deref(),
-            opts.overwrite,
-            &mounted_paths,
-        )?;
+        if opts.allow_any_path {
+            validate_export_target_common(target, opts.overwrite, &mounted_paths)?;
+        } else {
+            validate_export_path(
+                target,
+                self.export_dir.as_deref(),
+                opts.overwrite,
+                &mounted_paths,
+            )?;
+        }
 
         let timeout = opts.timeout_secs.unwrap_or(self.timeout_secs);
         // A trailing semicolon is legal for `prepare` but not inside
@@ -2402,8 +2406,10 @@ mod tests {
         let f = dir.path().join("data.csv");
         fs::write(&f, "a\n1\n2\n3\n").unwrap();
 
-        let mut config = Config::default();
-        config.timeout_secs = 1;
+        let config = Config {
+            timeout_secs: 1,
+            ..Config::default()
+        };
         let engine = Engine::new(&config).unwrap();
         engine.mount_file(&f, None).unwrap();
 
@@ -2525,8 +2531,10 @@ mod tests {
     /// Engine whose export dir is `dir`, so exports target the temp fixture
     /// directory instead of the system default export dir.
     fn engine_with_export_dir(dir: &Path) -> Engine {
-        let mut config = Config::default();
-        config.export_dir = Some(dir.to_path_buf());
+        let config = Config {
+            export_dir: Some(dir.to_path_buf()),
+            ..Config::default()
+        };
         Engine::new(&config).unwrap()
     }
 
@@ -2818,8 +2826,10 @@ mod tests {
         let dir = tempdir().unwrap();
         let export_dir = dir.path().join("exports");
         fs::create_dir(&export_dir).unwrap();
-        let mut config = Config::default();
-        config.export_dir = Some(export_dir);
+        let config = Config {
+            export_dir: Some(export_dir),
+            ..Config::default()
+        };
         let engine = Engine::new(&config).unwrap();
 
         let target = dir.path().join("out.csv");
@@ -2837,6 +2847,104 @@ mod tests {
         );
         assert!(err.to_string().contains("outside"), "{err}");
         assert!(!target.exists());
+    }
+
+    #[test]
+    fn export_query_allow_any_path_outside_export_dir() {
+        let dir = tempdir().unwrap();
+        let export_dir = dir.path().join("exports");
+        let other = dir.path().join("elsewhere");
+        fs::create_dir_all(&export_dir).unwrap();
+        fs::create_dir_all(&other).unwrap();
+        let config = Config {
+            export_dir: Some(export_dir),
+            ..Config::default()
+        };
+        let engine = Engine::new(&config).unwrap();
+        let target = other.join("out.csv");
+
+        let result = engine
+            .export_query(
+                "SELECT 'picked' AS a, 7 AS b",
+                &target,
+                ExportFormat::Csv,
+                ExportOptions {
+                    allow_any_path: true,
+                    ..ExportOptions::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(result.rows_exported, 1);
+        assert_eq!(result.path, target);
+        assert_eq!(fs::read_to_string(&target).unwrap(), "a,b\npicked,7\n");
+    }
+
+    #[test]
+    fn export_query_rejects_outside_without_allow_any_path() {
+        let dir = tempdir().unwrap();
+        let export_dir = dir.path().join("exports");
+        let other = dir.path().join("elsewhere");
+        fs::create_dir_all(&export_dir).unwrap();
+        fs::create_dir_all(&other).unwrap();
+        let config = Config {
+            export_dir: Some(export_dir),
+            ..Config::default()
+        };
+        let engine = Engine::new(&config).unwrap();
+        let target = other.join("out.csv");
+
+        let err = engine
+            .export_query(
+                "SELECT 1 AS a",
+                &target,
+                ExportFormat::Csv,
+                ExportOptions::default(),
+            )
+            .unwrap_err();
+        assert!(
+            matches!(err, DuckAnythingError::PathValidation(_)),
+            "{err:?}"
+        );
+        assert!(
+            err.to_string()
+                .contains("outside the allowed export directory"),
+            "{err}"
+        );
+        assert!(!target.exists());
+    }
+
+    #[test]
+    fn export_any_path_rejects_overwrite_without_flag() {
+        let dir = tempdir().unwrap();
+        let export_dir = dir.path().join("exports");
+        let other = dir.path().join("elsewhere");
+        fs::create_dir_all(&export_dir).unwrap();
+        fs::create_dir_all(&other).unwrap();
+        let config = Config {
+            export_dir: Some(export_dir),
+            ..Config::default()
+        };
+        let engine = Engine::new(&config).unwrap();
+        let target = other.join("out.csv");
+        fs::write(&target, "existing").unwrap();
+
+        let err = engine
+            .export_query(
+                "SELECT 1 AS a",
+                &target,
+                ExportFormat::Csv,
+                ExportOptions {
+                    allow_any_path: true,
+                    ..ExportOptions::default()
+                },
+            )
+            .unwrap_err();
+        assert!(
+            matches!(err, DuckAnythingError::PathValidation(_)),
+            "{err:?}"
+        );
+        assert!(err.to_string().contains("already exists"), "{err}");
+        assert_eq!(fs::read_to_string(&target).unwrap(), "existing");
     }
 
     #[test]
@@ -3136,8 +3244,10 @@ mod tests {
         let dir = tempdir().unwrap();
         let export_dir = dir.path().join("exports");
         fs::create_dir(&export_dir).unwrap();
-        let mut config = Config::default();
-        config.export_dir = Some(export_dir);
+        let config = Config {
+            export_dir: Some(export_dir),
+            ..Config::default()
+        };
         let engine = Engine::new(&config).unwrap();
 
         let target = dir.path().join("out.duckdb");
@@ -3223,9 +3333,11 @@ mod tests {
         let dir = tempdir().unwrap();
         let f = dir.path().join("data.csv");
         fs::write(&f, "a\n1\n2\n3\n4\n").unwrap();
-        let mut config = Config::default();
-        config.export_dir = Some(dir.path().to_path_buf());
-        config.max_rows = 2;
+        let config = Config {
+            export_dir: Some(dir.path().to_path_buf()),
+            max_rows: 2,
+            ..Config::default()
+        };
         let engine = Engine::new(&config).unwrap();
         engine.mount_file(&f, None).unwrap();
         let target = dir.path().join("out.md");
@@ -3366,8 +3478,10 @@ mod tests {
         let dir = tempdir().unwrap();
         let export_dir = dir.path().join("exports");
         fs::create_dir(&export_dir).unwrap();
-        let mut config = Config::default();
-        config.export_dir = Some(export_dir);
+        let config = Config {
+            export_dir: Some(export_dir),
+            ..Config::default()
+        };
         let engine = Engine::new(&config).unwrap();
 
         let target = dir.path().join("out.md");
@@ -3756,8 +3870,10 @@ mod tests {
     #[test]
     fn allow_dir_locks_configuration_against_client_sets() {
         let allowed = tempdir().unwrap();
-        let mut config = Config::default();
-        config.allow_dir = Some(allowed.path().to_path_buf());
+        let config = Config {
+            allow_dir: Some(allowed.path().to_path_buf()),
+            ..Config::default()
+        };
         let engine = Engine::new(&config).unwrap();
 
         let err = engine
@@ -3828,9 +3944,9 @@ mod unmount_tests {
         let dir = tempdir().unwrap();
         let f = csv(&dir, "data.csv", "a\n1\n");
         let engine = Engine::new(&Config::default()).unwrap();
-        engine.mount_file(&f, Some("mydata".into())).unwrap();
+        engine.mount_file(&f, Some("mydata")).unwrap();
         engine.unmount_file("mydata").unwrap();
-        engine.mount_file(&f, Some("mydata".into())).unwrap();
+        engine.mount_file(&f, Some("mydata")).unwrap();
         let views = engine.list_views();
         assert_eq!(views.len(), 1);
         assert_eq!(views[0].view_name, "mydata");
@@ -4166,8 +4282,10 @@ mod database_format_tests {
         let secret_csv = outside.path().join("secret.csv");
         fs::write(&secret_csv, "s\nleak\n").unwrap();
 
-        let mut config = Config::default();
-        config.allow_dir = Some(allowed.path().to_path_buf());
+        let config = Config {
+            allow_dir: Some(allowed.path().to_path_buf()),
+            ..Config::default()
+        };
         let engine = Engine::new(&config).unwrap();
 
         // Mounting inside the allow dir still works.
@@ -4198,8 +4316,10 @@ mod database_format_tests {
     #[test]
     fn allow_dir_rejects_remote_mounts_and_listings() {
         let allowed = tempdir().unwrap();
-        let mut config = Config::default();
-        config.allow_dir = Some(allowed.path().to_path_buf());
+        let config = Config {
+            allow_dir: Some(allowed.path().to_path_buf()),
+            ..Config::default()
+        };
         let engine = Engine::new(&config).unwrap();
 
         // Remote mounts are rejected up front (httpfs cannot load under the
@@ -4229,8 +4349,10 @@ mod database_format_tests {
     #[test]
     fn allow_dir_still_allows_default_export_dir_writes() {
         let allowed = tempdir().unwrap();
-        let mut config = Config::default();
-        config.allow_dir = Some(allowed.path().to_path_buf());
+        let config = Config {
+            allow_dir: Some(allowed.path().to_path_buf()),
+            ..Config::default()
+        };
         let engine = Engine::new(&config).unwrap();
 
         let target = crate::security::default_export_dir()
@@ -4258,8 +4380,10 @@ mod database_format_tests {
         let secret_csv = outside.path().join("secret.csv");
         fs::write(&secret_csv, "s\nleak\n").unwrap();
 
-        let mut config = Config::default();
-        config.allow_dir = Some(allowed.path().to_path_buf());
+        let config = Config {
+            allow_dir: Some(allowed.path().to_path_buf()),
+            ..Config::default()
+        };
         let engine = Engine::new(&config).unwrap();
         engine.mount_file(&ok_csv, None).unwrap();
         engine.rebuild().unwrap();
@@ -4295,8 +4419,10 @@ mod database_format_tests {
             "sales.duckdb",
             "CREATE TABLE orders (id INTEGER); INSERT INTO orders VALUES (1);",
         );
-        let mut config = Config::default();
-        config.export_dir = Some(dir.path().to_path_buf());
+        let config = Config {
+            export_dir: Some(dir.path().to_path_buf()),
+            ..Config::default()
+        };
         let engine = Engine::new(&config).unwrap();
         engine.mount_file(&f, None).unwrap();
 

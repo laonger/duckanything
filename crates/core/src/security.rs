@@ -159,18 +159,19 @@ fn resolve_export_target(target: &Path) -> Result<PathBuf, DuckAnythingError> {
     Ok(canonical_parent.join(file_name))
 }
 
-/// Validates that `target` is a legal export destination.
+/// Validates the parts of an export target check that do not depend on the
+/// export-directory whitelist.
 ///
 /// Checks, in order:
-/// 1. `target` names a file (not an empty path / not the export dir itself).
-/// 2. The export directory (`export_dir`, or the auto-created default) exists
-///    and the resolved target is inside it.
-/// 3. The target's parent directory exists.
-/// 4. The target does not collide with any mounted data source.
-/// 5. A pre-existing target is a file and is only replaced when `overwrite`.
-pub fn validate_export_path(
+/// 1. `target` names a file.
+/// 2. The target's parent directory exists.
+/// 3. The target does not collide with any mounted data source.
+/// 4. A pre-existing target is a file and is only replaced when `overwrite`.
+///
+/// Shared by [`validate_export_path`] and `allow_any_path` exports (a target
+/// explicitly chosen by the user in a native file dialog).
+pub fn validate_export_target_common(
     target: &Path,
-    export_dir: Option<&Path>,
     overwrite: bool,
     mounted_paths: &[PathBuf],
 ) -> Result<(), DuckAnythingError> {
@@ -181,32 +182,7 @@ pub fn validate_export_path(
         )));
     }
 
-    let export_dir = match export_dir {
-        Some(dir) => dir.to_path_buf(),
-        None => default_export_dir()?,
-    };
-    let canonical_export_dir = export_dir.canonicalize().map_err(|e| {
-        DuckAnythingError::PathValidation(format!(
-            "cannot access export directory '{}': {e}",
-            export_dir.display()
-        ))
-    })?;
-
     let canonical_target = resolve_export_target(target)?;
-
-    if canonical_target == canonical_export_dir {
-        return Err(DuckAnythingError::PathValidation(format!(
-            "export target '{}' is the export directory itself, expected a file inside it",
-            target.display()
-        )));
-    }
-    if !canonical_target.starts_with(&canonical_export_dir) {
-        return Err(DuckAnythingError::PathValidation(format!(
-            "export target '{}' is outside the allowed export directory '{}'",
-            target.display(),
-            export_dir.display()
-        )));
-    }
 
     for mounted in mounted_paths {
         let Ok(canonical_mounted) = mounted.canonicalize() else {
@@ -233,6 +209,49 @@ pub fn validate_export_path(
                 target.display()
             )));
         }
+    }
+
+    Ok(())
+}
+
+/// Validates that `target` is a legal export destination.
+///
+/// Runs [`validate_export_target_common`] (file name, parent dir, mounted
+/// collision, overwrite gate), then checks the export directory (`export_dir`,
+/// or the auto-created default) exists and the resolved target is inside it.
+pub fn validate_export_path(
+    target: &Path,
+    export_dir: Option<&Path>,
+    overwrite: bool,
+    mounted_paths: &[PathBuf],
+) -> Result<(), DuckAnythingError> {
+    validate_export_target_common(target, overwrite, mounted_paths)?;
+
+    let export_dir = match export_dir {
+        Some(dir) => dir.to_path_buf(),
+        None => default_export_dir()?,
+    };
+    let canonical_export_dir = export_dir.canonicalize().map_err(|e| {
+        DuckAnythingError::PathValidation(format!(
+            "cannot access export directory '{}': {e}",
+            export_dir.display()
+        ))
+    })?;
+
+    let canonical_target = resolve_export_target(target)?;
+
+    if canonical_target == canonical_export_dir {
+        return Err(DuckAnythingError::PathValidation(format!(
+            "export target '{}' is the export directory itself, expected a file inside it",
+            target.display()
+        )));
+    }
+    if !canonical_target.starts_with(&canonical_export_dir) {
+        return Err(DuckAnythingError::PathValidation(format!(
+            "export target '{}' is outside the allowed export directory '{}'",
+            target.display(),
+            export_dir.display()
+        )));
     }
 
     Ok(())

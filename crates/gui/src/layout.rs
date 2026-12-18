@@ -202,7 +202,10 @@ mod tests {
             base.agent_question + base.sql_editor
         );
         let moved = apply_divider_drag(base, Divider::SqlResults, 30.0);
-        assert_eq!(moved.sql_editor + moved.results, base.sql_editor + base.results);
+        assert_eq!(
+            moved.sql_editor + moved.results,
+            base.sql_editor + base.results
+        );
     }
 
     #[test]

@@ -84,6 +84,10 @@ pub struct ExportResult {
 #[derive(Debug, Clone, Default)]
 pub struct ExportOptions {
     pub overwrite: bool,
+    /// Target was explicitly chosen by the user through a native file dialog:
+    /// skip the export-directory whitelist (the DuckDB-level `allow_dir`
+    /// lockdown, when configured, still applies).
+    pub allow_any_path: bool,
     pub table_name: Option<String>,
     pub max_rows: Option<usize>,
     pub timeout_secs: Option<u64>,

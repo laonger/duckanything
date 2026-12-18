@@ -118,6 +118,8 @@ struct ExportDialog {
     format: ExportFormat,
     filename: Entity<InputState>,
     overwrite: bool,
+    /// A native save dialog is currently open (`浏览…` guard against re-entry).
+    browsing: bool,
     busy: bool,
     error: Option<String>,
     success: Option<String>,
@@ -433,6 +435,27 @@ fn export_target_name(filename: &str, format: ExportFormat) -> Result<String, St
     }
 }
 
+/// Splits an absolute export target typed or picked in the dialog: validates
+/// and appends the format's canonical extension on the file name, keeping the
+/// parent directory unchanged. Relative paths are rejected here (the submit
+/// path treats them as names inside the configured export directory).
+fn export_split_absolute(path: &str, format: ExportFormat) -> Result<PathBuf, String> {
+    let trimmed = path.trim();
+    let full = Path::new(trimmed);
+    if !full.is_absolute() {
+        return Err("不是绝对路径".to_string());
+    }
+    let file_name = full
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("");
+    let name = export_target_name(file_name, format)?;
+    Ok(match full.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join(name),
+        _ => PathBuf::from(name),
+    })
+}
+
 /// Result of applying the native file picker selection to the dialog form.
 struct BrowsedPath {
     text: String,
@@ -678,6 +701,7 @@ impl AppState {
                 format: ExportFormat::Csv,
                 filename: export_filename,
                 overwrite: false,
+                browsing: false,
                 busy: false,
                 error: None,
                 success: None,
@@ -2241,17 +2265,9 @@ impl AppState {
             .p_4()
             .bg(rgb(BG_MAIN))
             .child(self.render_agent_panel(cx))
-            .child(self.render_panel_divider(
-                "divider-agent-sql",
-                Divider::AgentSql,
-                cx,
-            ))
+            .child(self.render_panel_divider("divider-agent-sql", Divider::AgentSql, cx))
             .child(sql_region)
-            .child(self.render_panel_divider(
-                "divider-sql-results",
-                Divider::SqlResults,
-                cx,
-            ))
+            .child(self.render_panel_divider("divider-sql-results", Divider::SqlResults, cx))
             .child(results_region)
             .child(pagination_bar)
             .on_drag_move::<DividerDrag>(cx.listener(
@@ -2724,8 +2740,61 @@ impl AppState {
         cx.notify();
     }
 
-    /// Re-runs the editor SQL and writes the result to `export_dir/<name>` on
-    /// a background thread (the engine export API is synchronous).
+    /// Opens the native save dialog and fills the picked absolute path into
+    /// the filename field (auto-switching the format when the extension
+    /// implies one).
+    fn browse_export_target(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.export_dialog.browsing {
+            return;
+        }
+        self.export_dialog.browsing = true;
+        let current = self
+            .export_dialog
+            .filename
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        let suggested = Path::new(&current)
+            .file_name()
+            .and_then(|name| name.to_str())
+            .filter(|name| !name.is_empty())
+            .unwrap_or("result")
+            .to_string();
+        let task = cx.background_spawn(async move {
+            rfd::AsyncFileDialog::new()
+                .set_file_name(&suggested)
+                .add_filter(
+                    "数据文件",
+                    &["csv", "json", "parquet", "duckdb", "db", "md"],
+                )
+                .add_filter("所有文件", &["*"])
+                .save_file()
+                .await
+                .map(|handle| handle.path().to_path_buf())
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let picked = task.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.export_dialog.browsing = false;
+                if let Some(path) = picked {
+                    this.export_dialog.filename.update(cx, |state, cx| {
+                        state.set_value(path.to_string_lossy().into_owned(), window, cx)
+                    });
+                    if let Some(format) = ExportFormat::infer_from_extension(&path) {
+                        this.export_dialog.format = format;
+                    }
+                    this.export_dialog.error = None;
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Re-runs the editor SQL and writes the result to `export_dir/<name>` (or
+    /// to an absolute path chosen in the dialog) on a background thread (the
+    /// engine export API is synchronous).
     fn submit_export(&mut self, cx: &mut Context<Self>) {
         if self.export_dialog.success.is_some() {
             self.export_dialog.open = false;
@@ -2743,15 +2812,27 @@ impl AppState {
         }
         let format = self.export_dialog.format;
         let filename = self.export_dialog.filename.read(cx).value().to_string();
-        let name = match export_target_name(&filename, format) {
-            Ok(name) => name,
-            Err(msg) => {
-                self.export_dialog.error = Some(msg);
-                cx.notify();
-                return;
+        let raw = filename.trim();
+        let (target, allow_any_path) = if Path::new(raw).is_absolute() {
+            match export_split_absolute(raw, format) {
+                Ok(target) => (target, true),
+                Err(msg) => {
+                    self.export_dialog.error = Some(msg);
+                    cx.notify();
+                    return;
+                }
             }
+        } else {
+            let name = match export_target_name(raw, format) {
+                Ok(name) => name,
+                Err(msg) => {
+                    self.export_dialog.error = Some(msg);
+                    cx.notify();
+                    return;
+                }
+            };
+            (self.export_dir.join(&name), false)
         };
-        let target = self.export_dir.join(&name);
         let overwrite = self.export_dialog.overwrite;
 
         self.export_dialog.busy = true;
@@ -2767,6 +2848,7 @@ impl AppState {
                 format,
                 ExportOptions {
                     overwrite,
+                    allow_any_path,
                     table_name: None,
                     max_rows: None,
                     timeout_secs: None,
@@ -3133,6 +3215,12 @@ impl AppState {
             )
             .child(
                 div()
+                    .text_xs()
+                    .text_color(rgb(TEXT_MUTED))
+                    .child("也可直接输入绝对路径，或点「浏览…」选择任意本地位置。"),
+            )
+            .child(
+                div()
                     .flex()
                     .flex_row()
                     .items_center()
@@ -3146,10 +3234,26 @@ impl AppState {
                     .gap_1()
                     .child(field_label("文件名"))
                     .child(
-                        Input::new(&self.export_dialog.filename)
-                            .id("export-filename-input")
-                            .aria_label("导出文件名")
-                            .w_full(),
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                Input::new(&self.export_dialog.filename)
+                                    .id("export-filename-input")
+                                    .aria_label("导出文件名")
+                                    .flex_1(),
+                            )
+                            .child(
+                                Button::new("export-browse")
+                                    .label("浏览…")
+                                    .compact()
+                                    .xsmall()
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.browse_export_target(window, cx)
+                                    })),
+                            ),
                     ),
             )
             .child(
@@ -3581,6 +3685,34 @@ mod tests {
         assert_eq!(
             export_target_name("out.txt", ExportFormat::Csv).unwrap(),
             "out.txt.csv"
+        );
+    }
+
+    #[test]
+    fn export_split_absolute_tests() {
+        assert_eq!(
+            export_split_absolute("/tmp/out", ExportFormat::Csv).unwrap(),
+            PathBuf::from("/tmp/out.csv")
+        );
+        assert_eq!(
+            export_split_absolute("  /tmp/a/b  ", ExportFormat::Csv).unwrap(),
+            PathBuf::from("/tmp/a/b.csv")
+        );
+        assert_eq!(
+            export_split_absolute("/tmp/out.json", ExportFormat::Json).unwrap(),
+            PathBuf::from("/tmp/out.json")
+        );
+        assert_eq!(
+            export_split_absolute("/tmp/out.parquet", ExportFormat::Csv).unwrap(),
+            PathBuf::from("/tmp/out.parquet.csv")
+        );
+        assert_eq!(
+            export_split_absolute("relative/out", ExportFormat::Csv).unwrap_err(),
+            "不是绝对路径"
+        );
+        assert_eq!(
+            export_split_absolute("/", ExportFormat::Csv).unwrap_err(),
+            "请输入文件名"
         );
     }
 }

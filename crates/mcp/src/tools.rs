@@ -444,6 +444,9 @@ impl ExportDataTool {
         };
         let opts = ExportOptions {
             overwrite: self.overwrite.unwrap_or(false),
+            // MCP clients pass a path string, not a native-dialog selection,
+            // so the export-directory whitelist still applies.
+            allow_any_path: false,
             table_name: self.table_name.clone(),
             // Same rationale as `RunSqlTool::max_rows`: `u64` in the JSON
             // schema, `usize` in the plain-Rust engine options.

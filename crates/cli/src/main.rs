@@ -42,6 +42,7 @@ fn main() {
             format.as_deref(),
             ExportOptions {
                 overwrite,
+                allow_any_path: false,
                 table_name: table_name.clone(),
                 max_rows,
                 timeout_secs: timeout,

@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use duckanything_agent::{
     AgentConfig, AgentEvent, AgentOutcome, MAX_REPAIRS, OpenAiCompatClient, PromptView,
-    ToolRuntime, run_agent,
+    ToolRuntime, error_copy, run_agent,
 };
 use duckanything_core::engine::{DescribeResult, Engine, FileFormat};
 use duckanything_core::format::cell_to_string;
@@ -175,6 +175,13 @@ pub(crate) fn status_text_for_event(event: &AgentEvent) -> String {
             "submit_sql" => "⟳ 正在提交 SQL…".to_string(),
             _ => format!("⟳ {summary}"),
         },
+        AgentEvent::Repairing { attempt, message } => {
+            if message.is_empty() {
+                format!("⟳ 第 {attempt} 次修复…")
+            } else {
+                format!("⟳ 第 {attempt} 次修复…（{message}）")
+            }
+        }
         AgentEvent::SqlSubmitted { .. } => "⟳ 已生成 SQL，执行中…".to_string(),
         AgentEvent::Failed { message } => format!("✕ {message}"),
         AgentEvent::Done { elapsed } => format!("✓ 完成，耗时 {:.1}s", elapsed.as_secs_f64()),
@@ -555,7 +562,7 @@ impl AppState {
             let client = match OpenAiCompatClient::new(&config) {
                 Ok(client) => client,
                 Err(err) => {
-                    let message = err.to_string();
+                    let message = error_copy(&err);
                     let _ = event_tx.send(AgentEvent::Failed {
                         message: message.clone(),
                     });
@@ -1174,5 +1181,186 @@ mod tests {
         });
         assert_eq!(failed, "✕ 网络请求失败");
         assert_eq!(status_tone(&failed), StatusTone::Error);
+    }
+
+    #[test]
+    fn repair_status_flow_shows_attempt_numbers_and_error_summary() {
+        use duckanything_agent::{AgentError, AssistantMessage, ChatMessage, LlmClient, ToolCallRequest};
+        use std::cell::RefCell;
+        use std::collections::VecDeque;
+
+        struct ScriptedClient(RefCell<VecDeque<AssistantMessage>>);
+        impl LlmClient for ScriptedClient {
+            fn chat(
+                &self,
+                _messages: &[ChatMessage],
+                _tools: &serde_json::Value,
+            ) -> Result<AssistantMessage, AgentError> {
+                self.0
+                    .borrow_mut()
+                    .pop_front()
+                    .ok_or_else(|| AgentError::InvalidResponse("script exhausted".to_string()))
+            }
+        }
+
+        struct FailingRuntime {
+            results: RefCell<VecDeque<Result<String, String>>>,
+        }
+        impl ToolRuntime for FailingRuntime {
+            fn list_views(&mut self) -> Result<String, String> {
+                Ok("sales [CSV]".to_string())
+            }
+            fn describe_view(&mut self, _view: &str) -> Result<String, String> {
+                Ok("city VARCHAR".to_string())
+            }
+            fn submit_sql(&mut self, _sql: &str) -> Result<String, String> {
+                self.results
+                    .borrow_mut()
+                    .pop_front()
+                    .unwrap_or_else(|| Ok("ok".to_string()))
+            }
+        }
+
+        let submit = |sql: &str| AssistantMessage {
+            content: None,
+            tool_calls: vec![ToolCallRequest {
+                id: "call_1".to_string(),
+                name: "submit_sql".to_string(),
+                arguments: format!(r#"{{"sql":"{sql}"}}"#),
+            }],
+        };
+        let client = ScriptedClient(RefCell::new(VecDeque::from([
+            submit("SELECT moth(date) FROM sales"),
+            submit("SELECT day(date) FROM sales"),
+            submit("SELECT month(date) FROM sales"),
+        ])));
+        let mut runtime = FailingRuntime {
+            results: RefCell::new(VecDeque::from([
+                Err("Binder Error: column \"moth\" does not exist".to_string()),
+                Err("Binder Error: column \"day\" does not exist".to_string()),
+                Ok("ok".to_string()),
+            ])),
+        };
+        let mut events = Vec::new();
+        let cfg = configured();
+        let outcome = run_agent(&client, &mut runtime, &cfg, &[], "销售额最高的城市", |event| {
+            events.push(event)
+        });
+        assert!(matches!(outcome, AgentOutcome::Sql { .. }));
+
+        assert!(matches!(
+            events.iter().find(|event| matches!(event, AgentEvent::Repairing { attempt: 1, .. })),
+            Some(AgentEvent::Repairing { message, .. })
+                if message.contains("column \"moth\" does not exist")
+        ));
+        assert!(matches!(
+            events.iter().find(|event| matches!(event, AgentEvent::Repairing { attempt: 2, .. })),
+            Some(AgentEvent::Repairing { message, .. })
+                if message.contains("column \"day\" does not exist")
+        ));
+
+        let lines: Vec<String> = events.iter().map(status_text_for_event).collect();
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.starts_with("⟳ 第 1 次修复…") && line.contains("moth")),
+            "{lines:?}"
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.starts_with("⟳ 第 2 次修复…") && line.contains("day")),
+            "{lines:?}"
+        );
+        // Done event renders the elapsed-time line in the success tone.
+        let last = lines.last().expect("status line");
+        assert!(last.starts_with("✓ 完成，耗时 "), "{last}");
+        assert!(last.ends_with('s'));
+        assert_eq!(status_tone(last), StatusTone::Success);
+
+        // Empty error summaries still produce the attempt text.
+        assert_eq!(
+            status_text_for_event(&AgentEvent::Repairing {
+                attempt: 1,
+                message: String::new(),
+            }),
+            "⟳ 第 1 次修复…"
+        );
+    }
+
+    #[test]
+    fn error_copy_maps_variants_to_actionable_copy() {
+        use duckanything_agent::AgentError;
+
+        let unauthorized = error_copy(&AgentError::Unauthorized);
+        assert!(unauthorized.contains("401"), "{unauthorized}");
+        assert!(unauthorized.contains("API Key 无效或已过期"), "{unauthorized}");
+        assert!(unauthorized.contains("⚙ Agent 设置"), "{unauthorized}");
+
+        let not_found = error_copy(&AgentError::NotFound(
+            "{\"error\":\"model not found\"}".to_string(),
+        ));
+        assert!(not_found.contains("404"), "{not_found}");
+        assert!(not_found.contains("接口地址不存在"), "{not_found}");
+        assert!(not_found.contains("Base URL"), "{not_found}");
+        assert!(not_found.contains("/v1"), "{not_found}");
+
+        let timeout = error_copy(&AgentError::Timeout(60));
+        assert_eq!(timeout, "请求超时（60s），请检查网络或稍后重试");
+
+        let network = error_copy(&AgentError::Network("connection refused".to_string()));
+        assert!(network.contains("网络"), "{network}");
+        assert!(network.contains("Base URL"), "{network}");
+
+        let invalid = error_copy(&AgentError::InvalidResponse(
+            "响应不是合法 JSON".to_string(),
+        ));
+        assert!(invalid.contains("无法解析"), "{invalid}");
+        assert!(invalid.contains("OpenAI 兼容"), "{invalid}");
+
+        let config = error_copy(&AgentError::Config("Model 不能为空".to_string()));
+        assert!(config.contains("配置缺失"), "{config}");
+        assert!(config.contains("⚙ Agent 设置"), "{config}");
+
+        let http = error_copy(&AgentError::Http {
+            status: 500,
+            message: "server exploded".to_string(),
+        });
+        assert!(http.contains("500"), "{http}");
+        assert!(http.contains("稍后重试"), "{http}");
+
+        let tool = error_copy(&AgentError::ToolArgs("缺少 view 参数".to_string()));
+        assert!(tool.contains("工具参数错误"), "{tool}");
+
+        // Display mirrors the copy so status line, notification and outcome
+        // never diverge.
+        assert_eq!(AgentError::Timeout(60).to_string(), timeout);
+
+        // Read-only violations explain the allowed statement kinds.
+        let (_dir, engine) = mounted_engine();
+        let mut rt = EngineToolRuntime {
+            engine,
+            send_samples: false,
+        };
+        let readonly = rt.submit_sql("DELETE FROM sales").unwrap_err();
+        assert!(readonly.contains("只读"), "{readonly}");
+        assert!(readonly.contains("SELECT/WITH/FROM"), "{readonly}");
+    }
+
+    #[test]
+    fn guide_state_copy_matches_design() {
+        assert_eq!(
+            GUIDE_TEXT,
+            "先在 ⚙ Agent 设置 中配置模型 API（Base URL / Key / Model），即可用自然语言查询数据。"
+        );
+        assert!(GUIDE_TEXT.starts_with("先在 ⚙ Agent 设置 中配置模型 API"));
+        assert_eq!(NO_VIEWS_TEXT, "请先在左侧添加数据源");
+
+        // Guide copy wins while unconfigured, regardless of stored/running state.
+        assert_eq!(status_line(false, false, None), GUIDE_TEXT);
+        assert_eq!(status_line(false, true, Some("⟳ 正在生成 SQL…")), GUIDE_TEXT);
+        // Once configured, the no-views hint is shown verbatim from status.
+        assert_eq!(status_line(true, false, Some(NO_VIEWS_TEXT)), NO_VIEWS_TEXT);
+        assert_eq!(status_tone(NO_VIEWS_TEXT), StatusTone::Muted);
     }
 }

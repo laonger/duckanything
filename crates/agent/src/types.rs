@@ -24,6 +24,10 @@ pub enum AgentEvent {
     Thinking,
     /// A tool was invoked; `summary` is short human-readable text for the UI.
     ToolCall { tool: String, summary: String },
+    /// A submitted SQL statement failed and the loop is feeding the error
+    /// back to the model for another attempt. `attempt` is 1-based;
+    /// `message` is a short single-line summary of the failure.
+    Repairing { attempt: u32, message: String },
     /// The model submitted a candidate SQL statement.
     SqlSubmitted { sql: String },
     /// The run ended with an error.
@@ -47,22 +51,53 @@ pub enum AgentOutcome {
 }
 
 /// Errors produced by the LLM client and tool-argument parsing.
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AgentError {
-    #[error("Agent 配置错误: {0}")]
     Config(String),
-    #[error("网络请求失败: {0}（请检查网络连接与 Base URL）")]
     Network(String),
-    #[error("认证失败 (401): API Key 无效或未授权，请在 Agent 设置中检查")]
     Unauthorized,
-    #[error("接口或模型不存在 (404): {0}")]
     NotFound(String),
-    #[error("LLM 请求超时（{0} 秒）")]
     Timeout(u64),
-    #[error("HTTP 请求失败（状态码 {status}）: {message}")]
     Http { status: u16, message: String },
-    #[error("无法解析 LLM 响应: {0}")]
     InvalidResponse(String),
-    #[error("工具参数错误: {0}")]
     ToolArgs(String),
 }
+
+/// User-facing copy for an [`AgentError`]: one readable sentence plus a
+/// suggested next action. Used for the GUI status line, notifications and
+/// `AgentOutcome::Error`, and as the error's `Display` text so every channel
+/// shows the same wording.
+pub fn error_copy(err: &AgentError) -> String {
+    match err {
+        AgentError::Config(detail) => {
+            format!("Agent 配置缺失：{detail}，请在 ⚙ Agent 设置 中补全")
+        }
+        AgentError::Network(detail) => {
+            format!("网络请求失败：{detail}，请检查网络连接与 Base URL")
+        }
+        AgentError::Unauthorized => {
+            "认证失败 (401)：API Key 无效或已过期，请在 ⚙ Agent 设置 中检查".to_string()
+        }
+        AgentError::NotFound(_) => {
+            "接口地址不存在 (404)，请检查 Base URL 是否以 /v1 结尾".to_string()
+        }
+        AgentError::Timeout(secs) => {
+            format!("请求超时（{secs}s），请检查网络或稍后重试")
+        }
+        AgentError::Http { status, message } => {
+            format!("请求失败（HTTP {status}）：{message}，请检查模型名或稍后重试")
+        }
+        AgentError::InvalidResponse(detail) => {
+            format!("无法解析模型响应：{detail}，请确认 Base URL 指向 OpenAI 兼容接口")
+        }
+        AgentError::ToolArgs(detail) => format!("工具参数错误：{detail}，请重试"),
+    }
+}
+
+impl std::fmt::Display for AgentError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&error_copy(self))
+    }
+}
+
+impl std::error::Error for AgentError {}

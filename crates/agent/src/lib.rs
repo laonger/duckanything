@@ -17,4 +17,4 @@ pub use llm::{
 pub use prompt::{PromptView, build_system_prompt, today_string};
 pub use r#loop::{MAX_REPAIRS, MAX_TURNS, ToolRuntime, run_agent};
 pub use tools::{ToolArgs, ToolCall, parse_tool_arguments, tool_schemas};
-pub use types::{AgentConfig, AgentError, AgentEvent, AgentOutcome};
+pub use types::{AgentConfig, AgentError, AgentEvent, AgentOutcome, error_copy};

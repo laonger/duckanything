@@ -16,7 +16,7 @@ use crate::tools::{
     TOOL_DESCRIBE_VIEW, TOOL_LIST_VIEWS, TOOL_SUBMIT_SQL, ToolArgs, parse_tool_arguments,
     tool_schemas,
 };
-use crate::types::{AgentConfig, AgentEvent, AgentOutcome};
+use crate::types::{AgentConfig, AgentEvent, AgentOutcome, error_copy};
 
 /// Maximum number of LLM rounds per question.
 pub const MAX_TURNS: usize = 8;
@@ -36,6 +36,20 @@ pub trait ToolRuntime {
     /// already happened in the loop). `Ok` ends the loop; `Err` is fed back
     /// to the model for repair.
     fn submit_sql(&mut self, sql: &str) -> Result<String, String>;
+}
+
+/// Collapses an execution error into a short single-line summary for the
+/// `Repairing` progress event (status line).
+fn summarize_error(error: &str) -> String {
+    const MAX_CHARS: usize = 80;
+    let single_line = error.split_whitespace().collect::<Vec<_>>().join(" ");
+    if single_line.chars().count() > MAX_CHARS {
+        let mut truncated: String = single_line.chars().take(MAX_CHARS).collect();
+        truncated.push('…');
+        truncated
+    } else {
+        single_line
+    }
 }
 
 /// Runs one complete question through the ReAct loop.
@@ -71,7 +85,7 @@ where
         let response = match client.chat(&messages, &tools) {
             Ok(response) => response,
             Err(err) => {
-                let message = err.to_string();
+                let message = error_copy(&err);
                 on_event(AgentEvent::Failed {
                     message: message.clone(),
                 });
@@ -197,6 +211,10 @@ where
             on_event(AgentEvent::ToolCall {
                 tool: TOOL_SUBMIT_SQL.to_string(),
                 summary: format!("SQL 执行失败，修复中 ({repairs}/{MAX_REPAIRS})"),
+            });
+            on_event(AgentEvent::Repairing {
+                attempt: repairs as u32,
+                message: summarize_error(&error),
             });
             // Feed the error back to the model as the tool result.
             messages.extend(tool_results);
@@ -421,6 +439,49 @@ mod tests {
             e,
             AgentEvent::ToolCall { summary, .. } if summary.contains("修复中 (1/2)")
         )));
+    }
+
+    #[test]
+    fn repair_status_flow_emits_attempt_events() {
+        let sql1 = "SELECT moth(date) FROM sales";
+        let sql2 = "SELECT day(date) FROM sales";
+        let sql3 = "SELECT month(date) FROM sales";
+        let client = FakeClient::new(vec![
+            tool_response("submit_sql", &format!(r#"{{"sql":"{sql1}"}}"#)),
+            tool_response("submit_sql", &format!(r#"{{"sql":"{sql2}"}}"#)),
+            tool_response("submit_sql", &format!(r#"{{"sql":"{sql3}"}}"#)),
+        ]);
+        let mut runtime = FakeRuntime::with_submit_results(vec![
+            Err("Binder Error:\n  column \"moth\"\ndoes not exist".to_string()),
+            Err("Binder Error: column \"day\" does not exist".to_string()),
+            Ok("ok".to_string()),
+        ]);
+        let mut events = Vec::new();
+
+        let outcome = run(&client, &mut runtime, &mut events);
+
+        assert_eq!(
+            outcome,
+            AgentOutcome::Sql {
+                sql: sql3.to_string()
+            }
+        );
+        let repairs: Vec<(u32, String)> = events
+            .iter()
+            .filter_map(|event| match event {
+                AgentEvent::Repairing { attempt, message } => Some((*attempt, message.clone())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(repairs.len(), 2);
+        assert_eq!(repairs[0].0, 1);
+        assert_eq!(
+            repairs[0].1,
+            "Binder Error: column \"moth\" does not exist"
+        );
+        assert_eq!(repairs[1].0, 2);
+        assert!(repairs[1].1.contains("column \"day\" does not exist"));
+        assert!(matches!(events.last(), Some(AgentEvent::Done { .. })));
     }
 
     #[test]

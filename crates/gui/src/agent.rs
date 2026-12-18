@@ -812,8 +812,17 @@ impl AppState {
         let configured = is_configured(&self.agent.config);
         let running = self.agent.running;
         let disabled = input_disabled(&self.agent.config, running);
-        let status = status_line(configured, running, self.agent.status.as_deref());
-        let status_color = status_color_for(&status);
+        // Once a Chinese summary is available it *is* the status line; the
+        // generic "✓ 完成" text is replaced by it (the standalone summary
+        // block below was removed to avoid showing the text twice).
+        let (status, status_color) = match self.agent.summary.as_ref() {
+            Some(summary) => (format!("💡 {summary}"), TEXT_MUTED),
+            None => {
+                let status = status_line(configured, running, self.agent.status.as_deref());
+                let color = status_color_for(&status);
+                (status, color)
+            }
+        };
 
         // Header mirrors the "SQL 命令" toolbar: muted xs label on the left,
         // small action buttons on the right.
@@ -881,14 +890,29 @@ impl AppState {
             );
         }
         status_row = status_row.child(
-            div()
-                .id("agent-status")
-                .flex_1()
-                .min_w_0()
-                .text_xs()
-                .text_color(rgb(status_color))
-                .truncate()
-                .child(status),
+            div().id("agent-status").flex_1().min_w_0().text_xs().child(
+                match self.agent.summary.as_ref() {
+                    // Summary replaces the status text: selectable/copyable,
+                    // wraps instead of truncating.
+                    Some(summary) => div()
+                        .w_full()
+                        .min_w_0()
+                        .child(
+                            SelectableText::new("agent-status-summary", format!("💡 {summary}"))
+                                .text_style(TextStyleRefinement {
+                                    color: Some(rgb(TEXT_MUTED).into()),
+                                    font_size: Some(rems(0.75).into()),
+                                    ..Default::default()
+                                }),
+                        )
+                        .into_any_element(),
+                    None => div()
+                        .text_color(rgb(status_color))
+                        .truncate()
+                        .child(status)
+                        .into_any_element(),
+                },
+            ),
         );
         if self.agent.show_retry {
             status_row = status_row.child(
@@ -923,31 +947,8 @@ impl AppState {
                     ),
             )
             .child(status_row)
-            .children(self.render_agent_summary())
             .children(self.render_agent_steps_log())
             .into_any_element()
-    }
-
-    /// The Chinese summary block under the status line (selectable/copyable).
-    fn render_agent_summary(&self) -> Option<AnyElement> {
-        let summary = self.agent.summary.as_ref()?;
-        Some(
-            div()
-                .id("agent-summary")
-                .w_full()
-                .min_w_0()
-                .mt_1()
-                .child(
-                    SelectableText::new("agent-summary-text", format!("💡 {summary}")).text_style(
-                        TextStyleRefinement {
-                            color: Some(rgb(TEXT_MUTED).into()),
-                            font_size: Some(rems(0.75).into()),
-                            ..Default::default()
-                        },
-                    ),
-                )
-                .into_any_element(),
-        )
     }
 
     /// The collapsible process log under the status line: one line per

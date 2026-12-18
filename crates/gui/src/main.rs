@@ -1942,6 +1942,7 @@ impl AppState {
                     .label(run_label)
                     .primary()
                     .compact()
+                    .xsmall()
                     .disabled(self.running)
                     .on_click(cx.listener(|this, _, _, cx| this.run_current_query(cx))),
             );
@@ -2002,6 +2003,7 @@ impl AppState {
                 Button::new("page-prev")
                     .label("◀ 上一页")
                     .compact()
+                    .xsmall()
                     .disabled(!can_prev)
                     .on_click(cx.listener(|this, _, _, cx| this.goto_page(true, cx))),
             )
@@ -2015,6 +2017,7 @@ impl AppState {
                 Button::new("page-next")
                     .label("下一页 ▶")
                     .compact()
+                    .xsmall()
                     .disabled(!can_next)
                     .on_click(cx.listener(|this, _, _, cx| this.goto_page(false, cx))),
             )

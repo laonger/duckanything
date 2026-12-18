@@ -15,6 +15,7 @@ use duckanything_core::engine::{DescribeResult, Engine, FileFormat};
 use duckanything_core::format::cell_to_string;
 use duckanything_core::security::is_readonly_sql;
 use gpui_kit::component::Disableable as _;
+use gpui_kit::component::Sizable as _;
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
@@ -24,7 +25,7 @@ use gpui_kit::prelude::*;
 use gpui_kit::{AnyElement, Context, Entity, Window, div, px, rgb, rgba};
 
 use crate::agent_config::{is_configured, save};
-use crate::{AppState, BG_DIALOG, BG_EDITOR, BG_PANEL, TEXT, TEXT_ERROR, TEXT_MUTED, field_label};
+use crate::{AppState, BG_DIALOG, BG_EDITOR, TEXT, TEXT_ERROR, TEXT_MUTED, field_label};
 
 /// Guide-state copy shown while Base URL or Model is missing.
 pub(crate) const GUIDE_TEXT: &str =
@@ -747,6 +748,48 @@ impl AppState {
         let status = status_line(configured, running, self.agent.status.as_deref());
         let status_color = status_color_for(&status);
 
+        // Header mirrors the "SQL 命令" toolbar: muted xs label on the left,
+        // small action buttons on the right.
+        let header = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(TEXT_MUTED))
+                    .child("询问 Agent"),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        Button::new("agent-settings-open")
+                            .label("⚙ 设置")
+                            .ghost()
+                            .xsmall()
+                            .compact()
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.open_agent_settings(window, cx)
+                            })),
+                    )
+                    .child(
+                        Button::new("agent-send")
+                            .label(if running { "发送中…" } else { "发送" })
+                            .primary()
+                            .xsmall()
+                            .compact()
+                            .disabled(disabled)
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.ask_question(window, cx)),
+                            ),
+                    ),
+            );
+
         let mut status_row = div()
             .flex()
             .flex_row()
@@ -768,6 +811,7 @@ impl AppState {
                 Button::new("agent-retry")
                     .label("重试")
                     .compact()
+                    .xsmall()
                     .disabled(running || !configured)
                     .on_click(cx.listener(|this, _, window, cx| this.retry_ask(window, cx))),
             );
@@ -778,26 +822,7 @@ impl AppState {
             .flex()
             .flex_col()
             .gap_2()
-            .p_3()
-            .rounded(px(6.0))
-            .bg(rgb(BG_PANEL))
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .child(div().text_sm().text_color(rgb(TEXT)).child("询问 Agent"))
-                    .child(
-                        Button::new("agent-settings-open")
-                            .label("⚙ Agent 设置")
-                            .ghost()
-                            .compact()
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.open_agent_settings(window, cx)
-                            })),
-                    ),
-            )
+            .child(header)
             .child(
                 div()
                     .w_full()

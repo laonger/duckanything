@@ -19,7 +19,16 @@
 
 ## 安装
 
-需要 Rust 工具链（rustup）。
+**下载（macOS，Apple Silicon）**：从最新 Release 直接下载 `DuckAnything.app`：
+
+```sh
+curl -LO https://github.com/laonger/duckanything/releases/latest/download/DuckAnything-aarch64-macos.zip
+unzip DuckAnything-aarch64-macos.zip
+```
+
+下载后如被 Gatekeeper 拦截（应用未经公证），右键 `DuckAnything.app` →「打开」即可。
+
+**从源码构建**：需要 Rust 工具链（rustup）。
 
 ```sh
 git clone <repo-url>

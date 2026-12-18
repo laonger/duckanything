@@ -40,7 +40,7 @@ jobs:
           TARGET_DIR=$(cargo metadata --format-version 1 --no-deps \
             | grep -o '"target_directory":"[^"]*"' | head -1 | cut -d'"' -f4)
           ditto -c -k --keepParent "$TARGET_DIR/release/DuckAnything.app" \
-            "DuckAnything-${GITHUB_REF_NAME}-aarch64-macos.zip"
+            "DuckAnything-aarch64-macos.zip"
 
       - name: Create release
         env:
@@ -53,10 +53,10 @@ jobs:
 
           if [ -s /tmp/notes.md ]; then
             gh release create "${{ github.ref_name }}" \
-              "DuckAnything-${GITHUB_REF_NAME}-aarch64-macos.zip" \
+              "DuckAnything-aarch64-macos.zip" \
               --notes-file /tmp/notes.md
           else
             gh release create "${{ github.ref_name }}" \
-              "DuckAnything-${GITHUB_REF_NAME}-aarch64-macos.zip" \
+              "DuckAnything-aarch64-macos.zip" \
               --generate-notes
           fi

@@ -28,6 +28,7 @@ use gpui_kit::{
     Subscription, TextStyleRefinement, Window, WindowOptions, div, px, rems, rgb, rgba,
 };
 
+use crate::agent::{AgentUi, FocusArea};
 use crate::browser::{
     BrowserState, LIST_LIMIT, browser_visible, display_name, is_bucket_root, is_dir_entry,
     remote_query_sql,
@@ -170,6 +171,8 @@ struct AppState {
     outcomes: Vec<RestoreOutcome>,
     /// Multi-line SQL editor state.
     sql_input: Entity<TextareaState>,
+    /// Agent panel state: question box, live status, config and settings dialog.
+    agent: AgentUi,
     /// A page query (or its background `count(*)`) is in flight.
     running: bool,
     /// Page position of the result shown in `table`.
@@ -389,6 +392,25 @@ impl AppState {
         sql_input.update(cx, |state, cx| {
             state.set_placeholder("输入 SQL，⌘⏎ 执行（点击左侧数据源插入模板）", window, cx)
         });
+        // Agent configuration lives in ~/.config/duckanything/duckanything.toml
+        // (`[agent]` section). A missing file yields the unconfigured default
+        // (guide state); a malformed file surfaces in the settings dialog.
+        let (agent_config_value, agent_load_error) = match agent_config::load(&base) {
+            Ok(cfg) => (cfg, None),
+            Err(e) => (
+                duckanything_agent::AgentConfig::default(),
+                Some(format!("读取 Agent 配置失败: {e}")),
+            ),
+        };
+        let agent = AgentUi::new(window, cx, agent_config_value, agent_load_error.clone());
+        let ask_input = agent.question.clone();
+        // Surface an unreadable Agent config in the window status bar (the
+        // panel itself falls back to the guide state).
+        let notice = match (notice, agent_load_error) {
+            (Some(existing), Some(agent_err)) => Some(format!("{existing}; {agent_err}")),
+            (None, Some(agent_err)) => Some(agent_err),
+            (existing, None) => existing,
+        };
         let browser_prefix_input = cx.new(|cx| InputState::new(window, cx));
         browser_prefix_input.update(cx, |state, cx| {
             state.set_placeholder("留空列出 bucket，或 s3://bucket/（回车）", window, cx)
@@ -422,18 +444,26 @@ impl AppState {
             }
         });
 
-        // ⌘⏎ (Ctrl+Enter on other platforms) in the editor runs the SQL.
-        let run_subscription = cx.subscribe(
+        // ⌘⏎ (Ctrl+Enter on other platforms) is focus-scoped: each Textarea
+        // emits `InputEvent::PressEnter { secondary: true, .. }` only while it
+        // has focus and consumes the key itself (no newline is inserted), so
+        // the two subscriptions below can never both fire. Routing goes
+        // through the shared `route_cmd_enter` table in `agent.rs`.
+        let run_subscription = cx.subscribe_in(
             &sql_input,
-            |this: &mut AppState, _, event: &InputEvent, cx| {
-                if matches!(
-                    event,
-                    InputEvent::PressEnter {
-                        secondary: true,
-                        ..
-                    }
-                ) {
-                    this.run_current_query(cx);
+            window,
+            |this: &mut AppState, _, event: &InputEvent, window, cx| {
+                if let InputEvent::PressEnter { secondary, .. } = event {
+                    this.handle_cmd_enter(FocusArea::SqlEditor, *secondary, window, cx);
+                }
+            },
+        );
+        let ask_subscription = cx.subscribe_in(
+            &ask_input,
+            window,
+            |this: &mut AppState, _, event: &InputEvent, window, cx| {
+                if let InputEvent::PressEnter { secondary, .. } = event {
+                    this.handle_cmd_enter(FocusArea::AgentAsk, *secondary, window, cx);
                 }
             },
         );
@@ -500,6 +530,7 @@ impl AppState {
             base,
             outcomes,
             sql_input,
+            agent,
             running: false,
             pagination: Pagination::new(PAGE_SIZE),
             result_rows: 0,
@@ -546,6 +577,7 @@ impl AppState {
             _subscriptions: vec![
                 subscription,
                 run_subscription,
+                ask_subscription,
                 browser_subscription,
                 table_subscription,
                 detail_search_subscription,
@@ -1866,7 +1898,7 @@ impl AppState {
                 div()
                     .text_xs()
                     .text_color(rgb(TEXT_MUTED))
-                    .child("SQL Editor"),
+                    .child("SQL 命令"),
             )
             .child(
                 Button::new("run-query")
@@ -1967,6 +1999,7 @@ impl AppState {
             .gap_2()
             .p_4()
             .bg(rgb(BG_MAIN))
+            .child(self.render_agent_panel(cx))
             .child(toolbar)
             .child(editor)
             .child(results)
@@ -2693,6 +2726,9 @@ impl Render for AppState {
         if self.mcp_dialog_open {
             root = root.child(self.render_mcp_dialog(cx));
         }
+        if self.agent.settings_open {
+            root = root.child(self.render_agent_settings_dialog(cx));
+        }
         root
     }
 }
@@ -2886,6 +2922,8 @@ mod tests {
     }
 }
 
+mod agent;
+mod agent_config;
 mod browser;
 mod ds;
 mod mcp_panel;

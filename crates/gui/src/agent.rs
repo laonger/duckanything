@@ -21,6 +21,7 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputState, Textarea, TextareaState};
 use gpui_kit::component::notification::Notification;
+use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::prelude::*;
 use gpui_kit::{AnyElement, Context, Entity, Window, div, px, rgb, rgba};
 
@@ -184,6 +185,15 @@ pub(crate) fn status_text_for_event(event: &AgentEvent) -> String {
         AgentEvent::SqlSubmitted { .. } => "⟳ 已生成 SQL，执行中…".to_string(),
         AgentEvent::Failed { message } => format!("✕ {message}"),
         AgentEvent::Done { elapsed } => format!("✓ 完成，耗时 {:.1}s", elapsed.as_secs_f64()),
+    }
+}
+
+/// Appends one step to the collapsible process log, skipping a line that is
+/// identical to the previous one (e.g. the `Done` event followed by the
+/// outcome carrying the same status text).
+pub(crate) fn record_step(steps: &mut Vec<String>, line: String) {
+    if steps.last() != Some(&line) {
+        steps.push(line);
     }
 }
 
@@ -474,6 +484,11 @@ pub(crate) struct AgentUi {
     pub(crate) config: AgentConfig,
     pub(crate) running: bool,
     pub(crate) status: Option<String>,
+    /// Accumulated one-line event log of the current/last run (thinking,
+    /// tool calls, repairs, final outcome) shown in the collapsible panel.
+    pub(crate) steps: Vec<String>,
+    /// Whether the steps log is expanded.
+    pub(crate) expanded: bool,
     pub(crate) show_retry: bool,
     pub(crate) last_question: Option<String>,
     pub(crate) settings_open: bool,
@@ -513,6 +528,8 @@ impl AgentUi {
             config,
             running: false,
             status: None,
+            steps: Vec::new(),
+            expanded: false,
             show_retry: false,
             last_question: None,
             settings_open: false,
@@ -588,6 +605,7 @@ impl AppState {
 
         self.agent.running = true;
         self.agent.show_retry = false;
+        self.agent.steps.clear();
         self.agent.status = Some(status_text_for_event(&AgentEvent::Thinking));
         self.agent.last_question = Some(question.clone());
         cx.notify();
@@ -633,6 +651,7 @@ impl AppState {
             while let Some(event) = event_rx.recv().await {
                 let line = status_text_for_event(&event);
                 let _ = this.update_in(cx, |this, _, cx| {
+                    record_step(&mut this.agent.steps, line.clone());
                     this.agent.status = Some(line);
                     cx.notify();
                 });
@@ -641,6 +660,10 @@ impl AppState {
             let _ = this.update_in(cx, |this, window, cx| {
                 this.agent.running = false;
                 this.apply_agent_outcome(outcome, window, cx);
+                if let Some(line) = this.agent.status.clone() {
+                    record_step(&mut this.agent.steps, line);
+                }
+                cx.notify();
             });
         })
         .detach();
@@ -799,17 +822,30 @@ impl AppState {
             .flex_row()
             .items_center()
             .gap_2()
-            .min_h(px(18.0))
-            .child(
-                div()
-                    .id("agent-status")
-                    .flex_1()
-                    .min_w_0()
-                    .text_xs()
-                    .text_color(rgb(status_color))
-                    .truncate()
-                    .child(status),
+            .min_h(px(18.0));
+        if !self.agent.steps.is_empty() {
+            status_row = status_row.child(
+                Button::new("agent-steps-toggle")
+                    .label(if self.agent.expanded { "▾" } else { "▸" })
+                    .ghost()
+                    .xsmall()
+                    .compact()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.agent.expanded = !this.agent.expanded;
+                        cx.notify();
+                    })),
             );
+        }
+        status_row = status_row.child(
+            div()
+                .id("agent-status")
+                .flex_1()
+                .min_w_0()
+                .text_xs()
+                .text_color(rgb(status_color))
+                .truncate()
+                .child(status),
+        );
         if self.agent.show_retry {
             status_row = status_row.child(
                 Button::new("agent-retry")
@@ -842,7 +878,39 @@ impl AppState {
                     ),
             )
             .child(status_row)
+            .children(self.render_agent_steps_log())
             .into_any_element()
+    }
+
+    /// The collapsible process log under the status line: one line per
+    /// agent event (thinking / tool call / repair / outcome), colored by its
+    /// leading marker. Grows with content up to 160px, then scrolls.
+    fn render_agent_steps_log(&self) -> Option<AnyElement> {
+        if !self.agent.expanded || self.agent.steps.is_empty() {
+            return None;
+        }
+        let line_h = 18.0;
+        let h = (self.agent.steps.len() as f32 * line_h + 8.0).min(160.0);
+        let mut log = div()
+            .id("agent-steps-log")
+            .flex()
+            .flex_col()
+            .gap_1()
+            .w_full()
+            .h(px(h))
+            .overflow_y_scrollbar()
+            .rounded(px(6.0))
+            .bg(rgb(BG_EDITOR))
+            .p_2()
+            .text_xs();
+        for line in &self.agent.steps {
+            log = log.child(
+                div()
+                    .text_color(rgb(status_color_for(line)))
+                    .child(line.clone()),
+            );
+        }
+        Some(log.into_any_element())
     }
 
     /// Renders the "Agent 设置" modal overlay.
@@ -1001,6 +1069,23 @@ mod tests {
         let engine = Engine::new(&Config::default()).unwrap();
         engine.mount_file(&file, None).unwrap();
         (dir, Arc::new(engine))
+    }
+
+    #[test]
+    fn record_step_appends_and_skips_consecutive_duplicates() {
+        let mut steps = Vec::new();
+        record_step(&mut steps, "⟳ 正在生成 SQL…".to_string());
+        record_step(&mut steps, "⟳ 正在提交 SQL…".to_string());
+        record_step(&mut steps, "⟳ 正在提交 SQL…".to_string());
+        record_step(&mut steps, "✓ 完成，耗时 1.2s".to_string());
+        assert_eq!(
+            steps,
+            vec![
+                "⟳ 正在生成 SQL…".to_string(),
+                "⟳ 正在提交 SQL…".to_string(),
+                "✓ 完成，耗时 1.2s".to_string(),
+            ]
+        );
     }
 
     #[test]

@@ -103,6 +103,16 @@ pub fn build_system_prompt(views: &[PromptView], send_samples: bool, today: &str
     prompt
 }
 
+/// Builds the user message for the post-query summary call. The model sees
+/// the original question, the executed SQL and the rendered result text, and
+/// is asked for a short Chinese summary that sticks to the data.
+pub fn build_summary_prompt(question: &str, sql: &str, result_text: &str) -> String {
+    format!(
+        "用户问题：{question}\n\n已执行的 SQL：\n{sql}\n\n查询结果：\n{result_text}\n\n\
+请用不超过 3 句中文总结这份数据的关键信息（行数、关键数值、趋势或异常），不要复述 SQL，不要编造数据中不存在的数字。"
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -137,6 +147,21 @@ mod tests {
     }
 
     #[test]
+    fn summary_prompt_contains_question_sql_result_and_rules() {
+        let prompt = build_summary_prompt(
+            "销售额最高的城市？",
+            "SELECT city, sum(amount) FROM sales GROUP BY city",
+            "city | total\n上海 | 100\n（共 1 行）",
+        );
+        assert!(prompt.contains("销售额最高的城市？"));
+        assert!(prompt.contains("SELECT city, sum(amount) FROM sales GROUP BY city"));
+        assert!(prompt.contains("上海 | 100"));
+        assert!(prompt.contains("不超过 3 句中文"));
+        assert!(prompt.contains("不要复述 SQL"));
+        assert!(prompt.contains("不要编造数据中不存在的数字"));
+    }
+
+    #[test]
     fn prompt_samples_gate() {
         let views = vec![
             PromptView::with_samples(
@@ -145,10 +170,7 @@ mod tests {
                     .map(|i| format!("row-{i}: city=城市{i}, amount={i}00"))
                     .collect(),
             ),
-            PromptView::with_samples(
-                "users",
-                vec!["row-u1: id=1, name=Alice".to_string()],
-            ),
+            PromptView::with_samples("users", vec!["row-u1: id=1, name=Alice".to_string()]),
         ];
 
         let without = build_system_prompt(&views, false, TODAY);

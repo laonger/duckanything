@@ -12,8 +12,9 @@ use duckanything_agent::{
     ToolRuntime, error_copy, run_agent,
 };
 use duckanything_core::engine::{DescribeResult, Engine, FileFormat};
-use duckanything_core::format::cell_to_string;
+use duckanything_core::format::{QueryResult, cell_to_string};
 use duckanything_core::security::is_readonly_sql;
+use gpui_kit::base::SelectableText;
 use gpui_kit::component::Disableable as _;
 use gpui_kit::component::Sizable as _;
 use gpui_kit::component::WindowExt as _;
@@ -23,7 +24,9 @@ use gpui_kit::component::input::{Input, InputState, Textarea, TextareaState};
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::prelude::*;
-use gpui_kit::{AnyElement, Context, Entity, Window, div, px, rgb, rgba};
+use gpui_kit::{
+    AnyElement, Context, Entity, TextStyleRefinement, Window, div, px, rems, rgb, rgba,
+};
 
 use crate::agent_config::{is_configured, save};
 use crate::{AppState, BG_DIALOG, BG_EDITOR, TEXT, TEXT_ERROR, TEXT_MUTED, field_label, layout};
@@ -185,6 +188,7 @@ pub(crate) fn status_text_for_event(event: &AgentEvent) -> String {
         AgentEvent::SqlSubmitted { .. } => "⟳ 已生成 SQL，执行中…".to_string(),
         AgentEvent::Failed { message } => format!("✕ {message}"),
         AgentEvent::Done { elapsed } => format!("✓ 完成，耗时 {:.1}s", elapsed.as_secs_f64()),
+        AgentEvent::Summarizing => "⟳ 正在总结查询结果…".to_string(),
     }
 }
 
@@ -214,16 +218,19 @@ pub(crate) struct OutcomeEffects {
     pub notification: Option<String>,
     /// Show the "重试" button.
     pub show_retry: bool,
+    /// Optional Chinese summary of the query result (shown under the status).
+    pub summary: Option<String>,
 }
 
 pub(crate) fn outcome_effects(outcome: &AgentOutcome) -> OutcomeEffects {
     match outcome {
-        AgentOutcome::Sql { sql } => OutcomeEffects {
+        AgentOutcome::Sql { sql, summary } => OutcomeEffects {
             editor_sql: Some(sql.clone()),
             auto_run: true,
             status: None,
             notification: None,
             show_retry: false,
+            summary: summary.clone(),
         },
         AgentOutcome::Exhausted { last_sql, error } => OutcomeEffects {
             editor_sql: Some(last_sql.clone()),
@@ -233,6 +240,7 @@ pub(crate) fn outcome_effects(outcome: &AgentOutcome) -> OutcomeEffects {
             )),
             notification: None,
             show_retry: false,
+            summary: None,
         },
         AgentOutcome::MaxTurns { text } => {
             let trimmed = text.trim();
@@ -247,6 +255,7 @@ pub(crate) fn outcome_effects(outcome: &AgentOutcome) -> OutcomeEffects {
                 status: Some(status),
                 notification: None,
                 show_retry: true,
+                summary: None,
             }
         }
         AgentOutcome::Error { message } => OutcomeEffects {
@@ -255,6 +264,7 @@ pub(crate) fn outcome_effects(outcome: &AgentOutcome) -> OutcomeEffects {
             status: Some(format!("✕ {message}")),
             notification: Some(message.clone()),
             show_retry: true,
+            summary: None,
         },
     }
 }
@@ -408,6 +418,32 @@ pub(crate) fn prompt_views(engine: &Engine, send_samples: bool) -> Vec<PromptVie
     views
 }
 
+/// Renders a query result as compact text for the post-query summary call:
+/// a header line, up to 20 data rows, and a trailing row-count line (marking
+/// truncation when the engine enforced a row limit).
+pub(crate) fn render_result_for_summary(result: &QueryResult) -> String {
+    const MAX_SUMMARY_ROWS: usize = 20;
+    let mut lines = Vec::with_capacity(2 + result.rows.len().min(MAX_SUMMARY_ROWS));
+    lines.push(result.columns.join(" | "));
+    for row in result.rows.iter().take(MAX_SUMMARY_ROWS) {
+        lines.push(
+            row.iter()
+                .map(cell_to_string)
+                .collect::<Vec<_>>()
+                .join(" | "),
+        );
+    }
+    let tail = match &result.truncated {
+        Some(truncated) => format!(
+            "（共 {} 行，仅展示前 {} 行）",
+            truncated.total, truncated.returned
+        ),
+        None => format!("（共 {} 行）", result.rows.len()),
+    };
+    lines.push(tail);
+    lines.join("\n")
+}
+
 /// [`ToolRuntime`] backed by the GUI's shared [`Engine`].
 ///
 /// Called by `run_agent` on the background executor, so the synchronous engine
@@ -462,10 +498,8 @@ impl ToolRuntime for EngineToolRuntime {
                 "SQL 校验失败：只允许单条只读 SELECT/WITH/FROM 查询，拒绝执行写操作或非查询语句: {sql}"
             ));
         }
-        self.engine
-            .run_query(sql)
-            .map(|_| "SQL 执行成功".to_string())
-            .map_err(|e| e.to_string())
+        let result = self.engine.run_query(sql).map_err(|e| e.to_string())?;
+        Ok(render_result_for_summary(&result))
     }
 }
 
@@ -487,6 +521,8 @@ pub(crate) struct AgentUi {
     pub(crate) config: AgentConfig,
     pub(crate) running: bool,
     pub(crate) status: Option<String>,
+    /// Chinese summary of the last successful query result.
+    pub(crate) summary: Option<String>,
     /// Accumulated one-line event log of the current/last run (thinking,
     /// tool calls, repairs, final outcome) shown in the collapsible panel.
     pub(crate) steps: Vec<String>,
@@ -533,6 +569,7 @@ impl AgentUi {
             config,
             running: false,
             status: None,
+            summary: None,
             steps: Vec::new(),
             expanded: false,
             show_retry: false,
@@ -610,6 +647,7 @@ impl AppState {
 
         self.agent.running = true;
         self.agent.show_retry = false;
+        self.agent.summary = None;
         self.agent.steps.clear();
         self.agent.status = Some(status_text_for_event(&AgentEvent::Thinking));
         self.agent.last_question = Some(question.clone());
@@ -689,6 +727,7 @@ impl AppState {
         if let Some(status) = effects.status {
             self.agent.status = Some(status);
         }
+        self.agent.summary = effects.summary;
         if let Some(message) = effects.notification {
             window.push_notification(Notification::error(message), cx);
         }
@@ -884,8 +923,31 @@ impl AppState {
                     ),
             )
             .child(status_row)
+            .children(self.render_agent_summary())
             .children(self.render_agent_steps_log())
             .into_any_element()
+    }
+
+    /// The Chinese summary block under the status line (selectable/copyable).
+    fn render_agent_summary(&self) -> Option<AnyElement> {
+        let summary = self.agent.summary.as_ref()?;
+        Some(
+            div()
+                .id("agent-summary")
+                .w_full()
+                .min_w_0()
+                .mt_1()
+                .child(
+                    SelectableText::new("agent-summary-text", format!("💡 {summary}")).text_style(
+                        TextStyleRefinement {
+                            color: Some(rgb(TEXT_MUTED).into()),
+                            font_size: Some(rems(0.75).into()),
+                            ..Default::default()
+                        },
+                    ),
+                )
+                .into_any_element(),
+        )
     }
 
     /// The collapsible process log under the status line: one line per
@@ -1117,8 +1179,10 @@ mod tests {
     #[test]
     fn outcome_sql_writes_editor_and_auto_runs() {
         let sql = "SELECT city, sum(amount) AS total FROM sales GROUP BY city";
+        let summary = "该表共 3 行，上海最高";
         let effects = outcome_effects(&AgentOutcome::Sql {
             sql: sql.to_string(),
+            summary: Some(summary.to_string()),
         });
         assert_eq!(effects.editor_sql.as_deref(), Some(sql));
         assert!(effects.auto_run);
@@ -1126,6 +1190,43 @@ mod tests {
         assert_eq!(effects.status, None);
         assert!(!effects.show_retry);
         assert_eq!(effects.notification, None);
+        assert_eq!(effects.summary.as_deref(), Some(summary));
+
+        let no_summary = outcome_effects(&AgentOutcome::Sql {
+            sql: sql.to_string(),
+            summary: None,
+        });
+        assert_eq!(no_summary.summary, None);
+    }
+
+    #[test]
+    fn render_result_for_summary_includes_rows_and_row_count() {
+        use duckanything_core::error::RowLimitExceeded;
+        use duckanything_core::format::Cell;
+
+        let result = QueryResult {
+            columns: vec!["city".to_string(), "amount".to_string()],
+            rows: vec![
+                vec![Cell::Text("上海".to_string()), Cell::Int(10)],
+                vec![Cell::Text("北京".to_string()), Cell::Int(5)],
+            ],
+            truncated: None,
+        };
+        assert_eq!(
+            render_result_for_summary(&result),
+            "city | amount\n上海 | 10\n北京 | 5\n（共 2 行）"
+        );
+
+        let truncated = QueryResult {
+            columns: vec!["city".to_string(), "amount".to_string()],
+            rows: result.rows.clone(),
+            truncated: Some(RowLimitExceeded {
+                returned: 20,
+                total: 123,
+            }),
+        };
+        let text = render_result_for_summary(&truncated);
+        assert!(text.ends_with("（共 123 行，仅展示前 20 行）"), "{text}");
     }
 
     #[test]
@@ -1396,6 +1497,7 @@ mod tests {
             AgentEvent::Done {
                 elapsed: Duration::from_millis(3200),
             },
+            AgentEvent::Summarizing,
         ];
         let lines: Vec<String> = events.iter().map(status_text_for_event).collect();
         assert_eq!(lines[0], "⟳ 正在生成 SQL…");
@@ -1405,6 +1507,7 @@ mod tests {
         assert_eq!(lines[4], "⟳ 已生成 SQL，执行中…");
         assert_eq!(lines[5], "✓ 完成，耗时 3.2s");
         assert_eq!(status_tone(&lines[5]), StatusTone::Success);
+        assert_eq!(lines[6], "⟳ 正在总结查询结果…");
         assert_eq!(status_tone(&lines[0]), StatusTone::Muted);
 
         let listed = status_text_for_event(&AgentEvent::ToolCall {
@@ -1516,11 +1619,17 @@ mod tests {
                 .any(|line| line.starts_with("⟳ 第 2 次修复…") && line.contains("day")),
             "{lines:?}"
         );
-        // Done event renders the elapsed-time line in the success tone.
+        // Done event renders the elapsed-time line in the success tone; the
+        // summary attempt that follows is the final status line.
+        let done = lines
+            .iter()
+            .rev()
+            .find(|line| line.starts_with("✓ 完成，耗时 "))
+            .expect("done line");
+        assert!(done.ends_with('s'));
+        assert_eq!(status_tone(done), StatusTone::Success);
         let last = lines.last().expect("status line");
-        assert!(last.starts_with("✓ 完成，耗时 "), "{last}");
-        assert!(last.ends_with('s'));
-        assert_eq!(status_tone(last), StatusTone::Success);
+        assert_eq!(last, "⟳ 正在总结查询结果…");
 
         // Empty error summaries still produce the attempt text.
         assert_eq!(

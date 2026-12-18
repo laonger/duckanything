@@ -38,13 +38,19 @@ pub enum AgentEvent {
     Failed { message: String },
     /// The run produced a SQL statement that executed successfully.
     Done { elapsed: Duration },
+    /// A successful query result is being summarized by an extra LLM call.
+    Summarizing,
 }
 
 /// Final result of a `run_agent` call.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AgentOutcome {
-    /// A read-only SQL statement that passed validation and execution.
-    Sql { sql: String },
+    /// A read-only SQL statement that passed validation and execution, plus
+    /// an optional Chinese summary of the query result.
+    Sql {
+        sql: String,
+        summary: Option<String>,
+    },
     /// SQL execution kept failing after the repair budget was exhausted.
     Exhausted { last_sql: String, error: String },
     /// The turn cap was reached without a successful `submit_sql`; `text` is
@@ -83,7 +89,9 @@ pub fn error_copy(err: &AgentError) -> String {
             "认证失败 (401)：API Key 无效或已过期，请在 ⚙ Agent 设置 中检查".to_string()
         }
         AgentError::NotFound(detail) => {
-            format!("接口地址不存在 (404)：{detail}。已自动尝试带 /v1 与不带版本号的地址；请核对 Base URL 是否与服务商文档一致")
+            format!(
+                "接口地址不存在 (404)：{detail}。已自动尝试带 /v1 与不带版本号的地址；请核对 Base URL 是否与服务商文档一致"
+            )
         }
         AgentError::Timeout(secs) => {
             format!("请求超时（{secs}s），请检查网络或稍后重试")

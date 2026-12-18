@@ -177,10 +177,12 @@ mod tests {
         for schema in arr {
             assert_eq!(schema["type"], "function");
             assert_eq!(schema["function"]["parameters"]["type"], "object");
-            assert!(!schema["function"]["description"]
-                .as_str()
-                .unwrap_or("")
-                .is_empty());
+            assert!(
+                !schema["function"]["description"]
+                    .as_str()
+                    .unwrap_or("")
+                    .is_empty()
+            );
         }
 
         // list_views: no parameters.

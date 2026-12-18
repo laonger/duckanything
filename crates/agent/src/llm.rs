@@ -10,6 +10,7 @@ use std::sync::{Arc, Mutex};
 use std::task::Poll;
 use std::time::Duration;
 
+use async_openai::Client;
 use async_openai::config::OpenAIConfig;
 use async_openai::error::OpenAIError;
 use async_openai::middleware::HttpRequestFactory;
@@ -24,7 +25,6 @@ use async_openai::types::chat::{
     CreateChatCompletionRequest, CreateChatCompletionRequestArgs, CreateChatCompletionResponse,
     ToolChoiceOptions,
 };
-use async_openai::Client;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
 #[cfg(test)]
@@ -156,7 +156,8 @@ pub struct AssistantMessage {
 /// Abstraction over the LLM endpoint so the loop can be tested with fakes.
 pub trait LlmClient {
     /// Sends the conversation and tool schemas, returning the assistant reply.
-    fn chat(&self, messages: &[ChatMessage], tools: &Value) -> Result<AssistantMessage, AgentError>;
+    fn chat(&self, messages: &[ChatMessage], tools: &Value)
+    -> Result<AssistantMessage, AgentError>;
 }
 
 /// Tower service wrapper that records the HTTP status of the last response.
@@ -188,10 +189,7 @@ where
         Box<dyn std::future::Future<Output = Result<Self::Response, Self::Error>> + Send>,
     >;
 
-    fn poll_ready(
-        &mut self,
-        cx: &mut std::task::Context<'_>,
-    ) -> Poll<Result<(), Self::Error>> {
+    fn poll_ready(&mut self, cx: &mut std::task::Context<'_>) -> Poll<Result<(), Self::Error>> {
         self.inner.poll_ready(cx)
     }
 
@@ -230,9 +228,7 @@ pub struct OpenAiCompatClient {
 /// already point at the API root and must not get another `/v1` appended.
 fn is_versioned_base_url(url: &str) -> bool {
     url.rsplit('/').next().is_some_and(|seg| {
-        seg.len() > 1
-            && seg.starts_with('v')
-            && seg[1..].chars().all(|c| c.is_ascii_digit())
+        seg.len() > 1 && seg.starts_with('v') && seg[1..].chars().all(|c| c.is_ascii_digit())
     })
 }
 
@@ -320,10 +316,7 @@ impl OpenAiCompatClient {
                     inner: ReqwestService::new(http.clone()),
                     status: last_status.clone(),
                 });
-                (
-                    Some(fb_client),
-                    Some(format!("{fb_base}/chat/completions")),
-                )
+                (Some(fb_client), Some(format!("{fb_base}/chat/completions")))
             }
             None => (None, None),
         };
@@ -339,11 +332,7 @@ impl OpenAiCompatClient {
         })
     }
 
-    fn map_error(
-        &self,
-        endpoint: &str,
-        err: OpenAIError,
-    ) -> Result<AssistantMessage, AgentError> {
+    fn map_error(&self, endpoint: &str, err: OpenAIError) -> Result<AssistantMessage, AgentError> {
         match err {
             OpenAIError::Reqwest(e) => {
                 if e.is_timeout() {
@@ -412,9 +401,8 @@ fn to_request_message(msg: &ChatMessage) -> Result<ChatCompletionRequestMessage,
                 Some(calls) if !calls.is_empty() => {
                     let mut out = Vec::with_capacity(calls.len());
                     for call in calls {
-                        let value = serde_json::to_value(call).map_err(|e| {
-                            AgentError::Config(format!("工具调用序列化失败: {e}"))
-                        })?;
+                        let value = serde_json::to_value(call)
+                            .map_err(|e| AgentError::Config(format!("工具调用序列化失败: {e}")))?;
                         let parsed =
                             serde_json::from_value::<ChatCompletionMessageToolCalls>(value)
                                 .map_err(|e| {
@@ -484,24 +472,33 @@ fn map_response(response: CreateChatCompletionResponse) -> Result<AssistantMessa
 }
 
 impl LlmClient for OpenAiCompatClient {
-    fn chat(&self, messages: &[ChatMessage], tools: &Value) -> Result<AssistantMessage, AgentError> {
+    fn chat(
+        &self,
+        messages: &[ChatMessage],
+        tools: &Value,
+    ) -> Result<AssistantMessage, AgentError> {
         let request_messages = messages
             .iter()
             .map(to_request_message)
             .collect::<Result<Vec<_>, _>>()?;
         let tool_defs: Vec<ChatCompletionTools> = serde_json::from_value(tools.clone())
             .map_err(|e| AgentError::Config(format!("工具 schema 无效: {e}")))?;
-        let request = CreateChatCompletionRequestArgs::default()
-            .model(self.model.clone())
-            .messages(request_messages)
-            .tools(tool_defs)
-            .tool_choice(ChatCompletionToolChoiceOption::Mode(ToolChoiceOptions::Auto))
+        // Some gateways reject an explicit empty `"tools": []`; omit both
+        // fields on the no-tool summary call.
+        let mut builder = CreateChatCompletionRequestArgs::default();
+        builder.model(self.model.clone()).messages(request_messages);
+        if !tool_defs.is_empty() {
+            builder
+                .tools(tool_defs)
+                .tool_choice(ChatCompletionToolChoiceOption::Mode(
+                    ToolChoiceOptions::Auto,
+                ));
+        }
+        let request = builder
             .build()
             .map_err(|e| AgentError::Config(format!("无法构造请求: {e}")))?;
 
-        match self
-            .send(&self.client, &self.endpoint, request.clone())
-        {
+        match self.send(&self.client, &self.endpoint, request.clone()) {
             Ok(response) => Ok(response),
             // The `/v1` path 404'd: gateways that serve `/chat/completions`
             // without a version segment get one retry against the bare base.
@@ -753,12 +750,11 @@ mod tests {
         });
 
         let mut cfg = config(format!("{}/v1/", server.base_url()));
-        cfg.custom_headers = vec![(
-            "x-opencode-session".to_string(),
-            "sess-123".to_string(),
-        )];
+        cfg.custom_headers = vec![("x-opencode-session".to_string(), "sess-123".to_string())];
         let client = OpenAiCompatClient::new(&cfg).expect("client should build");
-        client.chat(&[ChatMessage::user("hi")], &tool_schemas()).unwrap();
+        client
+            .chat(&[ChatMessage::user("hi")], &tool_schemas())
+            .unwrap();
         mock.assert();
 
         // Blank pairs are ignored and never abort construction.
@@ -803,9 +799,10 @@ mod tests {
                     }]
                 }));
         });
-        let client = OpenAiCompatClient::new(&config(format!("{}/v4", server.base_url())))
+        let client = OpenAiCompatClient::new(&config(format!("{}/v4", server.base_url()))).unwrap();
+        let response = client
+            .chat(&[ChatMessage::user("hi")], &tool_schemas())
             .unwrap();
-        let response = client.chat(&[ChatMessage::user("hi")], &tool_schemas()).unwrap();
         mock.assert();
         assert_eq!(response.content.as_deref(), Some("ok"));
     }
@@ -826,7 +823,9 @@ mod tests {
         });
         let client =
             OpenAiCompatClient::new(&config(format!("{}/api/plan/v3", server.base_url()))).unwrap();
-        let response = client.chat(&[ChatMessage::user("hi")], &tool_schemas()).unwrap();
+        let response = client
+            .chat(&[ChatMessage::user("hi")], &tool_schemas())
+            .unwrap();
         mock.assert();
         assert_eq!(response.content.as_deref(), Some("ok"));
     }
@@ -848,7 +847,9 @@ mod tests {
         });
         // 未匹配的 /v1 路径由 httpmock 自动返回 404（空 body）。
         let client = OpenAiCompatClient::new(&config(server.base_url())).unwrap();
-        let response = client.chat(&[ChatMessage::user("hi")], &tool_schemas()).unwrap();
+        let response = client
+            .chat(&[ChatMessage::user("hi")], &tool_schemas())
+            .unwrap();
         mock.assert();
         assert_eq!(response.content.as_deref(), Some("ok"));
     }
@@ -894,12 +895,18 @@ mod tests {
 
     #[test]
     fn is_versioned_base_url_cases() {
-        assert!(is_versioned_base_url("https://open.bigmodel.cn/api/paas/v4"));
-        assert!(is_versioned_base_url("https://ark.cn-beijing.volces.com/api/plan/v3"));
+        assert!(is_versioned_base_url(
+            "https://open.bigmodel.cn/api/paas/v4"
+        ));
+        assert!(is_versioned_base_url(
+            "https://ark.cn-beijing.volces.com/api/plan/v3"
+        ));
         assert!(is_versioned_base_url("https://api.deepseek.com/v1"));
         assert!(is_versioned_base_url("https://x.test/v12"));
         assert!(!is_versioned_base_url("https://api.openai.com"));
-        assert!(!is_versioned_base_url("https://opencode.ai/inference/go/openai"));
+        assert!(!is_versioned_base_url(
+            "https://opencode.ai/inference/go/openai"
+        ));
         assert!(!is_versioned_base_url("https://x.test/v1beta"));
         assert!(!is_versioned_base_url("https://x.test/v"));
         assert!(!is_versioned_base_url("https://x.test/version"));
@@ -912,13 +919,12 @@ mod tests {
         // 401 -> Unauthorized
         let mock_401 = server.mock(|when, then| {
             when.method(POST).path("/unauthorized/v1/chat/completions");
-            then.status(401).body("{\"error\":{\"message\":\"invalid api key\"}}");
+            then.status(401)
+                .body("{\"error\":{\"message\":\"invalid api key\"}}");
         });
-        let client = OpenAiCompatClient::new(&config(format!(
-            "{}/unauthorized",
-            server.base_url()
-        )))
-        .unwrap();
+        let client =
+            OpenAiCompatClient::new(&config(format!("{}/unauthorized", server.base_url())))
+                .unwrap();
         let err = client
             .chat(&[ChatMessage::user("hi")], &tool_schemas())
             .unwrap_err();
@@ -932,8 +938,8 @@ mod tests {
             then.status(404)
                 .body("{\"error\":{\"message\":\"model not found\"}}");
         });
-        let client = OpenAiCompatClient::new(&config(format!("{}/missing", server.base_url())))
-            .unwrap();
+        let client =
+            OpenAiCompatClient::new(&config(format!("{}/missing", server.base_url()))).unwrap();
         let err = client
             .chat(&[ChatMessage::user("hi")], &tool_schemas())
             .unwrap_err();
@@ -948,11 +954,8 @@ mod tests {
             when.method(POST).path("/empty404/v1/chat/completions");
             then.status(404);
         });
-        let client = OpenAiCompatClient::new(&config(format!(
-            "{}/empty404",
-            server.base_url()
-        )))
-        .unwrap();
+        let client =
+            OpenAiCompatClient::new(&config(format!("{}/empty404", server.base_url()))).unwrap();
         let err = client
             .chat(&[ChatMessage::user("hi")], &tool_schemas())
             .unwrap_err();
@@ -968,11 +971,8 @@ mod tests {
             when.method(POST).path("/bare401/v1/chat/completions");
             then.status(401).body("{\"message\":\"bad key\"}");
         });
-        let client = OpenAiCompatClient::new(&config(format!(
-            "{}/bare401",
-            server.base_url()
-        )))
-        .unwrap();
+        let client =
+            OpenAiCompatClient::new(&config(format!("{}/bare401", server.base_url()))).unwrap();
         let err = client
             .chat(&[ChatMessage::user("hi")], &tool_schemas())
             .unwrap_err();
@@ -985,11 +985,8 @@ mod tests {
             when.method(POST).path("/bare404/v1/chat/completions");
             then.status(404).body("{\"message\":\"no route\"}");
         });
-        let client = OpenAiCompatClient::new(&config(format!(
-            "{}/bare404",
-            server.base_url()
-        )))
-        .unwrap();
+        let client =
+            OpenAiCompatClient::new(&config(format!("{}/bare404", server.base_url()))).unwrap();
         let err = client
             .chat(&[ChatMessage::user("hi")], &tool_schemas())
             .unwrap_err();
@@ -1024,8 +1021,8 @@ mod tests {
                 .header("content-type", "application/json")
                 .body("<html>not json</html>");
         });
-        let client = OpenAiCompatClient::new(&config(format!("{}/bad", server.base_url())))
-            .unwrap();
+        let client =
+            OpenAiCompatClient::new(&config(format!("{}/bad", server.base_url()))).unwrap();
         let err = client
             .chat(&[ChatMessage::user("hi")], &tool_schemas())
             .unwrap_err();

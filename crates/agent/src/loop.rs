@@ -11,7 +11,7 @@ use std::time::Instant;
 use duckanything_core::security::is_readonly_sql;
 
 use crate::llm::{ChatMessage, LlmClient};
-use crate::prompt::{PromptView, build_system_prompt, today_string};
+use crate::prompt::{PromptView, build_summary_prompt, build_system_prompt, today_string};
 use crate::tools::{
     TOOL_DESCRIBE_VIEW, TOOL_LIST_VIEWS, TOOL_SUBMIT_SQL, ToolArgs, parse_tool_arguments,
     tool_schemas,
@@ -49,6 +49,37 @@ fn summarize_error(error: &str) -> String {
         truncated
     } else {
         single_line
+    }
+}
+
+/// Asks the model for a short Chinese summary of a completed query result.
+///
+/// Any failure (network error, empty reply) yields `None`: summarizing is
+/// best-effort and must never fail the query run.
+fn summarize_results<L: LlmClient>(
+    client: &L,
+    question: &str,
+    sql: &str,
+    result_text: &str,
+) -> Option<String> {
+    const MAX_RESULT_CHARS: usize = 4000;
+    let truncated = if result_text.chars().count() > MAX_RESULT_CHARS {
+        let mut text: String = result_text.chars().take(MAX_RESULT_CHARS).collect();
+        text.push('…');
+        text
+    } else {
+        result_text.to_string()
+    };
+    let messages = vec![
+        ChatMessage::system("你是数据分析助手，请用简短的中文总结查询结果。"),
+        ChatMessage::user(build_summary_prompt(question, sql, &truncated)),
+    ];
+    match client.chat(&messages, &serde_json::Value::Array(vec![])) {
+        Ok(response) => response
+            .content
+            .map(|text| text.trim().to_string())
+            .filter(|text| !text.is_empty()),
+        Err(_) => None,
     }
 }
 
@@ -180,16 +211,16 @@ where
                     };
 
                     match execution {
-                        Ok(_) => {
+                        Ok(result_text) => {
                             let elapsed = started.elapsed();
                             on_event(AgentEvent::Done { elapsed });
-                            return AgentOutcome::Sql { sql };
+                            on_event(AgentEvent::Summarizing);
+                            let summary = summarize_results(client, question, &sql, &result_text);
+                            return AgentOutcome::Sql { sql, summary };
                         }
                         Err(err) => {
-                            tool_results.push(ChatMessage::tool(
-                                &call.id,
-                                format!("SQL 执行失败: {err}"),
-                            ));
+                            tool_results
+                                .push(ChatMessage::tool(&call.id, format!("SQL 执行失败: {err}")));
                             repair_failure = Some((sql, err));
                         }
                     }
@@ -241,6 +272,7 @@ mod tests {
     struct FakeClient {
         responses: RefCell<VecDeque<Result<AssistantMessage, AgentError>>>,
         requests: RefCell<Vec<Vec<ChatMessage>>>,
+        request_tools: RefCell<Vec<Value>>,
     }
 
     impl FakeClient {
@@ -248,6 +280,7 @@ mod tests {
             Self {
                 responses: RefCell::new(responses.into_iter().map(Ok).collect()),
                 requests: RefCell::new(Vec::new()),
+                request_tools: RefCell::new(Vec::new()),
             }
         }
 
@@ -258,11 +291,32 @@ mod tests {
         fn last_request(&self) -> Vec<ChatMessage> {
             self.requests.borrow().last().cloned().unwrap_or_default()
         }
+
+        fn request_at(&self, index: usize) -> Vec<ChatMessage> {
+            self.requests
+                .borrow()
+                .get(index)
+                .cloned()
+                .unwrap_or_default()
+        }
+
+        fn last_tools(&self) -> Value {
+            self.request_tools
+                .borrow()
+                .last()
+                .cloned()
+                .unwrap_or(Value::Null)
+        }
     }
 
     impl LlmClient for FakeClient {
-        fn chat(&self, messages: &[ChatMessage], _tools: &Value) -> Result<AssistantMessage, AgentError> {
+        fn chat(
+            &self,
+            messages: &[ChatMessage],
+            tools: &Value,
+        ) -> Result<AssistantMessage, AgentError> {
             self.requests.borrow_mut().push(messages.to_vec());
+            self.request_tools.borrow_mut().push(tools.clone());
             self.responses
                 .borrow_mut()
                 .pop_front()
@@ -340,9 +394,14 @@ mod tests {
         runtime: &mut FakeRuntime,
         events: &mut Vec<AgentEvent>,
     ) -> AgentOutcome {
-        run_agent(client, runtime, &config(), &[], "销售额最高的城市？", |event| {
-            events.push(event)
-        })
+        run_agent(
+            client,
+            runtime,
+            &config(),
+            &[],
+            "销售额最高的城市？",
+            |event| events.push(event),
+        )
     }
 
     #[test]
@@ -360,24 +419,36 @@ mod tests {
         assert_eq!(
             outcome,
             AgentOutcome::Sql {
-                sql: sql.to_string()
+                sql: sql.to_string(),
+                summary: None,
             }
         );
         assert_eq!(&*runtime.described.borrow(), &["sales".to_string()]);
         assert_eq!(&*runtime.submitted.borrow(), &[sql.to_string()]);
-        assert_eq!(client.call_count(), 2);
+        // Two ReAct rounds plus the post-query summary attempt (exhausted).
+        assert_eq!(client.call_count(), 3);
 
         // The second request carries the describe_view result as a tool message.
-        let request = client.last_request();
+        let request = client.request_at(1);
         assert_eq!(request[0].role, "system");
         assert_eq!(request[1].role, "user");
-        assert!(request.iter().any(|m| m.role == "assistant" && m.tool_calls.is_some()));
+        assert!(
+            request
+                .iter()
+                .any(|m| m.role == "assistant" && m.tool_calls.is_some())
+        );
         let tool_msg = request.last().expect("tool result message");
         assert_eq!(tool_msg.role, "tool");
         assert_eq!(tool_msg.tool_call_id.as_deref(), Some("call_1"));
-        assert!(tool_msg.content.as_deref().unwrap().contains("city VARCHAR"));
+        assert!(
+            tool_msg
+                .content
+                .as_deref()
+                .unwrap()
+                .contains("city VARCHAR")
+        );
 
-        // Event stream: Thinking -> ToolCall -> Thinking -> ToolCall -> SqlSubmitted -> Done.
+        // Event stream: Thinking -> ToolCall -> Thinking -> ToolCall -> SqlSubmitted -> Done -> Summarizing.
         assert!(matches!(events[0], AgentEvent::Thinking));
         assert!(events.iter().any(|e| matches!(
             e,
@@ -387,7 +458,8 @@ mod tests {
             e,
             AgentEvent::SqlSubmitted { sql: submitted } if submitted == sql
         )));
-        assert!(matches!(events.last(), Some(AgentEvent::Done { .. })));
+        assert!(events.iter().any(|e| matches!(e, AgentEvent::Done { .. })));
+        assert!(matches!(events.last(), Some(AgentEvent::Summarizing)));
         assert_eq!(
             events
                 .iter()
@@ -416,17 +488,19 @@ mod tests {
         assert_eq!(
             outcome,
             AgentOutcome::Sql {
-                sql: good_sql.to_string()
+                sql: good_sql.to_string(),
+                summary: None,
             }
         );
         assert_eq!(
             &*runtime.submitted.borrow(),
             &[bad_sql.to_string(), good_sql.to_string()]
         );
-        assert_eq!(client.call_count(), 2);
+        assert_eq!(client.call_count(), 3);
 
-        // The repair request feeds the DuckDB error back as a tool message.
-        let request = client.last_request();
+        // The repair request (second request) feeds the DuckDB error back as
+        // a tool message; the third request is the best-effort summary.
+        let request = client.request_at(1);
         let tool_msg = request.last().expect("tool error message");
         assert_eq!(tool_msg.role, "tool");
         assert!(
@@ -464,7 +538,8 @@ mod tests {
         assert_eq!(
             outcome,
             AgentOutcome::Sql {
-                sql: sql3.to_string()
+                sql: sql3.to_string(),
+                summary: None,
             }
         );
         let repairs: Vec<(u32, String)> = events
@@ -476,13 +551,11 @@ mod tests {
             .collect();
         assert_eq!(repairs.len(), 2);
         assert_eq!(repairs[0].0, 1);
-        assert_eq!(
-            repairs[0].1,
-            "Binder Error: column \"moth\" does not exist"
-        );
+        assert_eq!(repairs[0].1, "Binder Error: column \"moth\" does not exist");
         assert_eq!(repairs[1].0, 2);
         assert!(repairs[1].1.contains("column \"day\" does not exist"));
-        assert!(matches!(events.last(), Some(AgentEvent::Done { .. })));
+        assert!(events.iter().any(|e| matches!(e, AgentEvent::Done { .. })));
+        assert!(matches!(events.last(), Some(AgentEvent::Summarizing)));
     }
 
     #[test]
@@ -593,14 +666,17 @@ mod tests {
         assert_eq!(
             outcome,
             AgentOutcome::Sql {
-                sql: good_sql.to_string()
+                sql: good_sql.to_string(),
+                summary: None,
             }
         );
         // The write statement was never passed to the runtime.
         assert_eq!(&*runtime.submitted.borrow(), &[good_sql.to_string()]);
-        assert_eq!(client.call_count(), 2);
+        assert_eq!(client.call_count(), 3);
 
-        let request = client.last_request();
+        // The second request carries the read-only rejection as a tool
+        // message; the third is the best-effort summary call.
+        let request = client.request_at(1);
         let tool_msg = request.last().expect("tool error message");
         assert_eq!(tool_msg.role, "tool");
         let content = tool_msg.content.as_deref().unwrap();
@@ -615,11 +691,10 @@ mod tests {
     #[test]
     fn submit_sql_terminates() {
         let sql = "SELECT count(*) FROM sales";
-        let client = FakeClient::new(vec![
-            tool_response("submit_sql", &format!(r#"{{"sql":"{sql}"}}"#)),
-            // A following response is available but must never be requested.
-            text_response("should never be requested"),
-        ]);
+        let client = FakeClient::new(vec![tool_response(
+            "submit_sql",
+            &format!(r#"{{"sql":"{sql}"}}"#),
+        )]);
         let mut runtime = FakeRuntime::default();
         let mut events = Vec::new();
 
@@ -628,12 +703,20 @@ mod tests {
         assert_eq!(
             outcome,
             AgentOutcome::Sql {
-                sql: sql.to_string()
+                sql: sql.to_string(),
+                summary: None,
             }
         );
-        assert_eq!(client.call_count(), 1, "submit_sql must stop the loop");
+        // One ReAct round plus the best-effort summary call: submit_sql stops
+        // the loop without asking for another tool-selection turn.
+        assert_eq!(client.call_count(), 2, "submit_sql must stop the loop");
         assert_eq!(runtime.submitted.borrow().len(), 1);
-        assert!(matches!(events.last(), Some(AgentEvent::Done { .. })));
+        let summary_request = client.last_request();
+        assert_eq!(summary_request.len(), 2);
+        assert_eq!(summary_request[0].role, "system");
+        assert_eq!(summary_request[1].role, "user");
+        assert!(events.iter().any(|e| matches!(e, AgentEvent::Done { .. })));
+        assert!(matches!(events.last(), Some(AgentEvent::Summarizing)));
     }
 
     #[test]
@@ -641,6 +724,7 @@ mod tests {
         let client = FakeClient {
             responses: RefCell::new(VecDeque::from([Err(AgentError::Unauthorized)])),
             requests: RefCell::new(Vec::new()),
+            request_tools: RefCell::new(Vec::new()),
         };
         let mut runtime = FakeRuntime::default();
         let mut events = Vec::new();
@@ -669,19 +753,90 @@ mod tests {
         assert_eq!(
             outcome,
             AgentOutcome::Sql {
-                sql: "SELECT 1".to_string()
+                sql: "SELECT 1".to_string(),
+                summary: None,
             }
         );
         assert_eq!(*runtime.list_calls.borrow(), 1);
-        assert_eq!(client.call_count(), 3);
+        // Three ReAct rounds plus the best-effort summary call.
+        assert_eq!(client.call_count(), 4);
 
         // Parse errors were fed back as tool messages, not treated as fatal.
-        let request = client.last_request();
+        let request = client.request_at(2);
         assert!(request.iter().any(|m| {
             m.role == "tool"
                 && m.content
                     .as_deref()
                     .is_some_and(|content| content.contains("不是合法 JSON"))
         }));
+    }
+
+    #[test]
+    fn submit_success_returns_result_summary() {
+        let sql = "SELECT city, sum(amount) AS total FROM sales GROUP BY city";
+        let client = FakeClient::new(vec![
+            tool_response("submit_sql", &format!(r#"{{"sql":"{sql}"}}"#)),
+            text_response("该表共 3 行，上海最高"),
+        ]);
+        let mut runtime = FakeRuntime::with_submit_results(vec![Ok(
+            "city,amount\n上海,10\n北京,5\n广州,3".to_string(),
+        )]);
+        let mut events = Vec::new();
+
+        let outcome = run(&client, &mut runtime, &mut events);
+
+        match outcome {
+            AgentOutcome::Sql {
+                sql: got_sql,
+                summary,
+            } => {
+                assert_eq!(got_sql, sql);
+                assert_eq!(summary.as_deref(), Some("该表共 3 行，上海最高"));
+            }
+            other => panic!("expected Sql, got {other:?}"),
+        }
+        assert_eq!(client.call_count(), 2);
+        let request = client.last_request();
+        assert_eq!(request[0].role, "system");
+        assert_eq!(request[1].role, "user");
+        let prompt = request[1].content.as_deref().unwrap();
+        assert!(prompt.contains(sql), "{prompt}");
+        assert!(prompt.contains("city,amount\n上海,10"), "{prompt}");
+        assert_eq!(client.last_tools(), Value::Array(vec![]));
+        assert!(events.iter().any(|e| matches!(e, AgentEvent::Done { .. })));
+        assert!(events.iter().any(|e| matches!(e, AgentEvent::Summarizing)));
+    }
+
+    #[test]
+    fn summary_failure_does_not_fail_run() {
+        let sql = "SELECT count(*) FROM sales";
+        let client = FakeClient::new(vec![tool_response(
+            "submit_sql",
+            &format!(r#"{{"sql":"{sql}"}}"#),
+        )]);
+        let mut runtime =
+            FakeRuntime::with_submit_results(vec![Ok("count\n42\n（共 1 行）".to_string())]);
+        let mut events = Vec::new();
+
+        let outcome = run(&client, &mut runtime, &mut events);
+
+        match outcome {
+            AgentOutcome::Sql {
+                sql: got_sql,
+                summary,
+            } => {
+                assert_eq!(got_sql, sql);
+                assert_eq!(summary, None);
+            }
+            other => panic!("expected Sql, got {other:?}"),
+        }
+        assert_eq!(client.call_count(), 2);
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, AgentEvent::Failed { .. })),
+            "{events:?}"
+        );
+        assert!(matches!(events.last(), Some(AgentEvent::Summarizing)));
     }
 }

@@ -46,7 +46,7 @@ use crate::query::{
 use crate::sources::{
     RestoreOutcome, SourceError, add_mount, apply_s3_change, build_engine, edit_mount,
     find_by_path, remove_mount, remove_s3_connection, restore_mounts, template_sql,
-    validate_path_field,
+    template_sql_for_views, validate_path_field,
 };
 
 const BG_MAIN: u32 = 0x1e1f22;
@@ -1521,6 +1521,7 @@ impl AppState {
             let group = format!("source-row-{idx}");
 
             let click_view = view_name.clone();
+            let click_views = outcome.mounted.as_ref().map(|info| info.views.clone());
             let click_ok = !failed;
             let edit_path = path.clone();
             let edit_alias = outcome.record.alias.clone();
@@ -1540,7 +1541,10 @@ impl AppState {
                 .cursor_pointer()
                 .hover(|style| style.bg(rgb(BG_ROW_HOVER)))
                 .on_click(cx.listener(move |this, _, window, cx| {
-                    let sql = template_sql(&click_view);
+                    let sql = match click_views.as_ref() {
+                        Some(views) => template_sql_for_views(views, &click_view),
+                        None => template_sql(&click_view),
+                    };
                     this.set_sql(&sql, window, cx);
                     // Picking a local file source is unrelated to the S3
                     // browser: hide the panel so it does not linger.

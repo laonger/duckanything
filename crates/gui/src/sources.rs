@@ -63,6 +63,23 @@ pub fn template_sql(view: &str) -> String {
     format!("SELECT * FROM {view} LIMIT 100")
 }
 
+/// The SQL template inserted when a mounted file is selected. Multi-view
+/// mounts (SQLite/DuckDB databases) expose several queryable views while
+/// `view_name` is only the file stem — querying the stem fails with a
+/// catalog error, so the template must target an actual view and mention
+/// the rest as a comment.
+pub fn template_sql_for_views(views: &[String], view_name: &str) -> String {
+    match views {
+        [] => template_sql(view_name),
+        [only] => template_sql(only),
+        [first, rest @ ..] => {
+            let mut sql = format!("-- 其他视图: {}\n", rest.join(", "));
+            sql.push_str(&template_sql(first));
+            sql
+        }
+    }
+}
+
 /// Errors surfaced by the source flows (mount failures, config I/O, form
 /// validation). Displayed as notifications by the UI layer.
 #[derive(Debug)]
@@ -418,6 +435,36 @@ mod tests {
             1
         );
         assert_eq!(template_sql("sales"), "SELECT * FROM sales LIMIT 100");
+    }
+
+    #[test]
+    fn template_sql_for_views_targets_real_views() {
+        // Single-view mounts (CSV/JSON/Parquet): same as template_sql.
+        assert_eq!(
+            template_sql_for_views(&["sales".to_string()], "sales"),
+            "SELECT * FROM sales LIMIT 100"
+        );
+        // Database mounts: the stem is not queryable — target the actual view.
+        assert_eq!(
+            template_sql_for_views(
+                &["gaokao3500_sorted_gaokao3500_sorted_2_gaokao3500_sorted".to_string()],
+                "gaokao3500_sorted"
+            ),
+            "SELECT * FROM gaokao3500_sorted_gaokao3500_sorted_2_gaokao3500_sorted LIMIT 100"
+        );
+        // Multi-table databases: query the first view, list the rest.
+        assert_eq!(
+            template_sql_for_views(
+                &["shop_items".to_string(), "shop_orders".to_string()],
+                "shop"
+            ),
+            "-- 其他视图: shop_orders\nSELECT * FROM shop_items LIMIT 100"
+        );
+        // No views (failed mount): fall back to the stem.
+        assert_eq!(
+            template_sql_for_views(&[], "sales"),
+            "SELECT * FROM sales LIMIT 100"
+        );
     }
 
     /// Test 2: add → edit (old unmounted, new mounted, record replaced) →

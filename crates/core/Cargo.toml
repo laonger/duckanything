@@ -6,7 +6,7 @@ license.workspace = true
 description = "DuckDB-backed read-only query engine for CSV/JSON/Parquet/SQLite and remote files"
 
 [dependencies]
-duckdb = { version = "1.1", features = ["bundled", "json", "parquet"] }
+duckdb = { version = "1.20001.0", features = ["bundled", "json", "parquet"] }
 rusqlite = { version = "0.43.0", features = ["bundled"] }
 serde_json = "1"
 tracing = "0.1"

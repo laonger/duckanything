@@ -5,7 +5,7 @@
 //! Every successful mutation writes `data_sources.toml` immediately (§4.5),
 //! and S3 connection changes rebuild the engine and replay all mounts.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use duckanything_core::engine::{Engine, MountInfo, MountedFile};
 use duckanything_core::s3::S3Config;
@@ -378,6 +378,7 @@ mod tests {
     use super::*;
     use crate::ds::{MountRecord, config_path};
     use std::fs;
+    use std::path::PathBuf;
 
     /// Creates a temp config base + a small CSV fixture, and an Engine.
     fn fixture() -> (tempfile::TempDir, PathBuf, PathBuf, Engine) {

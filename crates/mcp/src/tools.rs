@@ -847,7 +847,7 @@ mod tests {
 
     #[tokio::test]
     async fn list_files_remote_parses_optional_limit() {
-        let engine = Arc::new(Engine::new(&Config::default()).unwrap());
+        let _engine = Arc::new(Engine::new(&Config::default()).unwrap());
         let tool: DuckTools = DuckTools::try_from(call_params(
             "list_files",
             serde_json::json!({ "path": "s3://bucket/data/", "limit": 5 }),

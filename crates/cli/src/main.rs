@@ -128,17 +128,26 @@ fn cmd_describe(file: &str) -> i32 {
         Ok(m) => m,
         Err(e) => return fail(&e),
     };
-    match engine.describe_view(&mount.view_name) {
-        Ok(desc) => {
-            println!("view: {}", desc.view_name);
-            for col in &desc.columns {
-                let samples: Vec<String> = col.samples.iter().map(format::cell_to_string).collect();
-                println!("{}\t{}\t{}", col.name, col.type_name, samples.join(","));
+    // Database files (SQLite/DuckDB) expose one view per table; the stem
+    // itself (`mount.view_name`) is not queryable, so describe every view.
+    let mut exit = 0;
+    for view in &mount.views {
+        match engine.describe_view(view) {
+            Ok(desc) => {
+                println!("view: {}", desc.view_name);
+                for col in &desc.columns {
+                    let samples: Vec<String> =
+                        col.samples.iter().map(format::cell_to_string).collect();
+                    println!("{}\t{}\t{}", col.name, col.type_name, samples.join(","));
+                }
             }
-            0
+            Err(e) => {
+                fail(&e);
+                exit = 1;
+            }
         }
-        Err(e) => fail(&e),
     }
+    exit
 }
 
 /// Resolves the export format: an explicit `--format` wins, otherwise it is

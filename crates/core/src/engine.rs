@@ -1178,9 +1178,7 @@ impl Engine {
         // The allow-dir sandbox disables httpfs, so remote mounts cannot be
         // replayed; fail with the actionable message instead of DuckDB's
         // opaque extension-load error.
-        if self.allow_dir.is_some()
-            && guard.mounted.iter().any(|m| is_remote_path(&m.file_path))
-        {
+        if self.allow_dir.is_some() && guard.mounted.iter().any(|m| is_remote_path(&m.file_path)) {
             return self.ensure_remote_allowed();
         }
         let new_conn = match Connection::open_in_memory() {
@@ -4132,13 +4130,15 @@ mod database_format_tests {
         let sql = format!("SELECT * FROM read_csv_auto('{}')", secret_csv.display());
         let err = engine.run_query(&sql).unwrap_err();
         assert!(
-            err.to_string().contains("file system operations are disabled"),
+            err.to_string()
+                .contains("file system operations are disabled"),
             "unexpected error: {err}"
         );
         let sql = format!("SELECT count(*) FROM glob('{}')", secret_csv.display());
         let err = engine.run_query(&sql).unwrap_err();
         assert!(
-            err.to_string().contains("file system operations are disabled"),
+            err.to_string()
+                .contains("file system operations are disabled"),
             "unexpected error: {err}"
         );
     }
@@ -4216,7 +4216,8 @@ mod database_format_tests {
         let sql = format!("SELECT * FROM read_csv_auto('{}')", secret_csv.display());
         let err = engine.run_query(&sql).unwrap_err();
         assert!(
-            err.to_string().contains("file system operations are disabled"),
+            err.to_string()
+                .contains("file system operations are disabled"),
             "unexpected error: {err}"
         );
     }

@@ -13,7 +13,7 @@
 **不使用 DuckDB 的 sqlite 扩展（sqlite_scanner），改用 `rusqlite`（bundled）。**
 
 理由：
-- duckdb-rs 1.1 没有 `sqlite_scanner` feature，bundled 构建里没有该扩展；
+- duckdb-rs（截至 2.0.1 / DuckDB 2.0.1，crate 版本 1.20001）仍没有 `sqlite_scanner` feature，bundled 构建里没有该扩展；
 - 运行时 `LOAD sqlite_scanner` 需要从 extensions.duckdb.org 在线下载，对离线 CLI/本地 MCP 工具不可接受；
 - `rusqlite` + `bundled` feature 把 SQLite C 库静态编进二进制，离线可用，无运行时依赖。
 

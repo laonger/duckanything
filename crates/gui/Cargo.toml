@@ -32,6 +32,7 @@ description = "Query local CSV/JSON/Parquet/SQLite files via DuckDB"
 authors = ["laonger"]
 
 [dependencies]
+duckanything-agent = { path = "../agent" }
 duckanything-core = { path = "../core" }
 duckanything-mcp = { path = "../mcp" }
 gpui-kit = "1.0.0"

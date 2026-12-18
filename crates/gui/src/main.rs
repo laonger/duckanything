@@ -13,8 +13,9 @@ use std::time::Instant;
 
 use duckanything_core::engine::Engine;
 use duckanything_core::engine::FileFormat;
+use duckanything_core::export::{ExportFormat, ExportOptions};
 use duckanything_core::format::{QueryResult, cell_to_string};
-use duckanything_core::security::Config;
+use duckanything_core::security::{Config, ENV_EXPORT_DIR, default_export_dir};
 use duckanything_mcp::server::EngineSlot;
 use gpui_kit::base::{ElementExt as _, SelectableText};
 use gpui_kit::component::Disableable as _;
@@ -65,6 +66,7 @@ const BG_ROW_HOVER: u32 = 0x2f3237;
 const TEXT: u32 = 0xe6e6e6;
 const TEXT_MUTED: u32 = 0x9aa0a6;
 const TEXT_ERROR: u32 = 0xff6b6b;
+const TEXT_SUCCESS: u32 = 0x4ec97a;
 const TEXT_DISABLED: u32 = 0x7a7f88;
 
 /// Payload of an active main-panel divider drag. `last_y` is shared with the
@@ -108,6 +110,17 @@ struct AddDialog {
     secret_key: Entity<InputState>,
     region: Entity<InputState>,
     url_style: Entity<InputState>,
+}
+
+/// Form state of the "导出查询结果" dialog.
+struct ExportDialog {
+    open: bool,
+    format: ExportFormat,
+    filename: Entity<InputState>,
+    overwrite: bool,
+    busy: bool,
+    error: Option<String>,
+    success: Option<String>,
 }
 
 /// Backing delegate for the result `DataTable`: dynamic columns and
@@ -254,6 +267,11 @@ struct AppState {
     mcp_copied: Option<String>,
     /// GUI-managed `serve --http` child process; status is memory-only.
     mcp: McpService,
+    /// "导出查询结果" dialog state.
+    export_dialog: ExportDialog,
+    /// Directory exports are written to (`DUCKANYTHING_EXPORT_DIR` or the
+    /// auto-created default under the system temp dir).
+    export_dir: PathBuf,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -378,6 +396,41 @@ fn field_label(text: &'static str) -> impl IntoElement {
 /// Whether a path typed or picked belongs to the S3 tab.
 fn is_s3_path(value: &str) -> bool {
     value.trim_start().to_ascii_lowercase().starts_with("s3://")
+}
+
+/// Filename extension for `format` used when a typed name has none (or a
+/// different one).
+fn export_extension(format: ExportFormat) -> &'static str {
+    match format {
+        ExportFormat::Csv => "csv",
+        ExportFormat::Json => "json",
+        ExportFormat::Parquet => "parquet",
+        ExportFormat::Duckdb => "duckdb",
+        ExportFormat::Markdown => "md",
+    }
+}
+
+/// Resolves the export file name typed in the dialog: trims, rejects empty
+/// names and path separators, and appends the format's canonical extension
+/// when the name has no extension or a mismatched one.
+fn export_target_name(filename: &str, format: ExportFormat) -> Result<String, String> {
+    let trimmed = filename.trim();
+    if trimmed.is_empty() {
+        return Err("请输入文件名".to_string());
+    }
+    if trimmed.contains('/') || trimmed.contains('\\') || trimmed.contains("..") {
+        return Err("文件名不能包含路径分隔符".to_string());
+    }
+    let ext = export_extension(format);
+    let matches_format = Path::new(trimmed)
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|existing| existing.eq_ignore_ascii_case(ext));
+    if matches_format {
+        Ok(trimmed.to_string())
+    } else {
+        Ok(format!("{trimmed}.{ext}"))
+    }
 }
 
 /// Result of applying the native file picker selection to the dialog form.
@@ -558,6 +611,14 @@ impl AppState {
         let engine_slot = EngineSlot::new(Arc::clone(&engine));
         let initial_heights = initial_heights();
 
+        let export_filename = cx.new(|cx| InputState::new(window, cx));
+        export_filename.update(cx, |state, cx| state.set_placeholder("result", window, cx));
+        let export_dir = std::env::var(ENV_EXPORT_DIR)
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| {
+                default_export_dir().unwrap_or_else(|_| std::env::temp_dir().join("duckanything"))
+            });
+
         Self {
             engine,
             engine_slot,
@@ -612,6 +673,16 @@ impl AppState {
             mcp_port_input,
             mcp_copied: None,
             mcp: McpService::default(),
+            export_dialog: ExportDialog {
+                open: false,
+                format: ExportFormat::Csv,
+                filename: export_filename,
+                overwrite: false,
+                busy: false,
+                error: None,
+                success: None,
+            },
+            export_dir,
             _subscriptions: vec![
                 subscription,
                 run_subscription,
@@ -2026,13 +2097,28 @@ impl AppState {
                     .child("SQL 命令"),
             )
             .child(
-                Button::new("run-query")
-                    .label(run_label)
-                    .primary()
-                    .compact()
-                    .xsmall()
-                    .disabled(self.running)
-                    .on_click(cx.listener(|this, _, _, cx| this.run_current_query(cx))),
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        Button::new("open-export-dialog")
+                            .label("⬇ 导出")
+                            .compact()
+                            .xsmall()
+                            .disabled(self.running)
+                            .on_click(cx.listener(|this, _, _, cx| this.open_export_dialog(cx))),
+                    )
+                    .child(
+                        Button::new("run-query")
+                            .label(run_label)
+                            .primary()
+                            .compact()
+                            .xsmall()
+                            .disabled(self.running)
+                            .on_click(cx.listener(|this, _, _, cx| this.run_current_query(cx))),
+                    ),
             );
 
         let editor = div()
@@ -2626,6 +2712,91 @@ impl AppState {
             .into_any_element()
     }
 
+    fn open_export_dialog(&mut self, cx: &mut Context<Self>) {
+        self.export_dialog.open = true;
+        self.export_dialog.error = None;
+        self.export_dialog.success = None;
+        cx.notify();
+    }
+
+    fn close_export_dialog(&mut self, cx: &mut Context<Self>) {
+        self.export_dialog.open = false;
+        cx.notify();
+    }
+
+    /// Re-runs the editor SQL and writes the result to `export_dir/<name>` on
+    /// a background thread (the engine export API is synchronous).
+    fn submit_export(&mut self, cx: &mut Context<Self>) {
+        if self.export_dialog.success.is_some() {
+            self.export_dialog.open = false;
+            cx.notify();
+            return;
+        }
+        if self.export_dialog.busy {
+            return;
+        }
+        let sql = self.sql_input.read(cx).value().trim().to_string();
+        if sql.is_empty() {
+            self.export_dialog.error = Some("请先在 SQL 编辑器输入查询语句".to_string());
+            cx.notify();
+            return;
+        }
+        let format = self.export_dialog.format;
+        let filename = self.export_dialog.filename.read(cx).value().to_string();
+        let name = match export_target_name(&filename, format) {
+            Ok(name) => name,
+            Err(msg) => {
+                self.export_dialog.error = Some(msg);
+                cx.notify();
+                return;
+            }
+        };
+        let target = self.export_dir.join(&name);
+        let overwrite = self.export_dialog.overwrite;
+
+        self.export_dialog.busy = true;
+        self.export_dialog.error = None;
+        self.export_dialog.success = None;
+        cx.notify();
+
+        let engine = Arc::clone(&self.engine);
+        let task = cx.background_spawn(async move {
+            engine.export_query(
+                &sql,
+                &target,
+                format,
+                ExportOptions {
+                    overwrite,
+                    table_name: None,
+                    max_rows: None,
+                    timeout_secs: None,
+                },
+            )
+        });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |this, cx| {
+                this.export_dialog.busy = false;
+                match result {
+                    Ok(result) => {
+                        this.export_dialog.error = None;
+                        this.export_dialog.success = Some(format!(
+                            "已导出 {} 行 → {}",
+                            result.rows_exported,
+                            result.path.display()
+                        ));
+                    }
+                    Err(e) => {
+                        this.export_dialog.success = None;
+                        this.export_dialog.error = Some(e.to_string());
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     /// "MCP 服务" dialog (W4d): HTTP controls + endpoints + stdio registration
     /// snippet + log level. Endpoint rows and the snippet button copy via
     /// gpui's clipboard API; the log-level button cycles through `LOG_LEVELS`.
@@ -2869,6 +3040,163 @@ impl AppState {
             .into_any_element()
     }
 
+    /// "导出查询结果" dialog: format picker, filename, overwrite toggle,
+    /// inline error/success and submit/cancel actions.
+    fn render_export_dialog(&self, cx: &Context<Self>) -> AnyElement {
+        let formats = [
+            (ExportFormat::Csv, "CSV"),
+            (ExportFormat::Json, "JSON"),
+            (ExportFormat::Parquet, "Parquet"),
+            (ExportFormat::Duckdb, "DuckDB"),
+            (ExportFormat::Markdown, "Markdown"),
+        ];
+        let format_buttons = formats.into_iter().map(|(format, label)| {
+            let button = Button::new(format!("export-format-{}", format.as_str()))
+                .label(label)
+                .compact()
+                .xsmall()
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.export_dialog.format = format;
+                    cx.notify();
+                }));
+            if self.export_dialog.format == format {
+                button.primary()
+            } else {
+                button
+            }
+        });
+
+        let error_row = match &self.export_dialog.error {
+            Some(error) => div()
+                .text_sm()
+                .text_color(rgb(TEXT_ERROR))
+                .child(error.clone()),
+            None => div(),
+        };
+        let success_row = match &self.export_dialog.success {
+            Some(success) => div()
+                .text_sm()
+                .text_color(rgb(TEXT_SUCCESS))
+                .child(success.clone()),
+            None => div(),
+        };
+
+        let busy = self.export_dialog.busy;
+        let submit_label = if busy {
+            "导出中…"
+        } else if self.export_dialog.success.is_some() {
+            "完成"
+        } else {
+            "导出"
+        };
+
+        let panel = div()
+            .id("export-dialog")
+            .occlude()
+            .w(px(520.0))
+            .max_h(px(640.0))
+            .on_click(cx.listener(|_, _, _, cx| cx.stop_propagation()))
+            .overflow_y_scrollbar()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .p_4()
+            .rounded(px(8.0))
+            .bg(rgb(BG_DIALOG))
+            .text_color(rgb(TEXT))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .child(div().text_lg().child("导出查询结果"))
+                    .child(
+                        Button::new("export-dialog-close")
+                            .label("✕")
+                            .ghost()
+                            .compact()
+                            .on_click(cx.listener(|this, _, _, cx| this.close_export_dialog(cx))),
+                    ),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(TEXT_MUTED))
+                    .child("将把 SQL 编辑器中的查询重新执行并写入："),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(TEXT_MUTED))
+                    .child(self.export_dir.display().to_string()),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .children(format_buttons),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(field_label("文件名"))
+                    .child(
+                        Input::new(&self.export_dialog.filename)
+                            .id("export-filename-input")
+                            .aria_label("导出文件名")
+                            .w_full(),
+                    ),
+            )
+            .child(
+                Checkbox::new("export-overwrite")
+                    .label("覆盖已存在文件")
+                    .checked(self.export_dialog.overwrite)
+                    .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                        this.export_dialog.overwrite = *checked;
+                        cx.notify();
+                    })),
+            )
+            .child(error_row)
+            .child(success_row)
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .justify_end()
+                    .gap_2()
+                    .child(
+                        Button::new("export-cancel")
+                            .label("取消")
+                            .on_click(cx.listener(|this, _, _, cx| this.close_export_dialog(cx))),
+                    )
+                    .child(
+                        Button::new("export-submit")
+                            .label(submit_label)
+                            .primary()
+                            .disabled(busy)
+                            .on_click(cx.listener(|this, _, _, cx| this.submit_export(cx))),
+                    ),
+            );
+
+        div()
+            .id("export-overlay")
+            .occlude()
+            .absolute()
+            .inset_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(rgba(0x000000aa))
+            .on_click(cx.listener(|this, _, _, cx| this.close_export_dialog(cx)))
+            .child(panel)
+            .into_any_element()
+    }
+
     fn render_dialog(&self, cx: &Context<Self>) -> AnyElement {
         let editing = self.dialog.editing_path.is_some();
         let editing_connection = self.dialog.tab == 1 && self.dialog.s3_connection_id.is_some();
@@ -3025,6 +3353,9 @@ impl Render for AppState {
         }
         if self.mcp_dialog_open {
             root = root.child(self.render_mcp_dialog(cx));
+        }
+        if self.export_dialog.open {
+            root = root.child(self.render_export_dialog(cx));
         }
         if self.agent.settings_open {
             root = root.child(self.render_agent_settings_dialog(cx));
@@ -3219,6 +3550,38 @@ mod tests {
         assert_eq!(s3.tab, 1);
         assert!(is_s3_path("  S3://bucket/key"));
         assert!(!is_s3_path("/tmp/sales.csv"));
+    }
+
+    #[test]
+    fn export_target_name_tests() {
+        assert_eq!(
+            export_target_name("", ExportFormat::Csv).unwrap_err(),
+            "请输入文件名"
+        );
+        assert_eq!(
+            export_target_name("  ", ExportFormat::Csv).unwrap_err(),
+            "请输入文件名"
+        );
+        assert_eq!(
+            export_target_name("sub/result", ExportFormat::Csv).unwrap_err(),
+            "文件名不能包含路径分隔符"
+        );
+        assert_eq!(
+            export_target_name("result", ExportFormat::Csv).unwrap(),
+            "result.csv"
+        );
+        assert_eq!(
+            export_target_name("result", ExportFormat::Markdown).unwrap(),
+            "result.md"
+        );
+        assert_eq!(
+            export_target_name("out.parquet", ExportFormat::Parquet).unwrap(),
+            "out.parquet"
+        );
+        assert_eq!(
+            export_target_name("out.txt", ExportFormat::Csv).unwrap(),
+            "out.txt.csv"
+        );
     }
 }
 

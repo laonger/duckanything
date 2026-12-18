@@ -1955,7 +1955,7 @@ impl AppState {
             .child(
                 Textarea::new(&self.sql_input)
                     .aria_label("SQL 编辑器")
-                    .h(px(120.0))
+                    .h(px(60.0))
                     .w_full(),
             );
 

@@ -79,7 +79,7 @@ pub fn error_copy(err: &AgentError) -> String {
             "认证失败 (401)：API Key 无效或已过期，请在 ⚙ Agent 设置 中检查".to_string()
         }
         AgentError::NotFound(detail) => {
-            format!("接口地址不存在 (404)：{detail}。请核对 Base URL 是否与服务商文档一致（会自动补 /v1；已带 /v1、/v4 等版本号时按原样使用）")
+            format!("接口地址不存在 (404)：{detail}。已自动尝试带 /v1 与不带版本号的地址；请核对 Base URL 是否与服务商文档一致")
         }
         AgentError::Timeout(secs) => {
             format!("请求超时（{secs}s），请检查网络或稍后重试")

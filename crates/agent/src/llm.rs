@@ -6,10 +6,13 @@
 //! tokio runtime and drives async requests with `block_on` (the GUI calls it
 //! from a background thread). OpenAI tool-calling wire types live here too.
 
+use std::sync::{Arc, Mutex};
+use std::task::Poll;
 use std::time::Duration;
 
 use async_openai::config::OpenAIConfig;
 use async_openai::error::OpenAIError;
+use async_openai::middleware::HttpRequestFactory;
 use async_openai::middleware::ReqwestService;
 use async_openai::types::chat::{
     ChatCompletionMessageToolCalls, ChatCompletionRequestAssistantMessage,
@@ -18,7 +21,8 @@ use async_openai::types::chat::{
     ChatCompletionRequestToolMessage, ChatCompletionRequestToolMessageContent,
     ChatCompletionRequestUserMessage, ChatCompletionRequestUserMessageContent,
     ChatCompletionResponseMessage, ChatCompletionToolChoiceOption, ChatCompletionTools,
-    CreateChatCompletionRequestArgs, CreateChatCompletionResponse, ToolChoiceOptions,
+    CreateChatCompletionRequest, CreateChatCompletionRequestArgs, CreateChatCompletionResponse,
+    ToolChoiceOptions,
 };
 use async_openai::Client;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -155,13 +159,70 @@ pub trait LlmClient {
     fn chat(&self, messages: &[ChatMessage], tools: &Value) -> Result<AssistantMessage, AgentError>;
 }
 
+/// Tower service wrapper that records the HTTP status of the last response.
+///
+/// async-openai loses the status code when a 4xx error body is not shaped
+/// like `{"error": {...}}` (`OpenAIError::JSONDeserialize` carries only the
+/// raw text). We need the real status to (a) decide the `/v1` fallback and
+/// (b) report actionable errors, so we capture it at the transport layer.
+/// The slot is shared between the primary and fallback clients; calls are
+/// sequential (`block_on`), so one slot suffices.
+#[derive(Clone)]
+struct StatusRecorder<S> {
+    inner: S,
+    status: Arc<Mutex<Option<u16>>>,
+}
+
+impl<S> tower::Service<HttpRequestFactory> for StatusRecorder<S>
+where
+    S: tower::Service<HttpRequestFactory, Response = reqwest::Response, Error = OpenAIError>
+        + Clone
+        + Send
+        + Sync
+        + 'static,
+    S::Future: Send + 'static,
+{
+    type Response = reqwest::Response;
+    type Error = OpenAIError;
+    type Future = std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<Self::Response, Self::Error>> + Send>,
+    >;
+
+    fn poll_ready(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+    ) -> Poll<Result<(), Self::Error>> {
+        self.inner.poll_ready(cx)
+    }
+
+    fn call(&mut self, req: HttpRequestFactory) -> Self::Future {
+        use tower::ServiceExt;
+
+        let mut inner = self.inner.clone();
+        let status = self.status.clone();
+        Box::pin(async move {
+            let response = inner.ready().await?.call(req).await?;
+            *status.lock().unwrap() = Some(response.status().as_u16());
+            Ok(response)
+        })
+    }
+}
+
 /// Blocking OpenAI-compatible `/chat/completions` client.
 pub struct OpenAiCompatClient {
     client: Client<OpenAIConfig>,
+    /// Retry endpoint without `/v1`, for gateways that serve
+    /// `/chat/completions` directly (one-api deployments, some proxies).
+    /// `Some` only when the normalized base ends in `/v1`.
+    fallback: Option<Client<OpenAIConfig>>,
+    fallback_endpoint: Option<String>,
     runtime: tokio::runtime::Runtime,
     endpoint: String,
     model: String,
     timeout: Duration,
+    /// HTTP status of the last response, shared by primary and fallback
+    /// clients (see `StatusRecorder`).
+    last_status: Arc<Mutex<Option<u16>>>,
 }
 
 /// Returns `true` when the base URL's last path segment is a version segment
@@ -206,34 +267,62 @@ impl OpenAiCompatClient {
         let openai_config = OpenAIConfig::new()
             .with_api_key(config.api_key.clone())
             .with_api_base(base.clone());
+        let last_status = Arc::new(Mutex::new(None));
         // `with_http_client` installs async-openai's default retry layer (3 retries
-        // on 429/5xx/connect errors). We bypass it to keep one request per call.
-        let client = Client::with_config(openai_config)
-            .with_http_service(ReqwestService::new(http));
+        // on 429/5xx/connect errors). We bypass it to keep one request per call,
+        // and wrap the transport so we keep the HTTP status even when the SDK
+        // drops it (4xx bodies not shaped like `{"error": {...}}`).
+        let client = Client::with_config(openai_config).with_http_service(StatusRecorder {
+            inner: ReqwestService::new(http.clone()),
+            status: last_status.clone(),
+        });
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .map_err(|e| AgentError::Network(format!("无法初始化异步运行时: {e}")))?;
+        // Gateways whose endpoint is `{base}/chat/completions` without a
+        // version segment (one-api deployments, some proxies) would 404 on
+        // the `/v1` path — remember a fallback client to retry against.
+        let (fallback, fallback_endpoint) = match base.strip_suffix("/v1") {
+            Some(fb_base) => {
+                let fb_config = OpenAIConfig::new()
+                    .with_api_key(config.api_key.clone())
+                    .with_api_base(fb_base.to_string());
+                let fb_client = Client::with_config(fb_config).with_http_service(StatusRecorder {
+                    inner: ReqwestService::new(http.clone()),
+                    status: last_status.clone(),
+                });
+                (
+                    Some(fb_client),
+                    Some(format!("{fb_base}/chat/completions")),
+                )
+            }
+            None => (None, None),
+        };
         Ok(Self {
             client,
+            fallback,
+            fallback_endpoint,
             runtime,
             endpoint: format!("{base}/chat/completions"),
             model: config.model.clone(),
             timeout,
+            last_status,
         })
     }
 
-    fn map_error(&self, err: OpenAIError) -> Result<AssistantMessage, AgentError> {
+    fn map_error(
+        &self,
+        endpoint: &str,
+        err: OpenAIError,
+    ) -> Result<AssistantMessage, AgentError> {
         match err {
             OpenAIError::Reqwest(e) => {
                 if e.is_timeout() {
                     let secs = self.timeout.as_secs_f64().ceil() as u64;
                     Err(AgentError::Timeout(secs.max(1)))
                 } else if e.is_connect() {
-                    Err(AgentError::Network(format!(
-                        "无法连接到 {}: {e}",
-                        self.endpoint
-                    )))
+                    Err(AgentError::Network(format!("无法连接到 {endpoint}: {e}")))
                 } else {
                     Err(AgentError::Network(e.to_string()))
                 }
@@ -243,21 +332,28 @@ impl OpenAiCompatClient {
                 let message = truncate(&resp.api_error.message, 300);
                 match status {
                     401 => Err(AgentError::Unauthorized),
-                    404 => Err(AgentError::NotFound(format!(
-                        "{} → {}",
-                        self.endpoint, message
-                    ))),
+                    404 => Err(AgentError::NotFound(format!("{endpoint} → {message}"))),
                     _ => Err(AgentError::Http { status, message }),
                 }
             }
             // The SDK collapses "non-2xx with an unparseable body" and
             // "2xx with an unparseable body" into this variant without the
-            // status. An empty body is almost always a 4xx (most commonly a
-            // 404 from a wrong path — 5xx bodies arrive via ApiError with
-            // their status intact), so surface it as NotFound instead of the
-            // misleading "无法解析模型响应" copy.
+            // status. `StatusRecorder` gives us the real HTTP status: a 4xx
+            // here is classified like `ApiError` (404 → NotFound so the
+            // `/v1` fallback fires), while a 2xx or unknown status falls
+            // back to lenient response parsing.
             OpenAIError::JSONDeserialize(_, raw) => {
-                if raw.trim().is_empty() {
+                let status = *self.last_status.lock().unwrap();
+                if let Some(status) = status.filter(|s| *s >= 400) {
+                    let message = truncate(&raw, 300);
+                    match status {
+                        401 => Err(AgentError::Unauthorized),
+                        404 => Err(AgentError::NotFound(format!("{endpoint} → {message}"))),
+                        _ => Err(AgentError::Http { status, message }),
+                    }
+                } else if raw.trim().is_empty() {
+                    // Empty body is almost always a 4xx (5xx bodies arrive
+                    // via ApiError with their status intact).
                     Err(AgentError::NotFound("响应体为空".to_string()))
                 } else {
                     parse_chat_response(&raw)
@@ -375,9 +471,43 @@ impl LlmClient for OpenAiCompatClient {
             .build()
             .map_err(|e| AgentError::Config(format!("无法构造请求: {e}")))?;
 
-        match self.runtime.block_on(self.client.chat().create(request)) {
+        match self
+            .send(&self.client, &self.endpoint, request.clone())
+        {
+            Ok(response) => Ok(response),
+            // The `/v1` path 404'd: gateways that serve `/chat/completions`
+            // without a version segment get one retry against the bare base.
+            Err(e @ AgentError::NotFound(_)) if self.fallback.is_some() => {
+                let fb_client = self.fallback.as_ref().unwrap();
+                let fb_endpoint = self.fallback_endpoint.as_deref().unwrap();
+                match self.send(fb_client, fb_endpoint, request) {
+                    Ok(response) => Ok(response),
+                    // Both endpoints missing: surface the primary (standard
+                    // `/v1`) error. A non-404 fallback error (e.g. 401) is
+                    // more actionable — the bare endpoint exists but auth
+                    // failed — so surface that instead.
+                    Err(fb_err) => Err(match fb_err {
+                        AgentError::NotFound(_) => e,
+                        _ => fb_err,
+                    }),
+                }
+            }
+            Err(e) => Err(e),
+        }
+    }
+}
+
+impl OpenAiCompatClient {
+    fn send(
+        &self,
+        client: &Client<OpenAIConfig>,
+        endpoint: &str,
+        request: CreateChatCompletionRequest,
+    ) -> Result<AssistantMessage, AgentError> {
+        *self.last_status.lock().unwrap() = None;
+        match self.runtime.block_on(client.chat().create(request)) {
             Ok(response) => map_response(response),
-            Err(err) => self.map_error(err),
+            Err(err) => self.map_error(endpoint, err),
         }
     }
 }
@@ -638,6 +768,67 @@ mod tests {
     }
 
     #[test]
+    fn llm_non_versioned_gateway_retries_without_v1() {
+        // one-api 风格网关：端点就是 /chat/completions，没有 /v1。
+        // 主端点 404 后应回退到不带版本号的地址并成功。
+        let server = MockServer::start();
+        let mock = server.mock(|when, then| {
+            when.method(POST).path("/chat/completions");
+            then.status(200)
+                .header("content-type", "application/json")
+                .json_body(json!({
+                    "choices": [{
+                        "message": { "role": "assistant", "content": "ok" }
+                    }]
+                }));
+        });
+        // 未匹配的 /v1 路径由 httpmock 自动返回 404（空 body）。
+        let client = OpenAiCompatClient::new(&config(server.base_url())).unwrap();
+        let response = client.chat(&[ChatMessage::user("hi")], &tool_schemas()).unwrap();
+        mock.assert();
+        assert_eq!(response.content.as_deref(), Some("ok"));
+    }
+
+    #[test]
+    fn llm_fallback_also_404_reports_primary() {
+        // 两个地址都 404：报主端点（/v1）的 NotFound。
+        let server = MockServer::start();
+        let client = OpenAiCompatClient::new(&config(server.base_url())).unwrap();
+        let err = client
+            .chat(&[ChatMessage::user("hi")], &tool_schemas())
+            .unwrap_err();
+        match err {
+            AgentError::NotFound(detail) => {
+                assert!(
+                    detail.contains("/v1/chat/completions"),
+                    "应指向主端点: {detail}"
+                );
+            }
+            other => panic!("期望 NotFound，实际: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn llm_fallback_auth_error_is_surfaced() {
+        // 裸端点存在但鉴权失败：应上报 401（比主端点 404 更可操作）。
+        let server = MockServer::start();
+        let mock = server.mock(|when, then| {
+            when.method(POST).path("/chat/completions");
+            then.status(401)
+                .header("content-type", "application/json")
+                .json_body(json!({
+                    "error": { "message": "invalid api key", "type": "invalid_request_error" }
+                }));
+        });
+        let client = OpenAiCompatClient::new(&config(server.base_url())).unwrap();
+        let err = client
+            .chat(&[ChatMessage::user("hi")], &tool_schemas())
+            .unwrap_err();
+        mock.assert();
+        assert!(matches!(err, AgentError::Unauthorized), "实际: {err:?}");
+    }
+
+    #[test]
     fn is_versioned_base_url_cases() {
         assert!(is_versioned_base_url("https://open.bigmodel.cn/api/paas/v4"));
         assert!(is_versioned_base_url("https://ark.cn-beijing.volces.com/api/plan/v3"));
@@ -702,6 +893,43 @@ mod tests {
             .chat(&[ChatMessage::user("hi")], &tool_schemas())
             .unwrap_err();
         mock_404_empty.assert();
+        assert!(matches!(err, AgentError::NotFound(_)), "{err:?}");
+        assert!(err.to_string().contains("404"), "{err}");
+
+        // 401 with a body that is NOT shaped like {"error": {...}} (e.g.
+        // {"message": ...} from FastAPI-style gateways): the SDK drops the
+        // status into JSONDeserialize, but StatusRecorder recovers it and
+        // the error must still classify as Unauthorized.
+        let mock_401_bare = server.mock(|when, then| {
+            when.method(POST).path("/bare401/v1/chat/completions");
+            then.status(401).body("{\"message\":\"bad key\"}");
+        });
+        let client = OpenAiCompatClient::new(&config(format!(
+            "{}/bare401",
+            server.base_url()
+        )))
+        .unwrap();
+        let err = client
+            .chat(&[ChatMessage::user("hi")], &tool_schemas())
+            .unwrap_err();
+        mock_401_bare.assert();
+        assert!(matches!(err, AgentError::Unauthorized), "{err:?}");
+
+        // 404 with a non-error-shaped body must reach the /v1 fallback:
+        // NotFound (not InvalidResponse) is what triggers the retry.
+        let mock_404_bare = server.mock(|when, then| {
+            when.method(POST).path("/bare404/v1/chat/completions");
+            then.status(404).body("{\"message\":\"no route\"}");
+        });
+        let client = OpenAiCompatClient::new(&config(format!(
+            "{}/bare404",
+            server.base_url()
+        )))
+        .unwrap();
+        let err = client
+            .chat(&[ChatMessage::user("hi")], &tool_schemas())
+            .unwrap_err();
+        mock_404_bare.assert();
         assert!(matches!(err, AgentError::NotFound(_)), "{err:?}");
         assert!(err.to_string().contains("404"), "{err}");
 

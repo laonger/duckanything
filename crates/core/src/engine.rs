@@ -1307,13 +1307,16 @@ fn mount_duckdb(
     let mut created: Vec<String> = Vec::new();
     let outcome = (|| -> Result<Vec<String>, DuckAnythingError> {
         let list_sql = format!(
-            "SELECT table_name FROM duckdb_tables() \
-             WHERE database_name = {} AND internal = false ORDER BY table_name",
+            "SELECT schema_name, table_name FROM duckdb_tables() \
+             WHERE database_name = {} AND internal = false \
+             ORDER BY schema_name, table_name",
             sql_string_literal(prefix)
         );
         let mut stmt = conn.prepare(&list_sql)?;
-        let tables: Vec<String> = stmt
-            .query_map([], |row| row.get::<_, String>(0))?
+        let tables: Vec<(String, String)> = stmt
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?
             .collect::<Result<Vec<_>, _>>()?;
         drop(stmt);
         if tables.is_empty() {
@@ -1322,13 +1325,30 @@ fn mount_duckdb(
                 path.display()
             )));
         }
+        // Tables may live in non-`main` schemas, so the view definition must
+        // use the fully qualified `db.schema.table` name. Views for `main`
+        // tables keep the `{prefix}_{table}` name; other schemas get the
+        // schema folded into the view name (`{prefix}_{schema}_{table}`).
+        let labels: Vec<String> = tables
+            .iter()
+            .map(|(schema, table)| {
+                if schema == "main" {
+                    table.clone()
+                } else {
+                    format!("{schema}.{table}")
+                }
+            })
+            .collect();
         let mut views = Vec::new();
-        for (table, view_name) in assign_view_names(prefix, &tables) {
+        for ((schema, table), (_, view_name)) in
+            tables.iter().zip(assign_view_names(prefix, &labels))
+        {
             conn.execute_batch(&format!(
-                "CREATE VIEW {} AS SELECT * FROM {}.{}",
+                "CREATE VIEW {} AS SELECT * FROM {}.{}.{}",
                 quote_identifier(&view_name),
                 quoted_prefix,
-                quote_identifier(&table)
+                quote_identifier(schema),
+                quote_identifier(table)
             ))?;
             created.push(view_name.clone());
             views.push(view_name);
@@ -3987,6 +4007,38 @@ mod database_format_tests {
                 vec![Cell::Int(2), Cell::Text("pear".into())],
             ]
         );
+    }
+
+    #[test]
+    fn mount_duckdb_nonmain_schema_tables() {
+        let dir = tempdir().unwrap();
+        let f = write_duckdb(
+            dir.path(),
+            "gaokao3500_sorted.duckdb",
+            "CREATE SCHEMA gaokao3500_sorted_2;
+             CREATE TABLE gaokao3500_sorted_2.gaokao3500_sorted (id INTEGER, word VARCHAR);
+             INSERT INTO gaokao3500_sorted_2.gaokao3500_sorted VALUES (1, 'ab'), (2, 'cd');
+             CREATE TABLE main.plain (id INTEGER);
+             INSERT INTO main.plain VALUES (9);",
+        );
+        let engine = Engine::new(&Config::default()).unwrap();
+        let info = engine.mount_file(&f, None).unwrap();
+        assert_eq!(
+            info.views,
+            vec![
+                "gaokao3500_sorted_gaokao3500_sorted_2_gaokao3500_sorted".to_string(),
+                "gaokao3500_sorted_plain".to_string(),
+            ]
+        );
+
+        let result = engine
+            .run_query("SELECT id, word FROM gaokao3500_sorted_gaokao3500_sorted_2_gaokao3500_sorted ORDER BY id")
+            .unwrap();
+        assert_eq!(result.rows.len(), 2);
+        let result = engine
+            .run_query("SELECT id FROM gaokao3500_sorted_plain")
+            .unwrap();
+        assert_eq!(result.rows, vec![vec![Cell::Int(9)]]);
     }
 
     #[test]

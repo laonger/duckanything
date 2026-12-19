@@ -74,11 +74,7 @@ pub fn template_sql_for_views(views: &[String], view_name: &str) -> String {
         [] => template_sql(view_name),
         [only] => template_sql(only),
         [first, rest @ ..] => {
-            let mut sql = t!(
-                "sources.other_views_comment",
-                views = rest.join(", ")
-            )
-            .to_string();
+            let mut sql = t!("sources.other_views_comment", views = rest.join(", ")).to_string();
             sql.push_str(&template_sql(first));
             sql
         }
@@ -202,7 +198,9 @@ pub fn remove_mount(
         .mounts
         .iter()
         .position(|r| r.path == path)
-        .ok_or_else(|| SourceError::Invalid(t!("sources.source_not_found", path = path).to_string()))?;
+        .ok_or_else(|| {
+            SourceError::Invalid(t!("sources.source_not_found", path = path).to_string())
+        })?;
     cfg.mounts.remove(pos);
     cfg.save_to(base)?;
     Ok(())

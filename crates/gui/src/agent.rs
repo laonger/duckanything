@@ -194,8 +194,12 @@ pub(crate) fn status_text_for_event(event: &AgentEvent) -> String {
             if message.is_empty() {
                 t!("agent.status_repair", attempt = attempt).to_string()
             } else {
-                t!("agent.status_repair_message", attempt = attempt, message = message)
-                    .to_string()
+                t!(
+                    "agent.status_repair_message",
+                    attempt = attempt,
+                    message = message
+                )
+                .to_string()
             }
         }
         AgentEvent::SqlSubmitted { .. } => t!("agent.status_sql_submitted").to_string(),
@@ -252,14 +256,7 @@ pub(crate) fn outcome_effects(outcome: &AgentOutcome) -> OutcomeEffects {
         AgentOutcome::Exhausted { last_sql, error } => OutcomeEffects {
             editor_sql: Some(last_sql.clone()),
             auto_run: false,
-            status: Some(
-                t!(
-                    "agent.exhausted",
-                    repairs = MAX_REPAIRS,
-                    error = error
-                )
-                .to_string(),
-            ),
+            status: Some(t!("agent.exhausted", repairs = MAX_REPAIRS, error = error).to_string()),
             notification: None,
             show_retry: false,
             summary: None,
@@ -518,9 +515,7 @@ impl ToolRuntime for EngineToolRuntime {
 
     fn submit_sql(&mut self, sql: &str) -> Result<String, String> {
         if !is_readonly_sql(sql) {
-            return Err(
-                t!("agent.sql_validation_failed", sql = sql).to_string(),
-            );
+            return Err(t!("agent.sql_validation_failed", sql = sql).to_string());
         }
         let result = self.engine.run_query(sql).map_err(|e| e.to_string())?;
         Ok(render_result_for_summary(&result))
@@ -921,11 +916,11 @@ impl AppState {
                                 "agent-status-summary",
                                 t!("agent.summary_prefix", summary = summary).to_string(),
                             )
-                                .text_style(TextStyleRefinement {
-                                    color: Some(rgb(TEXT_MUTED).into()),
-                                    font_size: Some(rems(0.75).into()),
-                                    ..Default::default()
-                                }),
+                            .text_style(TextStyleRefinement {
+                                color: Some(rgb(TEXT_MUTED).into()),
+                                font_size: Some(rems(0.75).into()),
+                                ..Default::default()
+                            }),
                         )
                         .into_any_element(),
                     None => div()

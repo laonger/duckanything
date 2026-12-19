@@ -124,7 +124,12 @@ pub fn is_configured(cfg: &AgentConfig) -> bool {
 pub fn load_language(base: &Path) -> Option<String> {
     let text = fs::read_to_string(config_path(base)).ok()?;
     let root: toml::Table = toml::from_str(&text).ok()?;
-    let language = root.get("ui")?.as_table()?.get("language")?.as_str()?.trim();
+    let language = root
+        .get("ui")?
+        .as_table()?
+        .get("language")?
+        .as_str()?
+        .trim();
     if language.is_empty() {
         None
     } else {

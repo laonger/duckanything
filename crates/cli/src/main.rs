@@ -240,8 +240,10 @@ mod tests {
     /// [`run_export`] itself, matching the CLI behavior.
     fn engine_with_fixture(dir: &Path) -> Engine {
         fs::write(dir.join("data.csv"), "a,b\n1,x\n2,y\n3,z\n").unwrap();
-        let mut config = Config::default();
-        config.export_dir = Some(dir.to_path_buf());
+        let config = Config {
+            export_dir: Some(dir.to_path_buf()),
+            ..Default::default()
+        };
         Engine::new(&config).unwrap()
     }
 

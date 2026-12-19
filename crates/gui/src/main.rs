@@ -297,10 +297,10 @@ fn resolve_language(base: &Path) -> &'static str {
     {
         return language;
     }
-    if let Some(locale) = sys_locale::get_locale() {
-        if let Some(language) = agent_config::normalize_language(&locale) {
-            return language;
-        }
+    if let Some(locale) = sys_locale::get_locale()
+        && let Some(language) = agent_config::normalize_language(&locale)
+    {
+        return language;
     }
     "en"
 }
@@ -507,11 +507,7 @@ impl AppState {
         let s3_alias = cx.new(|cx| InputState::new(window, cx));
         let s3_path = cx.new(|cx| InputState::new(window, cx));
         s3_path.update(cx, |state, cx| {
-            state.set_placeholder(
-                t!("main.s3_path_placeholder").to_string(),
-                window,
-                cx,
-            )
+            state.set_placeholder(t!("main.s3_path_placeholder").to_string(), window, cx)
         });
         let endpoint = cx.new(|cx| InputState::new(window, cx));
         let access_key = cx.new(|cx| InputState::new(window, cx));
@@ -657,7 +653,11 @@ impl AppState {
 
         let export_filename = cx.new(|cx| InputState::new(window, cx));
         export_filename.update(cx, |state, cx| {
-            state.set_placeholder(t!("main.export_filename_placeholder").to_string(), window, cx)
+            state.set_placeholder(
+                t!("main.export_filename_placeholder").to_string(),
+                window,
+                cx,
+            )
         });
         let export_dir = std::env::var(ENV_EXPORT_DIR)
             .map(PathBuf::from)
@@ -1565,9 +1565,8 @@ impl AppState {
                     let sql = self.sql_input.read(cx).value().to_string();
                     if sql.contains(&view) || sql.contains(path) {
                         self.set_sql("", window, cx);
-                        self.notice = Some(
-                            t!("main.delete_source_notice", path = path).to_string(),
-                        );
+                        self.notice =
+                            Some(t!("main.delete_source_notice", path = path).to_string());
                     }
                 }
             }
@@ -1903,7 +1902,12 @@ impl AppState {
                     .flex_row()
                     .items_center()
                     .justify_between()
-                    .child(div().text_sm().text_color(rgb(TEXT)).child(t!("main.datasets")))
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(rgb(TEXT))
+                            .child(t!("main.datasets")),
+                    )
                     .child(
                         Button::new("sidebar-collapse")
                             .label("◂")
@@ -2378,12 +2382,13 @@ impl AppState {
                     let entry = menu_entry.clone();
                     let entity = entity.clone();
                     menu.item(
-                        PopupMenuItem::new(t!("main.add_to_data_source").to_string())
-                            .on_click(move |_, _, cx| {
-                            let entry = entry.clone();
-                            let entity = entity.clone();
-                            entity.update(cx, |this, cx| this.add_s3_source(entry, cx));
-                        }),
+                        PopupMenuItem::new(t!("main.add_to_data_source").to_string()).on_click(
+                            move |_, _, cx| {
+                                let entry = entry.clone();
+                                let entity = entity.clone();
+                                entity.update(cx, |this, cx| this.add_s3_source(entry, cx));
+                            },
+                        ),
                     )
                 })
                 .into_any_element()
@@ -2441,27 +2446,23 @@ impl AppState {
                     .items_center()
                     .justify_between()
                     .child(
-                        div()
-                            .text_sm()
-                            .text_color(rgb(TEXT))
-                            .truncate()
-                            .child(
-                                t!(
-                                    "main.browser_connection_title",
-                                    name = alias_or_fallback(
-                                        self.browser_connection_id
-                                            .as_deref()
-                                            .and_then(|id| self
-                                                .config
-                                                .s3_connections
-                                                .iter()
-                                                .find(|s| s.id() == Some(id)))
-                                            .and_then(|s| s.alias.as_deref()),
-                                        "S3",
-                                    )
+                        div().text_sm().text_color(rgb(TEXT)).truncate().child(
+                            t!(
+                                "main.browser_connection_title",
+                                name = alias_or_fallback(
+                                    self.browser_connection_id
+                                        .as_deref()
+                                        .and_then(|id| self
+                                            .config
+                                            .s3_connections
+                                            .iter()
+                                            .find(|s| s.id() == Some(id)))
+                                        .and_then(|s| s.alias.as_deref()),
+                                    "S3",
                                 )
-                                .to_string(),
-                            ),
+                            )
+                            .to_string(),
+                        ),
                     )
                     .child(
                         div()
@@ -2973,7 +2974,12 @@ impl AppState {
                     .hover(|style| style.bg(rgb(BG_ROW_HOVER)))
                     .on_click(cx.listener(move |this, _, _, cx| this.copy_text(copy.clone(), cx)))
                     .child(div().text_xs().text_color(rgb(TEXT)).child(url))
-                    .child(div().text_xs().text_color(rgb(TEXT_MUTED)).child(t!("main.copy")))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(TEXT_MUTED))
+                            .child(t!("main.copy")),
+                    )
             });
 
         let active = matches!(self.mcp.status, McpStatus::Starting | McpStatus::Running);
@@ -3078,7 +3084,12 @@ impl AppState {
                             .flex_col()
                             .gap_1()
                             .flex_1()
-                            .child(div().text_xs().text_color(rgb(TEXT_MUTED)).child(t!("main.mcp_host_label")))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(TEXT_MUTED))
+                                    .child(t!("main.mcp_host_label")),
+                            )
                             .child(
                                 Input::new(&self.mcp_host_input)
                                     .id("mcp-host-input")
@@ -3092,7 +3103,12 @@ impl AppState {
                             .flex_col()
                             .gap_1()
                             .w(px(110.0))
-                            .child(div().text_xs().text_color(rgb(TEXT_MUTED)).child(t!("main.port_label")))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(TEXT_MUTED))
+                                    .child(t!("main.port_label")),
+                            )
                             .child(
                                 Input::new(&self.mcp_port_input)
                                     .id("mcp-port-input")

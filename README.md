@@ -1,34 +1,36 @@
-<p align="center"><img src="assets/duckanything_small.png" width="128" alt="DuckAnything 图标"></p>
+<p align="center"><img src="assets/duckanything_small.png" width="128" alt="DuckAnything icon"></p>
 
 <h1 align="center">DuckAnything</h1>
 
-一个桌面数据查询工具：把本地文件（CSV / JSON / Parquet / SQLite / DuckDB 数据库）和 S3 / MinIO 上的对象挂载为数据源，直接用 SQL 查询，无需写任何代码。
+**[中文](docs/README.zh-CN.md)**
 
-<p align="center"><img src="assets/screenshot.png" width="824" alt="DuckAnything 界面截图"></p>
+A desktop data query tool: mount local files (CSV / JSON / Parquet / SQLite / DuckDB databases) and objects on S3 / MinIO as data sources, then query them directly with SQL — no code required.
 
-## 功能总览
+<p align="center"><img src="assets/screenshot_en.png" width="824" alt="DuckAnything screenshot"></p>
 
-- **多格式数据源**：添加本地文件即可查询，支持 CSV、JSON、Parquet、SQLite（`.sqlite` / `.sqlite3`）、DuckDB 数据库（`.db` / `.duckdb`）。SQLite 和 DuckDB 数据库里的每张表都会作为独立数据集出现。
-- **S3 / MinIO 远程数据**：直接连接 S3 或 MinIO（支持多个不同地址、不同凭据的连接），浏览 bucket 与目录，双击文件即可自动生成查询并执行，无需先下载到本地。
-- **SQL 编辑器**：内置编辑器，`⌘⏎` 一键运行；结果以表格展示，每页 100 行自动分页翻页。
-- **跨源 JOIN**：所有已挂载的数据源在同一个查询环境里，可以像普通表一样互相 JOIN，本地文件和远程对象混查也没问题。
-- **记录详情**：双击结果表的任意一行，右侧弹出该行的逐列详情；支持拖选复制、按列名或值搜索过滤。
-- **数据导出**：查询结果可导出为 CSV / JSON / Parquet / DuckDB 数据库 / Markdown 表格。
-- **MCP 服务**：一键启动内置 MCP 服务，让 Claude Desktop、Cursor 等 AI 客户端直接查询你挂载的所有数据源——在 GUI 里增删数据源，AI 侧立即生效，无需重启。
-- **状态自动恢复**：数据源列表、S3 连接、MCP 设置都会持久化，重启后自动恢复挂载。
+## Features
 
-## 安装
+- **Multi-format data sources**: add a local file and query it right away — CSV, JSON, Parquet, SQLite (`.sqlite` / `.sqlite3`), and DuckDB databases (`.db` / `.duckdb`) are supported. Every table inside a SQLite or DuckDB database shows up as its own dataset.
+- **S3 / MinIO remote data**: connect directly to S3 or MinIO (multiple connections with different endpoints and credentials are supported), browse buckets and directories, and double-click a file to auto-generate and run a query — no need to download it first.
+- **SQL editor**: built-in editor with `⌘⏎` to run; results are shown as a table with automatic pagination of 100 rows per page.
+- **Cross-source JOIN**: all mounted data sources live in the same query environment and can be JOINed like ordinary tables — mixing local files and remote objects works fine.
+- **Record details**: double-click any row in the result table to open a per-column detail panel on the right; supports drag-select copy and filtering by column name or value.
+- **Data export**: query results can be exported as CSV / JSON / Parquet / DuckDB database / Markdown tables.
+- **MCP service**: start the built-in MCP service with one click and let AI clients such as Claude Desktop or Cursor query all of your mounted data sources — add or remove sources in the GUI and the change takes effect on the AI side immediately, no restart needed.
+- **Automatic state restore**: the data source list, S3 connections, and MCP settings are all persisted and remounted automatically after a restart.
 
-**下载（macOS，Apple Silicon）**：从最新 Release 直接下载 `DuckAnything.app`：
+## Installation
+
+**Download (macOS, Apple Silicon)**: grab `DuckAnything.app` from the latest Release:
 
 ```sh
 curl -LO https://github.com/laonger/duckanything/releases/latest/download/DuckAnything-aarch64-macos.zip
 unzip DuckAnything-aarch64-macos.zip
 ```
 
-下载后如被 Gatekeeper 拦截（应用未经公证），右键 `DuckAnything.app` →「打开」即可。
+If Gatekeeper blocks the app after download (it is unsigned), right-click `DuckAnything.app` → "Open".
 
-**从源码构建**：需要 Rust 工具链（rustup）。
+**Build from source**: requires the Rust toolchain (rustup).
 
 ```sh
 git clone <repo-url>
@@ -36,33 +38,46 @@ cd DuckAnything
 cargo build --workspace --release
 ```
 
-构建产物中的 `duckanything-gui` 即桌面应用；macOS 下也可用 `script/bundle-mac.sh` 打包成 `DuckAnything.app`。
+`duckanything-gui` in the build output is the desktop app; on macOS you can also use `script/bundle-mac.sh` to package it as `DuckAnything.app`.
 
-## 快速上手
+## Quick Start
 
 ```sh
 duckanything-gui
 ```
 
-1. 点击侧栏「添加数据源」，选择一个本地文件（或切到 S3 标签页填写 MinIO/S3 连接信息），添加后它会出现在左侧 Datasets 列表。
-2. 点击列表中的数据集，编辑器会自动填入模板 SQL，按 `⌘⏎` 运行。
-3. 双击结果中的某一行查看逐列详情；点击列头即可拖选复制值。
-4. 连接了 S3 / MinIO 后，侧栏会出现对应连接的入口，点击即可浏览 bucket 里的文件；在文件上右键可直接「添加到数据源」。
+1. Click "Add Source" in the sidebar and pick a local file (or switch to the S3 tab and fill in your MinIO/S3 connection details). It will appear in the Datasets list on the left.
+2. Click a dataset in the list and the editor fills in a template SQL query; press `⌘⏎` to run it.
+3. Double-click a row in the results to see per-column details; click a column header to drag-select and copy values.
+4. Once connected to S3 / MinIO, an entry for the connection appears in the sidebar — click it to browse the files in the bucket; right-click a file to "Add to data sources" directly.
 
-## 数据源管理
+## Managing Data Sources
 
-- 侧栏 Datasets 列表展示所有已挂载的数据源，每项支持编辑（换文件、改别名）与移除；删除后编辑器里引用它的查询会自动清空，避免误跑报错。
-- S3 连接在侧栏独立成行，可随时编辑连接参数或删除；删除连接会连带移除它名下的所有远程数据源。
-- 远程文件支持 CSV、JSON、Parquet 格式；数据库类文件（SQLite / DuckDB）仅支持本地。
+- The Datasets list in the sidebar shows all mounted data sources; each entry can be edited (swap the file, change the alias) or removed. Queries in the editor that reference a removed source are cleared automatically to avoid running broken SQL.
+- S3 connections get their own row in the sidebar and can be edited or removed at any time; removing a connection also removes all remote data sources under it.
+- Remote files support CSV, JSON, and Parquet; database files (SQLite / DuckDB) are local-only.
 
-## MCP 服务
+## MCP Service
 
-侧栏底部「MCP 服务」按钮打开面板：填好地址和端口，点「启动」即可。启动后面板会显示服务端点，以及一段可直接粘贴到 MCP 客户端配置里的 JSON 片段。
+The "MCP Service" button at the bottom of the sidebar opens the panel: fill in the address and port, then click "Start". Once running, the panel shows the service endpoint plus a JSON snippet you can paste straight into your MCP client configuration.
 
-MCP 服务与 GUI 共享同一份数据源：你在界面上挂载、删除的数据源，AI 客户端通过工具查询时看到的就是最新状态。AI 可以列出数据源、查看表结构、执行只读 SQL、并把结果导出为文件。
+The MCP service shares the same data sources as the GUI: whatever you mount or remove in the UI is what AI clients see when they query through the tools. AI can list data sources, inspect table schemas, run read-only SQL, and export results to files.
 
-## 配置文件
+## Configuration
 
-所有设置保存在 `~/.config/duckanything/data_sources.toml`：数据源列表（含别名）、S3 连接、MCP 服务设置与侧栏折叠状态。
+All settings are stored in `~/.config/duckanything/data_sources.toml`: the data source list (with aliases), S3 connections, MCP service settings, and the sidebar collapse state.
 
-> **注意**：S3 的 secret key 以明文保存在该配置文件中。
+> **Note**: S3 secret keys are stored in plain text in that configuration file.
+
+## UI Language
+
+The interface follows your system language automatically: Chinese on `zh*` locales, English otherwise.
+
+To override it, set `language` in the `[ui]` section of `~/.config/duckanything/duckanything.toml`:
+
+```toml
+[ui]
+language = "zh-CN"   # or "en"
+```
+
+Common tags such as `zh`, `zh-CN`, `zh_CN`, `en`, and `en-US` are accepted (normalized automatically); an invalid value is ignored and the system language is used instead.

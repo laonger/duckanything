@@ -57,6 +57,9 @@ use crate::sources::{
     template_sql, template_sql_for_views, validate_path_field,
 };
 
+rust_i18n::i18n!("locales", fallback = "en");
+use rust_i18n::t;
+
 const BG_MAIN: u32 = 0x1e1f22;
 const BG_PANEL: u32 = 0x25272b;
 const BG_EDITOR: u32 = 0x18191b;
@@ -284,6 +287,24 @@ fn config_base() -> PathBuf {
         .join("duckanything")
 }
 
+/// Picks the UI locale: `[ui] language` from the config file first (invalid
+/// values ignored), then the system locale (`zh*` → `zh-CN`, otherwise
+/// `en`), defaulting to `en`.
+fn resolve_language(base: &Path) -> &'static str {
+    if let Some(language) = agent_config::load_language(base)
+        .as_deref()
+        .and_then(agent_config::normalize_language)
+    {
+        return language;
+    }
+    if let Some(locale) = sys_locale::get_locale() {
+        if let Some(language) = agent_config::normalize_language(&locale) {
+            return language;
+        }
+    }
+    "en"
+}
+
 fn file_label(path: &str) -> String {
     Path::new(path)
         .file_name()
@@ -391,7 +412,7 @@ fn build_s3_section(
     }
 }
 
-fn field_label(text: &'static str) -> impl IntoElement {
+fn field_label(text: impl IntoElement) -> impl IntoElement {
     div().text_xs().text_color(rgb(TEXT_MUTED)).child(text)
 }
 
@@ -418,10 +439,10 @@ fn export_extension(format: ExportFormat) -> &'static str {
 fn export_target_name(filename: &str, format: ExportFormat) -> Result<String, String> {
     let trimmed = filename.trim();
     if trimmed.is_empty() {
-        return Err("请输入文件名".to_string());
+        return Err(t!("main.export_filename_required").to_string());
     }
     if trimmed.contains('/') || trimmed.contains('\\') || trimmed.contains("..") {
-        return Err("文件名不能包含路径分隔符".to_string());
+        return Err(t!("main.export_filename_invalid").to_string());
     }
     let ext = export_extension(format);
     let matches_format = Path::new(trimmed)
@@ -443,7 +464,7 @@ fn export_split_absolute(path: &str, format: ExportFormat) -> Result<PathBuf, St
     let trimmed = path.trim();
     let full = Path::new(trimmed);
     if !full.is_absolute() {
-        return Err("不是绝对路径".to_string());
+        return Err(t!("main.export_not_absolute").to_string());
     }
     let file_name = full
         .file_name()
@@ -487,7 +508,7 @@ impl AppState {
         let s3_path = cx.new(|cx| InputState::new(window, cx));
         s3_path.update(cx, |state, cx| {
             state.set_placeholder(
-                "可选：s3://bucket/key 文件路径，填写则挂载该文件",
+                t!("main.s3_path_placeholder").to_string(),
                 window,
                 cx,
             )
@@ -500,7 +521,7 @@ impl AppState {
 
         let sql_input = cx.new(|cx| EditorState::new(window, cx).language("sql"));
         sql_input.update(cx, |state, cx| {
-            state.set_placeholder("输入 SQL，⌘⏎ 执行（点击左侧数据源插入模板）", window, cx)
+            state.set_placeholder(t!("main.sql_placeholder").to_string(), window, cx)
         });
         // Agent configuration lives in ~/.config/duckanything/duckanything.toml
         // (`[agent]` section). A missing file yields the unconfigured default
@@ -509,7 +530,7 @@ impl AppState {
             Ok(cfg) => (cfg, None),
             Err(e) => (
                 duckanything_agent::AgentConfig::default(),
-                Some(format!("读取 Agent 配置失败: {e}")),
+                Some(t!("main.agent_config_load_failed", error = e).to_string()),
             ),
         };
         let agent = AgentUi::new(window, cx, agent_config_value, agent_load_error.clone());
@@ -523,11 +544,11 @@ impl AppState {
         };
         let browser_prefix_input = cx.new(|cx| InputState::new(window, cx));
         browser_prefix_input.update(cx, |state, cx| {
-            state.set_placeholder("留空列出 bucket，或 s3://bucket/（回车）", window, cx)
+            state.set_placeholder(t!("main.s3_browser_placeholder").to_string(), window, cx)
         });
         let detail_search = cx.new(|cx| InputState::new(window, cx));
         detail_search.update(cx, |state, cx| {
-            state.set_placeholder("搜索列名或值", window, cx)
+            state.set_placeholder(t!("main.detail_search_placeholder").to_string(), window, cx)
         });
 
         let table = cx.new(|cx| {
@@ -635,7 +656,9 @@ impl AppState {
         let initial_heights = initial_heights();
 
         let export_filename = cx.new(|cx| InputState::new(window, cx));
-        export_filename.update(cx, |state, cx| state.set_placeholder("result", window, cx));
+        export_filename.update(cx, |state, cx| {
+            state.set_placeholder(t!("main.export_filename_placeholder").to_string(), window, cx)
+        });
         let export_dir = std::env::var(ENV_EXPORT_DIR)
             .map(PathBuf::from)
             .unwrap_or_else(|_| {
@@ -726,7 +749,7 @@ impl AppState {
         }
         let sql = self.sql_input.read(cx).value().trim().to_string();
         if sql.is_empty() {
-            self.query_error = Some("SQL 不能为空".to_string());
+            self.query_error = Some(t!("main.sql_empty").to_string());
             cx.notify();
             return;
         }
@@ -1123,7 +1146,7 @@ impl AppState {
             self.config.mcp.port = port;
         }
         if let Err(e) = self.config.save_to(&self.base) {
-            self.notice = Some(format!("保存 MCP 设置失败: {e}"));
+            self.notice = Some(t!("main.save_mcp_settings_failed", error = e).to_string());
         }
     }
 
@@ -1166,7 +1189,7 @@ impl AppState {
         let port_raw = self.mcp_port_input.read(cx).value().trim().to_string();
         let Some(port) = port_raw.parse::<u16>().ok() else {
             self.mcp
-                .set_failed(format!("端口无效: '{port_raw}'（需要 1–65535 的整数）"));
+                .set_failed(t!("main.invalid_port", port = port_raw).to_string());
             cx.notify();
             return;
         };
@@ -1222,7 +1245,7 @@ impl AppState {
         let next = LOG_LEVELS[(idx + 1) % LOG_LEVELS.len()].to_string();
         self.config.mcp.log_level = next;
         if let Err(e) = self.config.save_to(&self.base) {
-            self.notice = Some(format!("保存 MCP 设置失败: {e}"));
+            self.notice = Some(t!("main.save_mcp_settings_failed", error = e).to_string());
         }
         cx.notify();
     }
@@ -1374,7 +1397,7 @@ impl AppState {
                 &section.base_id(),
             ));
         } else {
-            self.dialog.error = Some("请填写 Endpoint 地址".to_string());
+            self.dialog.error = Some(t!("main.endpoint_required").to_string());
             cx.notify();
             return;
         }
@@ -1542,7 +1565,9 @@ impl AppState {
                     let sql = self.sql_input.read(cx).value().to_string();
                     if sql.contains(&view) || sql.contains(path) {
                         self.set_sql("", window, cx);
-                        self.notice = Some(format!("已删除数据源 {path}，编辑器中的查询已清空"));
+                        self.notice = Some(
+                            t!("main.delete_source_notice", path = path).to_string(),
+                        );
                     }
                 }
             }
@@ -1594,7 +1619,7 @@ impl AppState {
                     || affected.iter().any(|v| sql_before.contains(v));
                 if hit {
                     self.set_sql("", window, cx);
-                    self.notice = Some("已删除 S3 连接及其数据源，编辑器中的查询已清空".into());
+                    self.notice = Some(t!("main.delete_s3_notice").to_string());
                 }
             }
             Err(e) => {
@@ -1604,7 +1629,7 @@ impl AppState {
         cx.notify();
     }
 
-    fn tab_button(&self, index: usize, label: &'static str, cx: &Context<Self>) -> AnyElement {
+    fn tab_button(&self, index: usize, label: impl IntoElement, cx: &Context<Self>) -> AnyElement {
         let active = self.dialog.tab == index;
         div()
             .id(format!("dialog-tab-{index}"))
@@ -1878,7 +1903,7 @@ impl AppState {
                     .flex_row()
                     .items_center()
                     .justify_between()
-                    .child(div().text_sm().text_color(rgb(TEXT)).child("Datasets"))
+                    .child(div().text_sm().text_color(rgb(TEXT)).child(t!("main.datasets")))
                     .child(
                         Button::new("sidebar-collapse")
                             .label("◂")
@@ -1889,7 +1914,7 @@ impl AppState {
             )
             .child(
                 Button::new("add-source")
-                    .label("+ 添加数据源")
+                    .label(t!("main.add_source").to_string())
                     .compact()
                     .w_full()
                     .on_click(cx.listener(|this, _, window, cx| this.open_add_dialog(window, cx))),
@@ -1907,7 +1932,7 @@ impl AppState {
             )
             .child(
                 Button::new("open-mcp-settings")
-                    .label("MCP 服务")
+                    .label(t!("main.mcp_service").to_string())
                     .compact()
                     .w_full()
                     .on_click(cx.listener(|this, _, _, cx| this.open_mcp_dialog(cx))),
@@ -1918,7 +1943,13 @@ impl AppState {
     fn render_detail_panel(&self, cx: &Context<Self>) -> AnyElement {
         let row_label = self
             .detail_row_ix
-            .map(|row_ix| format!("行 {}", self.pagination.offset() + row_ix as u64 + 1))
+            .map(|row_ix| {
+                t!(
+                    "main.row_label",
+                    row = self.pagination.offset() + row_ix as u64 + 1
+                )
+                .to_string()
+            })
             .unwrap_or_default();
         let query = self.detail_search.read(cx).value();
         let filtered =
@@ -1992,7 +2023,7 @@ impl AppState {
                                     .items_center()
                                     .gap_2()
                                     .flex_shrink_0()
-                                    .child(div().text_sm().child("记录详情"))
+                                    .child(div().text_sm().child(t!("main.detail_title")))
                                     .child(
                                         div()
                                             .text_xs()
@@ -2003,7 +2034,7 @@ impl AppState {
                             .child(
                                 div().flex_1().min_w_0().child(
                                     Input::new(&self.detail_search)
-                                        .aria_label("搜索字段")
+                                        .aria_label(t!("main.search_fields_aria").to_string())
                                         .small()
                                         .w_full(),
                                 ),
@@ -2037,7 +2068,7 @@ impl AppState {
                         div()
                             .text_sm()
                             .text_color(rgb(TEXT_MUTED))
-                            .child("无匹配字段"),
+                            .child(t!("main.no_matching_fields")),
                     )
                 } else {
                     body.children(fields)
@@ -2105,9 +2136,9 @@ impl AppState {
 
     fn render_main(&self, cx: &Context<Self>) -> AnyElement {
         let run_label = if self.running {
-            "执行中…"
+            t!("main.running")
         } else {
-            "▶ 运行 ⌘⏎"
+            t!("main.run_sql")
         };
         let toolbar = div()
             .flex()
@@ -2118,7 +2149,7 @@ impl AppState {
                 div()
                     .text_xs()
                     .text_color(rgb(TEXT_MUTED))
-                    .child("SQL 命令"),
+                    .child(t!("main.sql_command_label")),
             )
             .child(
                 div()
@@ -2128,7 +2159,7 @@ impl AppState {
                     .gap_2()
                     .child(
                         Button::new("open-export-dialog")
-                            .label("⬇ 导出")
+                            .label(t!("main.export_button").to_string())
                             .compact()
                             .xsmall()
                             .disabled(self.running)
@@ -2136,7 +2167,7 @@ impl AppState {
                     )
                     .child(
                         Button::new("run-query")
-                            .label(run_label)
+                            .label(run_label.to_string())
                             .primary()
                             .compact()
                             .xsmall()
@@ -2154,7 +2185,7 @@ impl AppState {
                 Editor::new(&self.sql_input)
                     .appearance(false)
                     .bordered(false)
-                    .aria_label("SQL 编辑器")
+                    .aria_label(t!("main.sql_editor_aria").to_string())
                     .h(px(self.sql_editor_height))
                     .w_full(),
             );
@@ -2181,7 +2212,7 @@ impl AppState {
         } else {
             let (hint, color) = match &self.query_error {
                 Some(error) => (error.clone(), TEXT_ERROR),
-                None => ("运行查询后结果显示在这里".to_string(), TEXT_MUTED),
+                None => (t!("main.results_placeholder").to_string(), TEXT_MUTED),
             };
             div()
                 .flex_1()
@@ -2215,8 +2246,17 @@ impl AppState {
             });
 
         let page_label = match self.pagination.page_count() {
-            Some(pages) => format!("第 {}/{} 页", self.pagination.page + 1, pages),
-            None => format!("第 {} 页", self.pagination.page + 1),
+            Some(pages) => t!(
+                "main.page_label",
+                current = self.pagination.page + 1,
+                total = pages
+            )
+            .to_string(),
+            None => t!(
+                "main.page_label_unknown_total",
+                current = self.pagination.page + 1
+            )
+            .to_string(),
         };
         let can_prev = self.pagination.can_prev() && !self.running;
         let can_next = self.pagination.can_next() && !self.running;
@@ -2228,7 +2268,7 @@ impl AppState {
             .gap_2()
             .child(
                 Button::new("page-prev")
-                    .label("◀ 上一页")
+                    .label(t!("main.prev_page").to_string())
                     .compact()
                     .xsmall()
                     .disabled(!can_prev)
@@ -2242,7 +2282,7 @@ impl AppState {
             )
             .child(
                 Button::new("page-next")
-                    .label("下一页 ▶")
+                    .label(t!("main.next_page").to_string())
                     .compact()
                     .xsmall()
                     .disabled(!can_next)
@@ -2252,7 +2292,7 @@ impl AppState {
                 div()
                     .text_xs()
                     .text_color(rgb(TEXT_MUTED))
-                    .child(format!("每页 {PAGE_SIZE} 行")),
+                    .child(t!("main.page_size", count = PAGE_SIZE).to_string()),
             );
 
         div()
@@ -2338,7 +2378,8 @@ impl AppState {
                     let entry = menu_entry.clone();
                     let entity = entity.clone();
                     menu.item(
-                        PopupMenuItem::new("添加到数据源").on_click(move |_, _, cx| {
+                        PopupMenuItem::new(t!("main.add_to_data_source").to_string())
+                            .on_click(move |_, _, cx| {
                             let entry = entry.clone();
                             let entity = entity.clone();
                             entity.update(cx, |this, cx| this.add_s3_source(entry, cx));
@@ -2354,7 +2395,7 @@ impl AppState {
             div()
                 .text_xs()
                 .text_color(rgb(TEXT_MUTED))
-                .child("加载中…")
+                .child(t!("main.browser_loading"))
                 .into_any_element()
         } else if let Some(error) = &self.browser.error {
             div()
@@ -2364,9 +2405,9 @@ impl AppState {
                 .into_any_element()
         } else if self.browser.entries.is_empty() {
             let hint = if self.browser.prefix.is_empty() {
-                "输入 s3://bucket/ 前缀后回车列出文件"
+                t!("main.browser_prefix_hint")
             } else {
-                "（空）"
+                t!("main.browser_empty")
             };
             div()
                 .text_xs()
@@ -2404,20 +2445,23 @@ impl AppState {
                             .text_sm()
                             .text_color(rgb(TEXT))
                             .truncate()
-                            .child(format!(
-                                "{} 文件",
-                                alias_or_fallback(
-                                    self.browser_connection_id
-                                        .as_deref()
-                                        .and_then(|id| self
-                                            .config
-                                            .s3_connections
-                                            .iter()
-                                            .find(|s| s.id() == Some(id)))
-                                        .and_then(|s| s.alias.as_deref()),
-                                    "S3",
+                            .child(
+                                t!(
+                                    "main.browser_connection_title",
+                                    name = alias_or_fallback(
+                                        self.browser_connection_id
+                                            .as_deref()
+                                            .and_then(|id| self
+                                                .config
+                                                .s3_connections
+                                                .iter()
+                                                .find(|s| s.id() == Some(id)))
+                                            .and_then(|s| s.alias.as_deref()),
+                                        "S3",
+                                    )
                                 )
-                            )),
+                                .to_string(),
+                            ),
                     )
                     .child(
                         div()
@@ -2460,7 +2504,7 @@ impl AppState {
             )
             .child(
                 Input::new(&self.browser_prefix_input)
-                    .aria_label("S3 前缀")
+                    .aria_label(t!("main.s3_prefix_aria").to_string())
                     .w_full(),
             )
             .child(body)
@@ -2494,14 +2538,14 @@ impl AppState {
                 div()
                     .text_xs()
                     .text_color(rgb(TEXT_MUTED))
-                    .child("（未挂载）")
+                    .child(t!("main.not_mounted"))
                     .into_any_element(),
             ],
             Some(info) if info.views.is_empty() => vec![
                 div()
                     .text_xs()
                     .text_color(rgb(TEXT_MUTED))
-                    .child("（没有可查询的表）")
+                    .child(t!("main.no_queryable_tables"))
                     .into_any_element(),
             ],
             Some(info) => info
@@ -2558,7 +2602,7 @@ impl AppState {
                             .text_sm()
                             .text_color(rgb(TEXT))
                             .truncate()
-                            .child(format!("{display} 表")),
+                            .child(t!("main.table_browser_title", display = display).to_string()),
                     )
                     .child(
                         Button::new("table-browser-collapse")
@@ -2588,24 +2632,26 @@ impl AppState {
         let (text, color) = match (&self.query_error, &self.notice) {
             (Some(error), _) => (format!("✗ {error}"), TEXT_ERROR),
             (None, Some(error)) => (error.clone(), TEXT_ERROR),
-            (None, None) if self.running => ("执行中…".to_string(), TEXT_MUTED),
+            (None, None) if self.running => (t!("main.running").to_string(), TEXT_MUTED),
             (None, None) if self.last_base_sql.is_some() => {
                 let pages = match self.pagination.page_count() {
                     Some(pages) => format!("{}/{}", self.pagination.page + 1, pages),
                     None => format!("{}/?", self.pagination.page + 1),
                 };
-                let mut text = format!(
-                    "{} 行 · {} ms · 第 {pages} 页",
-                    self.result_rows,
-                    self.elapsed_ms.unwrap_or(0)
-                );
+                let mut text = t!(
+                    "main.status_rows",
+                    rows = self.result_rows,
+                    ms = self.elapsed_ms.unwrap_or(0),
+                    pages = pages
+                )
+                .to_string();
                 if self.truncated {
-                    text.push_str(" · 已截断");
+                    text.push_str(&t!("main.status_truncated"));
                 }
                 (text, TEXT_MUTED)
             }
             _ => (
-                format!("就绪 · {} 个数据源", self.outcomes.len()),
+                t!("main.status_ready", count = self.outcomes.len()).to_string(),
                 TEXT_MUTED,
             ),
         };
@@ -2631,7 +2677,7 @@ impl AppState {
             .flex()
             .flex_col()
             .gap_2()
-            .child(field_label("路径（本地路径或 https://）"))
+            .child(field_label(t!("main.file_path_label")))
             .child(
                 div()
                     .flex()
@@ -2641,20 +2687,22 @@ impl AppState {
                     .child(
                         Input::new(&self.dialog.file_path)
                             .id("dialog-file-path")
-                            .aria_label("路径")
+                            .aria_label(t!("main.path_aria").to_string())
                             .flex_1(),
                     )
                     .child(
-                        Button::new("dialog-file-browse").label("浏览…").on_click(
-                            cx.listener(|this, _, window, cx| this.browse_file(window, cx)),
-                        ),
+                        Button::new("dialog-file-browse")
+                            .label(t!("main.browse").to_string())
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.browse_file(window, cx)),
+                            ),
                     ),
             )
-            .child(field_label("别名（可选）"))
+            .child(field_label(t!("main.alias_label")))
             .child(
                 Input::new(&self.dialog.file_alias)
                     .id("dialog-file-alias")
-                    .aria_label("别名")
+                    .aria_label(t!("main.alias_aria").to_string())
                     .w_full(),
             )
             .into_any_element()
@@ -2666,65 +2714,65 @@ impl AppState {
             .flex_col()
             .gap_2()
             .child(field_label(if self.editing_s3_file() {
-                "数据源别名（可选，显示在 Datasets 侧栏）"
+                t!("main.file_alias_hint")
             } else {
-                "别名（可选，显示在 Datasets 侧栏）"
+                t!("main.s3_alias_hint")
             }))
             .child(
                 Input::new(&self.dialog.s3_alias)
                     .id("dialog-s3-alias")
-                    .aria_label("别名")
+                    .aria_label(t!("main.alias_aria").to_string())
                     .w_full(),
             )
-            .child(field_label("路径（可选，填写则同时挂载该文件）"))
+            .child(field_label(t!("main.s3_path_label")))
             .child(
                 Input::new(&self.dialog.s3_path)
                     .id("dialog-s3-path")
-                    .aria_label("S3 文件路径")
+                    .aria_label(t!("main.s3_path_aria").to_string())
                     .w_full(),
             )
-            .child(field_label("Endpoint"))
+            .child(field_label(t!("main.s3_endpoint_label")))
             .child(
                 Input::new(&self.dialog.endpoint)
                     .id("dialog-s3-endpoint")
-                    .aria_label("Endpoint")
+                    .aria_label(t!("main.s3_endpoint_label").to_string())
                     .w_full(),
             )
-            .child(field_label("Access Key ID"))
+            .child(field_label(t!("main.s3_access_key_id")))
             .child(
                 Input::new(&self.dialog.access_key)
                     .id("dialog-s3-access-key")
-                    .aria_label("Access Key ID")
+                    .aria_label(t!("main.s3_access_key_id").to_string())
                     .w_full(),
             )
-            .child(field_label("Secret Access Key"))
+            .child(field_label(t!("main.s3_secret_access_key")))
             .child(
                 Input::new(&self.dialog.secret_key)
                     .id("dialog-s3-secret-key")
-                    .aria_label("Secret Access Key")
+                    .aria_label(t!("main.s3_secret_access_key").to_string())
                     .w_full(),
             )
-            .child(field_label("Region（可选，默认 us-east-1）"))
+            .child(field_label(t!("main.s3_region_label")))
             .child(
                 Input::new(&self.dialog.region)
                     .id("dialog-s3-region")
-                    .aria_label("Region")
+                    .aria_label(t!("main.s3_region_aria").to_string())
                     .w_full(),
             )
             .child(
                 Checkbox::new("dialog-s3-use-ssl")
-                    .label("使用 SSL (https)")
+                    .label(t!("main.s3_use_ssl").to_string())
                     .checked(self.dialog.use_ssl)
                     .on_click(cx.listener(|this, checked: &bool, _, cx| {
                         this.dialog.use_ssl = *checked;
                         cx.notify();
                     })),
             )
-            .child(field_label("URL Style（path / vhost）"))
+            .child(field_label(t!("main.s3_url_style_label")))
             .child(
                 Input::new(&self.dialog.url_style)
                     .id("dialog-s3-url-style")
-                    .aria_label("URL Style")
+                    .aria_label(t!("main.s3_url_style_aria").to_string())
                     .w_full(),
             )
             .into_any_element()
@@ -2761,16 +2809,16 @@ impl AppState {
             .file_name()
             .and_then(|name| name.to_str())
             .filter(|name| !name.is_empty())
-            .unwrap_or("result")
+            .unwrap_or(&t!("main.export_filename_placeholder"))
             .to_string();
         let task = cx.background_spawn(async move {
             rfd::AsyncFileDialog::new()
                 .set_file_name(&suggested)
                 .add_filter(
-                    "数据文件",
+                    t!("main.file_dialog_data_file"),
                     &["csv", "json", "parquet", "duckdb", "db", "md"],
                 )
-                .add_filter("所有文件", &["*"])
+                .add_filter(t!("main.file_dialog_all_files"), &["*"])
                 .save_file()
                 .await
                 .map(|handle| handle.path().to_path_buf())
@@ -2808,7 +2856,7 @@ impl AppState {
         }
         let sql = self.sql_input.read(cx).value().trim().to_string();
         if sql.is_empty() {
-            self.export_dialog.error = Some("请先在 SQL 编辑器输入查询语句".to_string());
+            self.export_dialog.error = Some(t!("main.export_empty_sql").to_string());
             cx.notify();
             return;
         }
@@ -2864,11 +2912,14 @@ impl AppState {
                 match result {
                     Ok(result) => {
                         this.export_dialog.error = None;
-                        this.export_dialog.success = Some(format!(
-                            "已导出 {} 行 → {}",
-                            result.rows_exported,
-                            result.path.display()
-                        ));
+                        this.export_dialog.success = Some(
+                            t!(
+                                "main.export_success",
+                                rows = result.rows_exported,
+                                target = result.path.display().to_string()
+                            )
+                            .to_string(),
+                        );
                     }
                     Err(e) => {
                         this.export_dialog.success = None;
@@ -2886,10 +2937,10 @@ impl AppState {
     /// gpui's clipboard API; the log-level button cycles through `LOG_LEVELS`.
     fn render_mcp_dialog(&self, cx: &Context<Self>) -> AnyElement {
         let (status_text, status_color) = match self.mcp.status {
-            McpStatus::Stopped => ("未启动", TEXT_DISABLED),
-            McpStatus::Starting => ("启动中…", 0xe5c07b),
-            McpStatus::Running => ("运行中", 0x4ec97a),
-            McpStatus::Failed => ("启动失败", TEXT_ERROR),
+            McpStatus::Stopped => (t!("main.mcp_status_stopped"), TEXT_DISABLED),
+            McpStatus::Starting => (t!("main.mcp_status_starting"), 0xe5c07b),
+            McpStatus::Running => (t!("main.mcp_status_running"), 0x4ec97a),
+            McpStatus::Failed => (t!("main.mcp_status_failed"), TEXT_ERROR),
         };
 
         let host_value = self.mcp_host_input.read(cx).value().trim().to_string();
@@ -2922,18 +2973,18 @@ impl AppState {
                     .hover(|style| style.bg(rgb(BG_ROW_HOVER)))
                     .on_click(cx.listener(move |this, _, _, cx| this.copy_text(copy.clone(), cx)))
                     .child(div().text_xs().text_color(rgb(TEXT)).child(url))
-                    .child(div().text_xs().text_color(rgb(TEXT_MUTED)).child("复制"))
+                    .child(div().text_xs().text_color(rgb(TEXT_MUTED)).child(t!("main.copy")))
             });
 
         let active = matches!(self.mcp.status, McpStatus::Starting | McpStatus::Running);
         let start_button = Button::new("mcp-start")
-            .label("启动")
+            .label(t!("main.start").to_string())
             .primary()
             .compact()
             .disabled(active)
             .on_click(cx.listener(|this, _, _, cx| this.start_mcp(cx)));
         let stop_button = Button::new("mcp-stop")
-            .label("停止")
+            .label(t!("main.stop").to_string())
             .compact()
             .disabled(!active)
             .on_click(cx.listener(|this, _, _, cx| this.stop_mcp(cx)));
@@ -2962,7 +3013,7 @@ impl AppState {
             Some(text) => div()
                 .text_xs()
                 .text_color(rgb(TEXT_MUTED))
-                .child(format!("已复制: {text}")),
+                .child(t!("main.mcp_copied", text = text).to_string()),
             None => div(),
         };
 
@@ -2985,7 +3036,7 @@ impl AppState {
                     .flex_row()
                     .items_center()
                     .justify_between()
-                    .child(div().text_lg().child("MCP 服务"))
+                    .child(div().text_lg().child(t!("main.mcp_service")))
                     .child(
                         Button::new("mcp-dialog-close")
                             .label("✕")
@@ -2998,7 +3049,7 @@ impl AppState {
                 div()
                     .text_sm()
                     .text_color(rgb(TEXT_MUTED))
-                    .child("HTTP 服务"),
+                    .child(t!("main.http_service")),
             )
             .child(
                 div()
@@ -3027,11 +3078,11 @@ impl AppState {
                             .flex_col()
                             .gap_1()
                             .flex_1()
-                            .child(div().text_xs().text_color(rgb(TEXT_MUTED)).child("Host"))
+                            .child(div().text_xs().text_color(rgb(TEXT_MUTED)).child(t!("main.mcp_host_label")))
                             .child(
                                 Input::new(&self.mcp_host_input)
                                     .id("mcp-host-input")
-                                    .aria_label("MCP Host")
+                                    .aria_label(t!("main.mcp_host_aria").to_string())
                                     .w_full(),
                             ),
                     )
@@ -3041,11 +3092,11 @@ impl AppState {
                             .flex_col()
                             .gap_1()
                             .w(px(110.0))
-                            .child(div().text_xs().text_color(rgb(TEXT_MUTED)).child("端口"))
+                            .child(div().text_xs().text_color(rgb(TEXT_MUTED)).child(t!("main.port_label")))
                             .child(
                                 Input::new(&self.mcp_port_input)
                                     .id("mcp-port-input")
-                                    .aria_label("MCP 端口")
+                                    .aria_label(t!("main.mcp_port_aria").to_string())
                                     .w_full(),
                             ),
                     ),
@@ -3065,7 +3116,7 @@ impl AppState {
                 div()
                     .text_sm()
                     .text_color(rgb(TEXT_MUTED))
-                    .child("stdio 注册（MCP 客户端配置片段）"),
+                    .child(t!("main.mcp_stdio_title")),
             )
             .child(
                 div()
@@ -3082,7 +3133,7 @@ impl AppState {
                     .justify_between()
                     .child(
                         Button::new("mcp-copy-snippet")
-                            .label("复制注册片段")
+                            .label(t!("main.mcp_copy_snippet").to_string())
                             .compact()
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.copy_text(snippet_for_copy.clone(), cx)
@@ -3090,7 +3141,7 @@ impl AppState {
                     )
                     .child(
                         Button::new("mcp-log-level")
-                            .label(format!("日志级别: {log_level}"))
+                            .label(t!("main.mcp_log_level", level = log_level).to_string())
                             .compact()
                             .on_click(cx.listener(|this, _, _, cx| this.cycle_mcp_log_level(cx))),
                     ),
@@ -3105,7 +3156,7 @@ impl AppState {
                     .child(copy_hint)
                     .child(
                         Button::new("mcp-dialog-done")
-                            .label("关闭")
+                            .label(t!("main.close").to_string())
                             .compact()
                             .on_click(cx.listener(|this, _, _, cx| this.close_mcp_dialog(cx))),
                     ),
@@ -3167,11 +3218,11 @@ impl AppState {
 
         let busy = self.export_dialog.busy;
         let submit_label = if busy {
-            "导出中…"
+            t!("main.export_submitting")
         } else if self.export_dialog.success.is_some() {
-            "完成"
+            t!("main.export_done")
         } else {
-            "导出"
+            t!("main.export_submit")
         };
 
         let panel = div()
@@ -3194,7 +3245,7 @@ impl AppState {
                     .flex_row()
                     .items_center()
                     .justify_between()
-                    .child(div().text_lg().child("导出查询结果"))
+                    .child(div().text_lg().child(t!("main.export_dialog_title")))
                     .child(
                         Button::new("export-dialog-close")
                             .label("✕")
@@ -3207,7 +3258,7 @@ impl AppState {
                 div()
                     .text_xs()
                     .text_color(rgb(TEXT_MUTED))
-                    .child("将把 SQL 编辑器中的查询重新执行并写入："),
+                    .child(t!("main.export_dialog_desc")),
             )
             .child(
                 div()
@@ -3219,7 +3270,7 @@ impl AppState {
                 div()
                     .text_xs()
                     .text_color(rgb(TEXT_MUTED))
-                    .child("也可直接输入绝对路径，或点「浏览…」选择任意本地位置。"),
+                    .child(t!("main.export_dialog_abs_hint")),
             )
             .child(
                 div()
@@ -3234,7 +3285,7 @@ impl AppState {
                     .flex()
                     .flex_col()
                     .gap_1()
-                    .child(field_label("文件名"))
+                    .child(field_label(t!("main.export_filename_label")))
                     .child(
                         div()
                             .flex()
@@ -3244,12 +3295,12 @@ impl AppState {
                             .child(
                                 Input::new(&self.export_dialog.filename)
                                     .id("export-filename-input")
-                                    .aria_label("导出文件名")
+                                    .aria_label(t!("main.export_filename_aria").to_string())
                                     .flex_1(),
                             )
                             .child(
                                 Button::new("export-browse")
-                                    .label("浏览…")
+                                    .label(t!("main.browse").to_string())
                                     .compact()
                                     .xsmall()
                                     .on_click(cx.listener(|this, _, window, cx| {
@@ -3260,7 +3311,7 @@ impl AppState {
             )
             .child(
                 Checkbox::new("export-overwrite")
-                    .label("覆盖已存在文件")
+                    .label(t!("main.export_overwrite").to_string())
                     .checked(self.export_dialog.overwrite)
                     .on_click(cx.listener(|this, checked: &bool, _, cx| {
                         this.export_dialog.overwrite = *checked;
@@ -3277,12 +3328,12 @@ impl AppState {
                     .gap_2()
                     .child(
                         Button::new("export-cancel")
-                            .label("取消")
+                            .label(t!("main.cancel").to_string())
                             .on_click(cx.listener(|this, _, _, cx| this.close_export_dialog(cx))),
                     )
                     .child(
                         Button::new("export-submit")
-                            .label(submit_label)
+                            .label(submit_label.to_string())
                             .primary()
                             .disabled(busy)
                             .on_click(cx.listener(|this, _, _, cx| this.submit_export(cx))),
@@ -3307,18 +3358,18 @@ impl AppState {
         let editing = self.dialog.editing_path.is_some();
         let editing_connection = self.dialog.tab == 1 && self.dialog.s3_connection_id.is_some();
         let title = if editing {
-            "编辑数据源"
+            t!("main.dialog_edit_source")
         } else if editing_connection {
-            "编辑 S3 连接"
+            t!("main.dialog_edit_s3_connection")
         } else {
-            "添加数据源"
+            t!("main.dialog_add_source")
         };
         let tab = self.dialog.tab;
         let submit_label = match (tab, editing || editing_connection) {
-            (0, true) => "保存",
-            (0, false) => "添加",
-            (1, true) => "保存",
-            _ => "连接",
+            (0, true) => t!("main.submit_save"),
+            (0, false) => t!("main.submit_add"),
+            (1, true) => t!("main.submit_save"),
+            _ => t!("main.submit_connect"),
         };
 
         let content = if tab == 0 {
@@ -3367,8 +3418,8 @@ impl AppState {
                     .flex()
                     .flex_row()
                     .gap_1()
-                    .child(self.tab_button(0, "文件", cx))
-                    .child(self.tab_button(1, "S3", cx)),
+                    .child(self.tab_button(0, t!("main.tab_file"), cx))
+                    .child(self.tab_button(1, t!("main.tab_s3"), cx)),
             )
             .child(
                 div()
@@ -3390,12 +3441,12 @@ impl AppState {
                     .gap_2()
                     .child(
                         Button::new("dialog-cancel")
-                            .label("取消")
+                            .label(t!("main.cancel").to_string())
                             .on_click(cx.listener(|this, _, _, cx| this.close_dialog(cx))),
                     )
                     .child(
                         Button::new("dialog-submit")
-                            .label(submit_label)
+                            .label(submit_label.to_string())
                             .primary()
                             .on_click(cx.listener(|this, _, window, cx| {
                                 if this.dialog.tab == 0 {
@@ -3476,6 +3527,7 @@ impl Render for AppState {
 gpui_kit::actions!(duckanything, [QuitApp, CloseWindow]);
 
 fn main() {
+    rust_i18n::set_locale(resolve_language(&config_base()));
     gpui_kit::application()
         .with_assets(gpui_kit::assets::Assets)
         .run(|cx| {
@@ -3505,7 +3557,7 @@ fn main() {
                 Ok(config) => (config, None),
                 Err(e) => (
                     DataSourcesConfig::default(),
-                    Some(format!("读取配置失败: {e}")),
+                    Some(t!("main.config_load_failed", error = e).to_string()),
                 ),
             };
             let engine = build_engine(&Config::default(), &config)
@@ -3665,6 +3717,7 @@ mod tests {
 
     #[test]
     fn export_target_name_tests() {
+        rust_i18n::set_locale("zh-CN");
         assert_eq!(
             export_target_name("", ExportFormat::Csv).unwrap_err(),
             "请输入文件名"
@@ -3697,6 +3750,7 @@ mod tests {
 
     #[test]
     fn export_split_absolute_tests() {
+        rust_i18n::set_locale("zh-CN");
         assert_eq!(
             export_split_absolute("/tmp/out", ExportFormat::Csv).unwrap(),
             PathBuf::from("/tmp/out.csv")

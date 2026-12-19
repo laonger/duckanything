@@ -10,6 +10,7 @@ use std::path::Path;
 use duckanything_core::engine::{Engine, MountInfo, MountedFile};
 use duckanything_core::s3::S3Config;
 use duckanything_core::security::Config;
+use rust_i18n::t;
 
 use crate::ds::{
     DataSourcesConfig, MountRecord, S3Section, is_s3_path, s3_section_to_config,
@@ -53,7 +54,7 @@ pub fn classify_path(path: &str) -> PathKind {
 /// rejected; anything else is classified so the caller can auto-switch tabs.
 pub fn validate_path_field(path: &str) -> Result<PathKind, SourceError> {
     if path.trim().is_empty() {
-        return Err(SourceError::Invalid("路径不能为空".to_string()));
+        return Err(SourceError::Invalid(t!("sources.empty_path").to_string()));
     }
     Ok(classify_path(path))
 }
@@ -73,7 +74,11 @@ pub fn template_sql_for_views(views: &[String], view_name: &str) -> String {
         [] => template_sql(view_name),
         [only] => template_sql(only),
         [first, rest @ ..] => {
-            let mut sql = format!("-- 其他视图: {}\n", rest.join(", "));
+            let mut sql = t!(
+                "sources.other_views_comment",
+                views = rest.join(", ")
+            )
+            .to_string();
             sql.push_str(&template_sql(first));
             sql
         }
@@ -103,7 +108,7 @@ impl std::fmt::Display for SourceError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             SourceError::Mount(e) => write!(f, "{e}"),
-            SourceError::Io(e) => write!(f, "写入配置失败: {e}"),
+            SourceError::Io(e) => write!(f, "{}", t!("sources.write_config_failed", error = e)),
             SourceError::Invalid(msg) => write!(f, "{msg}"),
         }
     }
@@ -197,7 +202,7 @@ pub fn remove_mount(
         .mounts
         .iter()
         .position(|r| r.path == path)
-        .ok_or_else(|| SourceError::Invalid(format!("未找到数据源: {path}")))?;
+        .ok_or_else(|| SourceError::Invalid(t!("sources.source_not_found", path = path).to_string()))?;
     cfg.mounts.remove(pos);
     cfg.save_to(base)?;
     Ok(())
@@ -221,7 +226,9 @@ pub fn edit_mount(
         .mounts
         .iter()
         .position(|r| r.path == old_path)
-        .ok_or_else(|| SourceError::Invalid(format!("未找到数据源: {old_path}")))?;
+        .ok_or_else(|| {
+            SourceError::Invalid(t!("sources.source_not_found", path = old_path).to_string())
+        })?;
     let previous_s3 = cfg.mounts[pos].s3.clone();
     if let Some(mounted) = find_by_path(engine, old_path) {
         engine
@@ -383,7 +390,9 @@ pub fn remove_s3_connection(
     id: &str,
 ) -> Result<(Engine, Vec<RestoreOutcome>, Vec<String>), SourceError> {
     if !cfg.s3_connections.iter().any(|s| s.id() == Some(id)) {
-        return Err(SourceError::Invalid(format!("S3 连接不存在: {id}")));
+        return Err(SourceError::Invalid(
+            t!("sources.s3_connection_not_found", id = id).to_string(),
+        ));
     }
     let removed: Vec<String> = cfg
         .mounts
@@ -449,6 +458,7 @@ mod tests {
 
     #[test]
     fn template_sql_for_views_targets_real_views() {
+        rust_i18n::set_locale("zh-CN");
         // Single-view mounts (CSV/JSON/Parquet): same as template_sql.
         assert_eq!(
             template_sql_for_views(&["sales".to_string()], "sales"),

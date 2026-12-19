@@ -22,6 +22,7 @@ use duckanything_core::s3::{
     ENV_S3_URL_STYLE, ENV_S3_USE_SSL, S3Config,
 };
 use duckanything_mcp::server::{EngineSlot, run_http_server_with_engine};
+use rust_i18n::t;
 
 /// Environment variable selecting the log level (see `duckanything_core::logging`).
 pub const LOG_ENV: &str = "DUCKANYTHING_LOG";
@@ -83,10 +84,10 @@ pub fn serve_env(s3: Option<&S3Config>, log_level: &str) -> Vec<(String, String)
 /// Validates the HTTP bind settings: non-blank host, port 1–65535.
 pub fn validate_host_port(host: &str, port: u16) -> Result<(), String> {
     if host.trim().is_empty() {
-        return Err("host 不能为空".to_string());
+        return Err(t!("mcp.empty_host").to_string());
     }
     if port == 0 {
-        return Err("端口必须在 1–65535 之间".to_string());
+        return Err(t!("mcp.invalid_port").to_string());
     }
     Ok(())
 }
@@ -224,7 +225,7 @@ impl McpService {
                     Ok(rt) => rt,
                     Err(e) => {
                         *slot_writer.lock().unwrap_or_else(|e| e.into_inner()) =
-                            Some(format!("创建 tokio runtime 失败: {e}"));
+                            Some(t!("mcp.runtime_failed", error = e).to_string());
                         return;
                     }
                 };
@@ -238,7 +239,7 @@ impl McpService {
                     *slot_writer.lock().unwrap_or_else(|e| e.into_inner()) = Some(e.to_string());
                 }
             })
-            .map_err(|e| format!("启动 MCP 服务线程失败: {e}"))?;
+            .map_err(|e| t!("mcp.thread_spawn_failed", error = e).to_string())?;
         self.shutdown = Some(shutdown_tx);
         self.startup_error = startup_error;
         self.status = McpStatus::Starting;
@@ -273,8 +274,8 @@ impl McpService {
             .unwrap_or_else(|e| e.into_inner())
             .take();
         self.error = Some(match thread_error {
-            Some(e) => format!("MCP 服务启动失败: {e}"),
-            None => "MCP 服务启动失败：5 秒内 /health 未就绪".to_string(),
+            Some(e) => t!("mcp.start_failed", error = e).to_string(),
+            None => t!("mcp.health_timeout").to_string(),
         });
     }
 

@@ -27,19 +27,31 @@ use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyElement, Context, Entity, TextStyleRefinement, Window, div, px, rems, rgb, rgba,
 };
+use rust_i18n::t;
 
 use crate::agent_config::{is_configured, save};
-use crate::{AppState, BG_DIALOG, BG_EDITOR, TEXT, TEXT_ERROR, TEXT_MUTED, field_label, layout};
+use crate::{AppState, BG_DIALOG, BG_EDITOR, TEXT, TEXT_ERROR, TEXT_MUTED, layout};
 
 /// Guide-state copy shown while Base URL or Model is missing.
-pub(crate) const GUIDE_TEXT: &str =
-    "先在 ⚙ Agent 设置 中配置模型 API（Base URL / Key / Model），即可用自然语言查询数据。";
+pub(crate) fn guide_text() -> String {
+    t!("agent.guide_text").to_string()
+}
 
 /// Status line copy when the user asks before mounting any data source.
-pub(crate) const NO_VIEWS_TEXT: &str = "请先在左侧添加数据源";
+pub(crate) fn no_views_text() -> String {
+    t!("agent.no_views").to_string()
+}
 
 /// Status line copy for an empty question submission.
-pub(crate) const EMPTY_QUESTION_TEXT: &str = "请输入问题";
+pub(crate) fn empty_question_text() -> String {
+    t!("agent.empty_question").to_string()
+}
+
+/// Translated field label (same styling as `crate::field_label`, which only
+/// accepts `&'static str`).
+fn field_label(text: impl IntoElement) -> impl IntoElement {
+    div().text_xs().text_color(rgb(TEXT_MUTED)).child(text)
+}
 
 /// Green used for successful agent status lines.
 const TEXT_SUCCESS: u32 = 0x4ec97a;
@@ -132,7 +144,7 @@ pub(crate) fn input_disabled(cfg: &AgentConfig, running: bool) -> bool {
 /// so the guide copy stays visible until settings are saved.
 pub(crate) fn status_line(configured: bool, running: bool, status: Option<&str>) -> String {
     if !configured {
-        return GUIDE_TEXT.to_string();
+        return guide_text();
     }
     match status {
         Some(text) => text.to_string(),
@@ -170,25 +182,30 @@ fn status_color_for(line: &str) -> u32 {
 /// Maps one [`AgentEvent`] to the single-line status text.
 pub(crate) fn status_text_for_event(event: &AgentEvent) -> String {
     match event {
-        AgentEvent::Thinking => "⟳ 正在生成 SQL…".to_string(),
+        AgentEvent::Thinking => t!("agent.status_thinking").to_string(),
         AgentEvent::ToolCall { tool, summary } => match tool.as_str() {
-            "describe_view" => format!("⟳ 正在{summary}…"),
-            "list_views" => "⟳ 正在查看挂载的视图…".to_string(),
+            "describe_view" => t!("agent.status_tool_progress", summary = summary).to_string(),
+            "list_views" => t!("agent.status_list_views").to_string(),
             "submit_sql" if summary.starts_with("SQL 执行失败") => format!("⟳ {summary}…"),
-            "submit_sql" => "⟳ 正在提交 SQL…".to_string(),
+            "submit_sql" => t!("agent.status_submit_sql").to_string(),
             _ => format!("⟳ {summary}"),
         },
         AgentEvent::Repairing { attempt, message } => {
             if message.is_empty() {
-                format!("⟳ 第 {attempt} 次修复…")
+                t!("agent.status_repair", attempt = attempt).to_string()
             } else {
-                format!("⟳ 第 {attempt} 次修复…（{message}）")
+                t!("agent.status_repair_message", attempt = attempt, message = message)
+                    .to_string()
             }
         }
-        AgentEvent::SqlSubmitted { .. } => "⟳ 已生成 SQL，执行中…".to_string(),
+        AgentEvent::SqlSubmitted { .. } => t!("agent.status_sql_submitted").to_string(),
         AgentEvent::Failed { message } => format!("✕ {message}"),
-        AgentEvent::Done { elapsed } => format!("✓ 完成，耗时 {:.1}s", elapsed.as_secs_f64()),
-        AgentEvent::Summarizing => "⟳ 正在总结查询结果…".to_string(),
+        AgentEvent::Done { elapsed } => t!(
+            "agent.status_done",
+            elapsed = format!("{:.1}", elapsed.as_secs_f64())
+        )
+        .to_string(),
+        AgentEvent::Summarizing => t!("agent.status_summarizing").to_string(),
     }
 }
 
@@ -235,9 +252,14 @@ pub(crate) fn outcome_effects(outcome: &AgentOutcome) -> OutcomeEffects {
         AgentOutcome::Exhausted { last_sql, error } => OutcomeEffects {
             editor_sql: Some(last_sql.clone()),
             auto_run: false,
-            status: Some(format!(
-                "✕ SQL 执行失败（修复 {MAX_REPAIRS} 次未成功）: {error} — 可直接在下方编辑器修改后 Run"
-            )),
+            status: Some(
+                t!(
+                    "agent.exhausted",
+                    repairs = MAX_REPAIRS,
+                    error = error
+                )
+                .to_string(),
+            ),
             notification: None,
             show_retry: false,
             summary: None,
@@ -245,9 +267,9 @@ pub(crate) fn outcome_effects(outcome: &AgentOutcome) -> OutcomeEffects {
         AgentOutcome::MaxTurns { text } => {
             let trimmed = text.trim();
             let status = if trimmed.is_empty() {
-                "✕ 模型未提交 SQL，请重试".to_string()
+                t!("agent.max_turns_no_sql").to_string()
             } else {
-                format!("模型未提交 SQL：{trimmed}")
+                t!("agent.max_turns_no_sql_detail", text = trimmed).to_string()
             };
             OutcomeEffects {
                 editor_sql: None,
@@ -312,11 +334,11 @@ impl AgentSettingsForm {
     pub(crate) fn validate(&self) -> Result<AgentConfig, String> {
         let base_url = self.base_url.trim().to_string();
         if base_url.is_empty() {
-            return Err("Base URL 不能为空".to_string());
+            return Err(t!("agent.base_url_required").to_string());
         }
         let model = self.model.trim().to_string();
         if model.is_empty() {
-            return Err("Model 不能为空".to_string());
+            return Err(t!("agent.model_required").to_string());
         }
         Ok(AgentConfig {
             base_url,
@@ -434,11 +456,13 @@ pub(crate) fn render_result_for_summary(result: &QueryResult) -> String {
         );
     }
     let tail = match &result.truncated {
-        Some(truncated) => format!(
-            "（共 {} 行，仅展示前 {} 行）",
-            truncated.total, truncated.returned
-        ),
-        None => format!("（共 {} 行）", result.rows.len()),
+        Some(truncated) => t!(
+            "agent.summary_truncated",
+            total = truncated.total,
+            shown = truncated.returned
+        )
+        .to_string(),
+        None => t!("agent.summary_rows", count = result.rows.len()).to_string(),
     };
     lines.push(tail);
     lines.join("\n")
@@ -465,24 +489,24 @@ impl ToolRuntime for EngineToolRuntime {
             }
         }
         if lines.is_empty() {
-            Ok("当前没有挂载任何视图。".to_string())
+            Ok(t!("agent.tool_list_empty").to_string())
         } else {
-            Ok(format!("已挂载视图:\n{}", lines.join("\n")))
+            Ok(t!("agent.tool_list_views", views = lines.join("\n")).to_string())
         }
     }
 
     fn describe_view(&mut self, view: &str) -> Result<String, String> {
         let desc = self.engine.describe_view(view).map_err(|e| e.to_string())?;
-        let mut out = format!("视图 {} 的列:\n", desc.view_name);
+        let mut out = t!("agent.tool_view_columns", view = desc.view_name).to_string();
         for column in &desc.columns {
             out.push_str(&format!("- {}: {}\n", column.name, column.type_name));
         }
         if self.send_samples {
             let rows = render_sample_rows(&desc);
             if rows.is_empty() {
-                out.push_str("前 3 行样例: （无）\n");
+                out.push_str(&t!("agent.tool_samples_none"));
             } else {
-                out.push_str("前 3 行样例:\n");
+                out.push_str(&t!("agent.tool_samples_header"));
                 for row in rows {
                     out.push_str(&row);
                     out.push('\n');
@@ -494,9 +518,9 @@ impl ToolRuntime for EngineToolRuntime {
 
     fn submit_sql(&mut self, sql: &str) -> Result<String, String> {
         if !is_readonly_sql(sql) {
-            return Err(format!(
-                "SQL 校验失败：只允许单条只读 SELECT/WITH/FROM 查询，拒绝执行写操作或非查询语句: {sql}"
-            ));
+            return Err(
+                t!("agent.sql_validation_failed", sql = sql).to_string(),
+            );
         }
         let result = self.engine.run_query(sql).map_err(|e| e.to_string())?;
         Ok(render_result_for_summary(&result))
@@ -544,22 +568,14 @@ impl AgentUi {
     ) -> Self {
         let question = cx.new(|cx| TextareaState::new(window, cx));
         question.update(cx, |state, cx| {
-            state.set_placeholder(
-                "输入问题，⌘⏎ 提交（例如：上个月销售额最高的前 5 个城市）",
-                window,
-                cx,
-            )
+            state.set_placeholder(t!("agent.question_placeholder").to_string(), window, cx)
         });
         let base_url = cx.new(|cx| InputState::new(window, cx));
         let api_key = cx.new(|cx| InputState::new(window, cx).masked(true));
         let model = cx.new(|cx| InputState::new(window, cx));
         let custom_headers = cx.new(|cx| InputState::new(window, cx));
         custom_headers.update(cx, |state, cx| {
-            state.set_placeholder(
-                "每行一条：名称: 值\nx-opencode-session: sess-123",
-                window,
-                cx,
-            )
+            state.set_placeholder(t!("agent.headers_placeholder").to_string(), window, cx)
         });
         let initial_heights = layout::initial_heights();
         let send_samples = config.send_samples;
@@ -633,12 +649,12 @@ impl AppState {
                 return;
             }
             SubmitDecision::Empty => {
-                self.agent.status = Some(EMPTY_QUESTION_TEXT.to_string());
+                self.agent.status = Some(empty_question_text());
                 cx.notify();
                 return;
             }
             SubmitDecision::NoViews => {
-                self.agent.status = Some(NO_VIEWS_TEXT.to_string());
+                self.agent.status = Some(no_views_text());
                 cx.notify();
                 return;
             }
@@ -792,13 +808,13 @@ impl AppState {
                 self.agent.settings_error = None;
                 // Leaving the guide state: clear any status stored while
                 // unconfigured so the status line starts clean.
-                if self.agent.status.as_deref() == Some(GUIDE_TEXT) {
+                if self.agent.status.as_deref() == Some(guide_text().as_str()) {
                     self.agent.status = None;
                 }
                 cx.notify();
             }
             Err(e) => {
-                let message = format!("保存 Agent 配置失败: {e}");
+                let message = t!("agent.save_config_failed", error = e).to_string();
                 self.agent.settings_error = Some(message.clone());
                 window.push_notification(Notification::error(message), cx);
                 cx.notify();
@@ -816,7 +832,10 @@ impl AppState {
         // generic "✓ 完成" text is replaced by it (the standalone summary
         // block below was removed to avoid showing the text twice).
         let (status, status_color) = match self.agent.summary.as_ref() {
-            Some(summary) => (format!("💡 {summary}"), TEXT_MUTED),
+            Some(summary) => (
+                t!("agent.summary_prefix", summary = summary).to_string(),
+                TEXT_MUTED,
+            ),
             None => {
                 let status = status_line(configured, running, self.agent.status.as_deref());
                 let color = status_color_for(&status);
@@ -835,7 +854,7 @@ impl AppState {
                 div()
                     .text_xs()
                     .text_color(rgb(TEXT_MUTED))
-                    .child("询问 Agent"),
+                    .child(t!("agent.panel_title")),
             )
             .child(
                 div()
@@ -845,7 +864,7 @@ impl AppState {
                     .gap_2()
                     .child(
                         Button::new("agent-settings-open")
-                            .label("⚙ 设置")
+                            .label(t!("agent.settings_button").to_string())
                             .ghost()
                             .xsmall()
                             .compact()
@@ -856,9 +875,9 @@ impl AppState {
                     .child(
                         Button::new("agent-send")
                             .label(if running {
-                                "发送中…".to_string()
+                                t!("agent.sending").to_string()
                             } else {
-                                "➤ 发送 ⌘⏎".to_string()
+                                t!("agent.send").to_string()
                             })
                             .primary()
                             .xsmall()
@@ -898,7 +917,10 @@ impl AppState {
                         .w_full()
                         .min_w_0()
                         .child(
-                            SelectableText::new("agent-status-summary", format!("💡 {summary}"))
+                            SelectableText::new(
+                                "agent-status-summary",
+                                t!("agent.summary_prefix", summary = summary).to_string(),
+                            )
                                 .text_style(TextStyleRefinement {
                                     color: Some(rgb(TEXT_MUTED).into()),
                                     font_size: Some(rems(0.75).into()),
@@ -917,7 +939,7 @@ impl AppState {
         if self.agent.show_retry {
             status_row = status_row.child(
                 Button::new("agent-retry")
-                    .label("重试")
+                    .label(t!("agent.retry").to_string())
                     .compact()
                     .xsmall()
                     .disabled(running || !configured)
@@ -940,7 +962,7 @@ impl AppState {
                     .p_2()
                     .child(
                         Textarea::new(&self.agent.question)
-                            .aria_label("询问 Agent")
+                            .aria_label(t!("agent.panel_title").to_string())
                             .h(px(self.agent.question_height))
                             .w_full()
                             .disabled(disabled),
@@ -1010,7 +1032,7 @@ impl AppState {
                     .flex_row()
                     .items_center()
                     .justify_between()
-                    .child(div().text_lg().child("Agent 设置"))
+                    .child(div().text_lg().child(t!("agent.settings_title")))
                     .child(
                         Button::new("agent-settings-close")
                             .label("✕")
@@ -1019,43 +1041,43 @@ impl AppState {
                             .on_click(cx.listener(|this, _, _, cx| this.close_agent_settings(cx))),
                     ),
             )
-            .child(field_label("Base URL*"))
+            .child(field_label(t!("agent.base_url_label")))
             .child(
                 Input::new(&self.agent.settings.base_url)
                     .id("agent-settings-base-url")
-                    .aria_label("Base URL")
+                    .aria_label(t!("agent.base_url_aria").to_string())
                     .w_full(),
             )
-            .child(field_label("API Key"))
+            .child(field_label(t!("agent.api_key_label")))
             .child(
                 Input::new(&self.agent.settings.api_key)
                     .id("agent-settings-api-key")
-                    .aria_label("API Key")
+                    .aria_label(t!("agent.api_key_label").to_string())
                     .w_full(),
             )
-            .child(field_label("Model*"))
+            .child(field_label(t!("agent.model_label")))
             .child(
                 Input::new(&self.agent.settings.model)
                     .id("agent-settings-model")
-                    .aria_label("Model")
+                    .aria_label(t!("agent.model_aria").to_string())
                     .w_full(),
             )
-            .child(field_label("自定义请求头"))
+            .child(field_label(t!("agent.custom_headers_label")))
             .child(
                 Input::new(&self.agent.settings.custom_headers)
                     .id("agent-settings-custom-headers")
-                    .aria_label("自定义请求头")
+                    .aria_label(t!("agent.custom_headers_label").to_string())
                     .w_full(),
             )
             .child(
                 div()
                     .text_xs()
                     .text_color(rgb(TEXT_MUTED))
-                    .child("每行一条，格式 `名称: 值`（如 x-opencode-session: sess-123），随每次请求发送。留空则不发送额外请求头。"),
+                    .child(t!("agent.custom_headers_hint")),
             )
             .child(
                 Checkbox::new("agent-send-samples")
-                    .label("发送样例数据")
+                    .label(t!("agent.send_samples").to_string())
                     .checked(self.agent.settings.send_samples)
                     .on_click(cx.listener(|this, checked: &bool, _, cx| {
                         this.agent.settings.send_samples = *checked;
@@ -1066,13 +1088,13 @@ impl AppState {
                 div()
                     .text_xs()
                     .text_color(rgb(TEXT_MUTED))
-                    .child("⚠ 开启后，每个视图前 3 行样例将随请求发送到所配置的 API 端点（默认关闭，仅发送视图名与列名/类型）。"),
+                    .child(t!("agent.send_samples_warning")),
             )
             .child(
                 div()
                     .text_xs()
                     .text_color(rgb(TEXT_MUTED))
-                    .child("说明：你的问题与生成的 SQL 会发送到上述端点（功能本身）。配置保存在 ~/.config/duckanything/duckanything.toml。"),
+                    .child(t!("agent.config_note")),
             )
             .child(error_row)
             .child(
@@ -1083,12 +1105,12 @@ impl AppState {
                     .gap_2()
                     .child(
                         Button::new("agent-settings-cancel")
-                            .label("取消")
+                            .label(t!("agent.cancel").to_string())
                             .on_click(cx.listener(|this, _, _, cx| this.close_agent_settings(cx))),
                     )
                     .child(
                         Button::new("agent-settings-save")
-                            .label("保存")
+                            .label(t!("agent.save").to_string())
                             .primary()
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.save_agent_settings(window, cx)
@@ -1159,6 +1181,7 @@ mod tests {
 
     #[test]
     fn ask_dispatches_loop_and_blocks_duplicates_while_running() {
+        rust_i18n::set_locale("zh-CN");
         assert_eq!(
             decide_submit(true, false, true, "上个月销售额最高的前 5 个城市"),
             SubmitDecision::Send
@@ -1202,6 +1225,7 @@ mod tests {
 
     #[test]
     fn render_result_for_summary_includes_rows_and_row_count() {
+        rust_i18n::set_locale("zh-CN");
         use duckanything_core::error::RowLimitExceeded;
         use duckanything_core::format::Cell;
 
@@ -1232,6 +1256,7 @@ mod tests {
 
     #[test]
     fn outcome_exhausted_keeps_last_sql_and_shows_error() {
+        rust_i18n::set_locale("zh-CN");
         let sql = "SELECT moth(date) FROM sales";
         let effects = outcome_effects(&AgentOutcome::Exhausted {
             last_sql: sql.to_string(),
@@ -1249,6 +1274,7 @@ mod tests {
 
     #[test]
     fn outcome_max_turns_shows_text_with_retry() {
+        rust_i18n::set_locale("zh-CN");
         let effects = outcome_effects(&AgentOutcome::MaxTurns {
             text: "我还需要更多信息才能生成 SQL。".to_string(),
         });
@@ -1288,12 +1314,13 @@ mod tests {
 
     #[test]
     fn unconfigured_guide_disables_input_and_shows_copy() {
+        rust_i18n::set_locale("zh-CN");
         let unconfigured = AgentConfig::default();
         assert!(!is_configured(&unconfigured));
         assert!(input_disabled(&unconfigured, false));
         // Guide copy wins even if an older status text is stored.
         let line = status_line(false, false, Some("old status"));
-        assert_eq!(line, GUIDE_TEXT);
+        assert_eq!(line, guide_text());
         assert!(line.contains("⚙ Agent 设置"));
         assert!(line.contains("配置模型 API"));
         assert_eq!(status_tone(&line), StatusTone::Muted);
@@ -1312,11 +1339,12 @@ mod tests {
 
     #[test]
     fn no_views_hint_without_llm_request() {
+        rust_i18n::set_locale("zh-CN");
         assert_eq!(
             decide_submit(true, false, false, "销售额最高的城市"),
             SubmitDecision::NoViews
         );
-        assert_eq!(NO_VIEWS_TEXT, "请先在左侧添加数据源");
+        assert_eq!(no_views_text(), "请先在左侧添加数据源");
         // Empty question is rejected before any view / loop work.
         assert_eq!(
             decide_submit(true, false, true, "   "),
@@ -1420,6 +1448,7 @@ mod tests {
 
     #[test]
     fn tool_runtime_readonly_and_samples_gate() {
+        rust_i18n::set_locale("zh-CN");
         let (_dir, engine) = mounted_engine();
         let mut rt = EngineToolRuntime {
             engine: Arc::clone(&engine),
@@ -1468,6 +1497,7 @@ mod tests {
 
     #[test]
     fn tool_runtime_empty_views() {
+        rust_i18n::set_locale("zh-CN");
         let engine = Engine::new(&Config::default()).unwrap();
         let mut rt = EngineToolRuntime {
             engine: Arc::new(engine),
@@ -1479,6 +1509,7 @@ mod tests {
 
     #[test]
     fn events_stream_drives_status_line_in_order() {
+        rust_i18n::set_locale("zh-CN");
         let events = [
             AgentEvent::Thinking,
             AgentEvent::ToolCall {
@@ -1526,6 +1557,7 @@ mod tests {
 
     #[test]
     fn repair_status_flow_shows_attempt_numbers_and_error_summary() {
+        rust_i18n::set_locale("zh-CN");
         use duckanything_agent::{
             AgentError, AssistantMessage, ChatMessage, LlmClient, ToolCallRequest,
         };
@@ -1644,6 +1676,7 @@ mod tests {
 
     #[test]
     fn error_copy_maps_variants_to_actionable_copy() {
+        rust_i18n::set_locale("zh-CN");
         use duckanything_agent::AgentError;
 
         let unauthorized = error_copy(&AgentError::Unauthorized);
@@ -1706,21 +1739,23 @@ mod tests {
 
     #[test]
     fn guide_state_copy_matches_design() {
+        rust_i18n::set_locale("zh-CN");
         assert_eq!(
-            GUIDE_TEXT,
+            guide_text(),
             "先在 ⚙ Agent 设置 中配置模型 API（Base URL / Key / Model），即可用自然语言查询数据。"
         );
-        assert!(GUIDE_TEXT.starts_with("先在 ⚙ Agent 设置 中配置模型 API"));
-        assert_eq!(NO_VIEWS_TEXT, "请先在左侧添加数据源");
+        assert!(guide_text().starts_with("先在 ⚙ Agent 设置 中配置模型 API"));
+        assert_eq!(no_views_text(), "请先在左侧添加数据源");
 
         // Guide copy wins while unconfigured, regardless of stored/running state.
-        assert_eq!(status_line(false, false, None), GUIDE_TEXT);
+        assert_eq!(status_line(false, false, None), guide_text());
         assert_eq!(
             status_line(false, true, Some("⟳ 正在生成 SQL…")),
-            GUIDE_TEXT
+            guide_text()
         );
         // Once configured, the no-views hint is shown verbatim from status.
-        assert_eq!(status_line(true, false, Some(NO_VIEWS_TEXT)), NO_VIEWS_TEXT);
-        assert_eq!(status_tone(NO_VIEWS_TEXT), StatusTone::Muted);
+        let no_views = no_views_text();
+        assert_eq!(status_line(true, false, Some(&no_views)), no_views);
+        assert_eq!(status_tone(&no_views), StatusTone::Muted);
     }
 }

@@ -118,6 +118,34 @@ pub fn is_configured(cfg: &AgentConfig) -> bool {
     !cfg.base_url.trim().is_empty() && !cfg.model.trim().is_empty()
 }
 
+/// Reads the optional `[ui] language` setting from `base/duckanything.toml`.
+/// Only that key is inspected; malformed files and missing sections/keys
+/// yield `None`.
+pub fn load_language(base: &Path) -> Option<String> {
+    let text = fs::read_to_string(config_path(base)).ok()?;
+    let root: toml::Table = toml::from_str(&text).ok()?;
+    let language = root.get("ui")?.as_table()?.get("language")?.as_str()?.trim();
+    if language.is_empty() {
+        None
+    } else {
+        Some(language.to_string())
+    }
+}
+
+/// Normalizes a language tag (`zh`, `zh-CN`, `zh_CN`, `zh-Hans-CN`, `en`,
+/// `en-US`, …) to one of the shipped locale identifiers (`zh-CN` / `en`).
+/// Unsupported values yield `None` so callers can fall back.
+pub fn normalize_language(tag: &str) -> Option<&'static str> {
+    let normalized = tag.trim().replace('_', "-").to_ascii_lowercase();
+    if normalized == "zh" || normalized.starts_with("zh-") {
+        Some("zh-CN")
+    } else if normalized == "en" || normalized.starts_with("en-") {
+        Some("en")
+    } else {
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -267,5 +295,47 @@ theme = "dark"
 
         cfg.model = "deepseek-chat".to_string();
         assert!(super::is_configured(&cfg));
+    }
+
+    #[test]
+    fn load_language_reads_ui_section() {
+        let dir = tempdir().unwrap();
+        assert_eq!(load_language(dir.path()), None);
+
+        fs::write(
+            config_path(dir.path()),
+            r#"
+[ui]
+language = "zh_CN"
+theme = "dark"
+"#,
+        )
+        .unwrap();
+        assert_eq!(load_language(dir.path()).as_deref(), Some("zh_CN"));
+    }
+
+    #[test]
+    fn load_language_missing_or_invalid_is_none() {
+        let dir = tempdir().unwrap();
+        fs::write(config_path(dir.path()), "[agent]\nmodel = \"m\"\n").unwrap();
+        assert_eq!(load_language(dir.path()), None);
+
+        fs::write(config_path(dir.path()), "[ui]\nlanguage = \"  \"\n").unwrap();
+        assert_eq!(load_language(dir.path()), None);
+
+        fs::write(config_path(dir.path()), "not = [valid toml").unwrap();
+        assert_eq!(load_language(dir.path()), None);
+    }
+
+    #[test]
+    fn normalize_language_tags() {
+        assert_eq!(normalize_language("zh"), Some("zh-CN"));
+        assert_eq!(normalize_language("zh-CN"), Some("zh-CN"));
+        assert_eq!(normalize_language("zh_CN"), Some("zh-CN"));
+        assert_eq!(normalize_language("zh-Hans-CN"), Some("zh-CN"));
+        assert_eq!(normalize_language("en"), Some("en"));
+        assert_eq!(normalize_language("EN_us"), Some("en"));
+        assert_eq!(normalize_language("fr-FR"), None);
+        assert_eq!(normalize_language(""), None);
     }
 }

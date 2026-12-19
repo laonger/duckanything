@@ -117,6 +117,16 @@ pub struct MountedFile {
     pub format: FileFormat,
 }
 
+/// A named S3 connection registered with the engine: its id, optional GUI
+/// display alias, and connection settings (credentials included — callers
+/// exposing connections to clients must pick fields explicitly).
+#[derive(Debug, Clone, PartialEq)]
+pub struct S3Connection {
+    pub id: String,
+    pub alias: Option<String>,
+    pub config: S3Config,
+}
+
 /// One column of a [`DescribeResult`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct ColumnInfo {
@@ -148,10 +158,10 @@ struct EngineInner {
     /// Whether the `httpfs` extension has been loaded on the current
     /// connection (set on the first remote mount; reset by `rebuild`).
     httpfs_loaded: bool,
-    /// Named S3 connections registered by the caller (GUI): `(id, config)`.
+    /// Named S3 connections registered by the caller (GUI).
     /// The engine-wide `s3` config stays the unscoped default; each registered
     /// connection gets a bucket-scoped DuckDB secret when a bucket is bound.
-    s3_connections: Vec<(String, S3Config)>,
+    s3_connections: Vec<S3Connection>,
     /// Bucket → registered connection id (populated by `mount_s3_file`).
     s3_buckets: HashMap<String, String>,
     /// Scoped secrets need (re)applying to the current connection.
@@ -297,17 +307,38 @@ impl Engine {
         id: &str,
         config: S3Config,
     ) -> Result<(), DuckAnythingError> {
+        self.register_s3_connection_with_alias(id, None, config)
+    }
+
+    /// Like [`Self::register_s3_connection`] but also stores a display alias
+    /// (blank aliases are treated as absent). The alias is purely a label:
+    /// the engine never uses it for routing or credentials.
+    pub fn register_s3_connection_with_alias(
+        &self,
+        id: &str,
+        alias: Option<&str>,
+        config: S3Config,
+    ) -> Result<(), DuckAnythingError> {
         let id = id.trim();
         if id.is_empty() {
             return Err(DuckAnythingError::Config(
                 "S3 connection id must not be empty".to_string(),
             ));
         }
+        let alias = alias
+            .map(str::trim)
+            .filter(|a| !a.is_empty())
+            .map(str::to_string);
         let mut guard = self.inner.lock().unwrap();
-        if let Some(slot) = guard.s3_connections.iter_mut().find(|(c, _)| c == id) {
-            slot.1 = config;
+        if let Some(slot) = guard.s3_connections.iter_mut().find(|c| c.id == id) {
+            slot.alias = alias;
+            slot.config = config;
         } else {
-            guard.s3_connections.push((id.to_string(), config));
+            guard.s3_connections.push(S3Connection {
+                id: id.to_string(),
+                alias,
+                config,
+            });
         }
         guard.s3_secrets_dirty = true;
         Ok(())
@@ -319,8 +350,13 @@ impl Engine {
         guard
             .s3_connections
             .iter()
-            .find(|(c, _)| c == id)
-            .map(|(_, config)| config.clone())
+            .find(|c| c.id == id)
+            .map(|c| c.config.clone())
+    }
+
+    /// All registered named S3 connections, in registration order.
+    pub fn s3_connections(&self) -> Vec<S3Connection> {
+        self.inner.lock().unwrap().s3_connections.clone()
     }
 
     /// Binds an S3 bucket to a registered connection id so that any path under
@@ -338,11 +374,7 @@ impl Engine {
             ));
         }
         let mut guard = self.inner.lock().unwrap();
-        if !guard
-            .s3_connections
-            .iter()
-            .any(|(id, _)| id == connection_id)
-        {
+        if !guard.s3_connections.iter().any(|c| c.id == connection_id) {
             return Err(DuckAnythingError::Config(format!(
                 "unknown S3 connection '{connection_id}'"
             )));
@@ -974,6 +1006,11 @@ impl Engine {
         }
         self.ensure_remote_allowed()?;
         if pattern.starts_with("s3://") && config.is_configured() {
+            // Bind the bucket to this connection so a follow-up run_sql with
+            // the listed s3:// path uses the same credentials.
+            if let Ok((bucket, _, _)) = split_s3_pattern(pattern) {
+                self.bind_s3_bucket(&bucket, connection_id)?;
+            }
             return self.list_s3_remote_files_with(&config, pattern, limit);
         }
         self.glob_remote_files(pattern, limit)
@@ -1014,9 +1051,9 @@ impl Engine {
         if let Ok((bucket, _, _)) = split_s3_pattern(pattern) {
             let guard = self.inner.lock().unwrap();
             if let Some(conn_id) = guard.s3_buckets.get(&bucket)
-                && let Some((_, config)) = guard.s3_connections.iter().find(|(id, _)| id == conn_id)
+                && let Some(conn) = guard.s3_connections.iter().find(|c| c.id == *conn_id)
             {
-                return config.clone();
+                return conn.config.clone();
             }
         }
         self.s3.clone()
@@ -1167,8 +1204,12 @@ impl Engine {
             let Some(conn_id) = guard.s3_buckets.get(bucket) else {
                 continue;
             };
-            if let Some((_, config)) = guard.s3_connections.iter().find(|(id, _)| id == conn_id) {
-                out.extend(crate::s3::scoped_secret_statements(conn_id, config, bucket));
+            if let Some(conn) = guard.s3_connections.iter().find(|c| c.id == *conn_id) {
+                out.extend(crate::s3::scoped_secret_statements(
+                    conn_id,
+                    &conn.config,
+                    bucket,
+                ));
             }
         }
         out
@@ -3760,6 +3801,27 @@ mod tests {
         };
         engine.register_s3_connection("a", a.clone()).unwrap();
         engine.register_s3_connection("b", b.clone()).unwrap();
+        engine
+            .register_s3_connection_with_alias("c", Some("  Prod S3  "), a.clone())
+            .unwrap();
+        let listed = engine.s3_connections();
+        assert_eq!(listed.len(), 3);
+        assert_eq!(listed[2].id, "c");
+        assert_eq!(listed[2].alias.as_deref(), Some("Prod S3"));
+        assert_eq!(listed[2].config.endpoint.as_deref(), Some("http://a:9000"));
+        // A blank alias is stored as absent.
+        engine
+            .register_s3_connection_with_alias("c", Some("   "), a.clone())
+            .unwrap();
+        assert!(
+            engine
+                .s3_connections()
+                .iter()
+                .find(|c| c.id == "c")
+                .unwrap()
+                .alias
+                .is_none()
+        );
         assert_eq!(engine.s3_connection_config("a"), Some(a.clone()));
         assert_eq!(engine.s3_connection_config("b"), Some(b.clone()));
         assert!(engine.s3_connection_config("nope").is_none());

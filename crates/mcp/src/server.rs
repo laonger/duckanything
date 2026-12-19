@@ -19,6 +19,9 @@ use rust_mcp_sdk::{
 };
 
 use crate::tools::DuckTools;
+use duckanything_core::datasources::{
+    DataSourcesConfig, build_engine, config_base, restore_mounts,
+};
 use duckanything_core::engine::Engine;
 use duckanything_core::error::DuckAnythingError;
 use duckanything_core::security::Config;
@@ -93,11 +96,10 @@ impl ServerHandler for DuckServerHandler {
         let tool: DuckTools = DuckTools::try_from(params).map_err(CallToolError::new)?;
         let engine = self.engine.get();
         let result = match tool {
-            DuckTools::LoadFileTool(t) => t.call_tool(&engine).await,
+            DuckTools::ListDatasetsTool(t) => t.call_tool(&engine).await,
             DuckTools::DescribeTool(t) => t.call_tool(&engine).await,
             DuckTools::RunSqlTool(t) => t.call_tool(&engine).await,
             DuckTools::ListFilesTool(t) => t.call_tool(&engine).await,
-            DuckTools::ExportDataTool(t) => t.call_tool(&engine).await,
         };
         Ok(ServerResult::CallToolResult(result))
     }
@@ -131,6 +133,17 @@ impl ServerHandler for DuckServerHandler {
     }
 }
 
+/// Server-level instructions shared by the legacy `initialize` result and
+/// `ServerDetails::instructions`.
+fn server_instructions() -> &'static str {
+    "Mount local CSV/JSON/Parquet files as DuckDB views, then run read-only SQL.\n\
+     Views use the file stem as the name (e.g. /tmp/sales.csv → FROM sales).\n\
+     Queries have a wall-clock timeout (default 30s); pass timeout_secs on run_sql for heavier scans.\n\
+     Columns are typed (BIGINT/VARCHAR/TIMESTAMP/...): use describe first to check types before functions like date_diff (needs TIMESTAMP/DATE, not BIGINT).\n\
+     count(DISTINCT ...) over high-cardinality columns on large files is slow; prefer approx_count_distinct.\n\
+     S3/MinIO data is accessed through the same tools: list_files discovers s3:// paths (s3://<alias>/<bucket>/<prefix>), then run_sql queries them with read_parquet / read_csv_auto / read_json_auto. The server holds the S3 credentials; never write Python, S3 SDK code, or shell commands to connect to MinIO."
+}
+
 /// Build a legacy (pre-2026) `initialize` result: protocol version echoed
 /// from the client's request, tools-only capabilities and our server info.
 /// Serialized via `GenericResult`'s flattened `extra` map, so the JSON-RPC
@@ -153,7 +166,7 @@ fn legacy_initialize_result(request: &CustomRequest) -> GenericResult {
             "version": env!("CARGO_PKG_VERSION"),
             "title": "DuckAnything",
         },
-        "instructions": "Mount local CSV/JSON/Parquet files as DuckDB views, then run read-only SQL.",
+        "instructions": server_instructions(),
     })
     .as_object()
     .expect("literal json object")
@@ -181,20 +194,42 @@ fn build_server_details() -> ServerDetails {
             ..Default::default()
         },
         meta: None,
-        instructions: Some(
-            "Mount local CSV/JSON/Parquet files as DuckDB views, then run read-only SQL.\n\
-             Views use the file stem as the name (e.g. /tmp/sales.csv → FROM sales).\n\
-             Queries have a wall-clock timeout (default 30s); pass timeout_secs on run_sql for heavier scans.\n\
-             Columns are typed (BIGINT/VARCHAR/TIMESTAMP/...): use describe first to check types before functions like date_diff (needs TIMESTAMP/DATE, not BIGINT).\n\
-             count(DISTINCT ...) over high-cardinality columns on large files is slow; prefer approx_count_distinct."
-                .into(),
-        ),
+        instructions: Some(server_instructions().into()),
     }
+}
+
+/// Builds the standalone server's engine, restoring persisted mounts and S3
+/// connections from `data_sources.toml`. A missing/unreadable config falls
+/// back to defaults; individual mount failures are logged and skipped (the
+/// records stay in the file).
+fn engine_from_config(config: &Config) -> Result<Arc<Engine>, DuckAnythingError> {
+    engine_from_base(config, &config_base())
+}
+
+/// Testable core of [`engine_from_config`] with an injected config base.
+fn engine_from_base(
+    config: &Config,
+    base: &std::path::Path,
+) -> Result<Arc<Engine>, DuckAnythingError> {
+    let cfg = match DataSourcesConfig::load_from(base) {
+        Ok(cfg) => cfg,
+        Err(e) => {
+            tracing::warn!("failed to load data_sources.toml: {e}");
+            DataSourcesConfig::default()
+        }
+    };
+    let engine = build_engine(config, &cfg)?;
+    for outcome in restore_mounts(&engine, &cfg) {
+        if let Some(error) = outcome.error {
+            tracing::warn!(path = %outcome.record.path, "failed to restore mount: {error}");
+        }
+    }
+    Ok(Arc::new(engine))
 }
 
 /// Build and run the MCP server over stdio until the client disconnects.
 pub async fn run_server(config: &Config) -> Result<(), DuckAnythingError> {
-    let engine = Arc::new(Engine::new(config)?);
+    let engine = engine_from_config(config)?;
     let handler = DuckServerHandler::new(engine);
 
     let transport = StdioTransport::new(TransportOptions::default())
@@ -216,14 +251,15 @@ pub async fn run_server(config: &Config) -> Result<(), DuckAnythingError> {
 
 /// Build and run the MCP server over HTTP: Streamable HTTP at `/mcp` and SSE at `/sse`.
 ///
-/// Convenience wrapper that creates a fresh engine (standalone `serve` binary).
-/// The GUI embeds the server with [`run_http_server_with_engine`] instead.
+/// Convenience wrapper that creates an engine from `data_sources.toml`
+/// (standalone `serve` binary). The GUI embeds the server with
+/// [`run_http_server_with_engine`] instead.
 pub async fn run_http_server(
     config: &Config,
     host: &str,
     port: u16,
 ) -> Result<(), DuckAnythingError> {
-    let engine = Arc::new(Engine::new(config)?);
+    let engine = engine_from_config(config)?;
     let slot = EngineSlot::new(engine);
     // Never fires: the standalone server runs until the process exits.
     let (_shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
@@ -313,6 +349,44 @@ mod tests {
     use super::*;
     use duckanything_core::format::Format;
 
+    /// Standalone `serve` restores persisted mounts and S3 connections.
+    #[tokio::test]
+    async fn engine_from_base_restores_mounts_and_s3_connections() {
+        use duckanything_core::datasources::{MountRecord, S3Section};
+
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join("config");
+        let csv = dir.path().join("sales.csv");
+        std::fs::write(&csv, "id,amount\n1,10\n").unwrap();
+
+        let cfg = DataSourcesConfig {
+            mounts: vec![MountRecord {
+                path: csv.to_string_lossy().into_owned(),
+                alias: Some("sales_alias".to_string()),
+                s3: None,
+            }],
+            s3_connections: vec![S3Section {
+                id: Some("conn1".to_string()),
+                alias: Some("local".to_string()),
+                endpoint: Some("http://127.0.0.1:9000".to_string()),
+                access_key_id: Some("k".to_string()),
+                secret_access_key: Some("s".to_string()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        cfg.save_to(&base).unwrap();
+
+        let engine = engine_from_base(&Config::default(), &base).unwrap();
+        let views = engine.list_views();
+        assert_eq!(views.len(), 1);
+        assert_eq!(views[0].view_name, "sales_alias");
+        let conns = engine.s3_connections();
+        assert_eq!(conns.len(), 1);
+        assert_eq!(conns[0].id, "conn1");
+        assert_eq!(conns[0].alias.as_deref(), Some("local"));
+    }
+
     /// End-to-end smoke (MCP boundary excluded): mount CSV -> run_query -> json.
     #[tokio::test]
     async fn mount_query_json_pipeline() {
@@ -343,10 +417,12 @@ mod tests {
     /// Smoke test: the HTTP server actually binds and listens on the given port.
     #[tokio::test]
     async fn http_server_binds_and_listens() {
-        let config = Config::default();
         let port = 18923u16;
         let task = tokio::spawn(async move {
-            let _ = run_http_server(&config, "127.0.0.1", port).await;
+            let (_tx, rx) = tokio::sync::watch::channel(false);
+            let engine = Arc::new(Engine::new(&Config::default()).expect("engine"));
+            let _ =
+                run_http_server_with_engine(EngineSlot::new(engine), "127.0.0.1", port, rx).await;
         });
 
         // Give the server a moment to bind the listener.
@@ -368,10 +444,12 @@ mod tests {
     async fn http_server_accepts_requests_without_mcp_method_header() {
         use std::io::{Read, Write};
 
-        let config = Config::default();
         let port = 18924u16;
         let task = tokio::spawn(async move {
-            let _ = run_http_server(&config, "127.0.0.1", port).await;
+            let (_tx, rx) = tokio::sync::watch::channel(false);
+            let engine = Arc::new(Engine::new(&Config::default()).expect("engine"));
+            let _ =
+                run_http_server_with_engine(EngineSlot::new(engine), "127.0.0.1", port, rx).await;
         });
 
         // Wait until the listener is up (poll up to ~5s).
@@ -431,8 +509,16 @@ mod tests {
             "expected 200 OK, got: {response}"
         );
         assert!(
-            response.contains("load_file"),
-            "expected load_file tool in response, got: {response}"
+            response.contains("list_datasets"),
+            "expected list_datasets tool in response, got: {response}"
+        );
+        assert!(
+            !response.contains("load_file"),
+            "load_file should no longer be exposed, got: {response}"
+        );
+        assert!(
+            !response.contains("export_data"),
+            "export_data should no longer be exposed, got: {response}"
         );
         assert!(
             response.contains("run_sql"),

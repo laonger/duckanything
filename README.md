@@ -61,7 +61,7 @@ duckanything-gui
 
 The "MCP Service" button at the bottom of the sidebar opens the panel: fill in the address and port, then click "Start". Once running, the panel shows the service endpoint plus a JSON snippet you can paste straight into your MCP client configuration.
 
-The MCP service shares the same data sources as the GUI: whatever you mount or remove in the UI is what AI clients see when they query through the tools. AI can list data sources, inspect table schemas, run read-only SQL, and export results to files.
+The MCP service shares the same data sources as the GUI: whatever you mount or remove in the UI is what AI clients see when they query through the tools. AI can list data sources with their views and columns, inspect table schemas, run read-only SQL, and list files in remote S3/MinIO buckets. The standalone `duckanything serve` command (stdio or HTTP) restores the same persisted data sources and S3 connections from `data_sources.toml` on startup.
 
 ## Configuration
 

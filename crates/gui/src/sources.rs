@@ -7,7 +7,9 @@
 
 use std::path::Path;
 
+pub use duckanything_core::datasources::{RestoreOutcome, build_engine, restore_mounts};
 use duckanything_core::engine::{Engine, MountInfo, MountedFile};
+#[cfg(test)]
 use duckanything_core::s3::S3Config;
 use duckanything_core::security::Config;
 use rust_i18n::t;
@@ -113,6 +115,12 @@ impl std::fmt::Display for SourceError {
 impl From<std::io::Error> for SourceError {
     fn from(e: std::io::Error) -> Self {
         SourceError::Io(e)
+    }
+}
+
+impl From<duckanything_core::error::DuckAnythingError> for SourceError {
+    fn from(e: duckanything_core::error::DuckAnythingError) -> Self {
+        SourceError::Mount(e)
     }
 }
 
@@ -244,59 +252,6 @@ pub fn edit_mount(
     Ok(info)
 }
 
-/// One replayed mount from `data_sources.toml` at startup (or after an S3
-/// rebuild). Failed items stay in the config so a temporary outage does not
-/// lose settings.
-#[derive(Debug)]
-pub struct RestoreOutcome {
-    pub record: MountRecord,
-    pub mounted: Option<MountInfo>,
-    pub error: Option<String>,
-}
-
-impl RestoreOutcome {
-    pub fn ok(&self) -> bool {
-        self.error.is_none()
-    }
-}
-
-/// Replays all `[[mounts]]` records in order against `engine`. Records are
-/// never removed on failure (§4.5: 不自动删除).
-///
-/// A record whose `s3` names a registered connection mounts through that
-/// connection (its bucket gets a scoped secret); a missing or unregistered
-/// connection falls back to `Engine::mount_file` (engine-wide default).
-pub fn restore_mounts(engine: &Engine, cfg: &DataSourcesConfig) -> Vec<RestoreOutcome> {
-    cfg.mounts
-        .iter()
-        .cloned()
-        .map(|record| {
-            let result = match record
-                .s3
-                .as_deref()
-                .filter(|id| is_s3_path(&record.path) && engine.s3_connection_config(id).is_some())
-            {
-                Some(conn_id) => {
-                    engine.mount_s3_file(Path::new(&record.path), record.alias.as_deref(), conn_id)
-                }
-                None => engine.mount_file(Path::new(&record.path), record.alias.as_deref()),
-            };
-            match result {
-                Ok(info) => RestoreOutcome {
-                    record,
-                    mounted: Some(info),
-                    error: None,
-                },
-                Err(e) => RestoreOutcome {
-                    record,
-                    mounted: None,
-                    error: Some(e.to_string()),
-                },
-            }
-        })
-        .collect()
-}
-
 /// Whether an S3 connection change requires an engine rebuild: true when the
 /// new effective config differs from the engine's current one.
 #[cfg(test)]
@@ -306,33 +261,6 @@ pub fn needs_rebuild(current: &S3Config, next: Option<&S3Config>) -> bool {
         None => *current != empty,
         Some(next) => next != current,
     }
-}
-
-/// Builds an engine from a multi-connection config: the first configured
-/// connection becomes the engine-wide default (`new_with_s3`), and every
-/// configured connection is registered by id so mounts can bind buckets to
-/// their own scoped secrets. Connections without an endpoint are skipped.
-pub fn build_engine(
-    engine_config: &Config,
-    cfg: &DataSourcesConfig,
-) -> Result<Engine, SourceError> {
-    let connections: Vec<(String, S3Config)> = cfg
-        .s3_connections
-        .iter()
-        .filter_map(|section| {
-            let id = section.id()?.to_string();
-            let config = s3_section_to_config(section)?;
-            Some((id, config))
-        })
-        .collect();
-    let default = connections.first().map(|(_, config)| config.clone());
-    let engine = Engine::new_with_s3(engine_config, default).map_err(SourceError::Mount)?;
-    for (id, config) in connections {
-        engine
-            .register_s3_connection(&id, config)
-            .map_err(SourceError::Mount)?;
-    }
-    Ok(engine)
 }
 
 /// Applies an S3 connection change from the S3 dialog tab (create or edit a
@@ -619,6 +547,14 @@ mod tests {
             Some("http://127.0.0.1:9000")
         );
         assert!(engine2.s3_connection_config("测试 MinIO").is_some());
+        let registered = engine2.s3_connections();
+        assert_eq!(registered.len(), 1);
+        assert_eq!(registered[0].id, "测试 MinIO");
+        assert_eq!(registered[0].alias.as_deref(), Some("测试 MinIO"));
+        assert_eq!(
+            registered[0].config.endpoint.as_deref(),
+            Some("http://127.0.0.1:9000")
+        );
         assert!(outcomes.iter().all(|o| o.ok()));
         assert_eq!(
             engine2

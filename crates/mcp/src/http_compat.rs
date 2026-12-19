@@ -206,10 +206,10 @@ mod tests {
 
     #[test]
     fn extracts_method_and_name_for_tools_call() {
-        let body = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"load_file","arguments":{}}}"#;
+        let body = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"list_datasets","arguments":{}}}"#;
         let (method, name) = sep2243_headers_from_body(body).unwrap();
         assert_eq!(method, "tools/call");
-        assert_eq!(name.as_deref(), Some("load_file"));
+        assert_eq!(name.as_deref(), Some("list_datasets"));
     }
 
     #[test]

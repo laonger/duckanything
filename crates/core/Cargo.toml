@@ -8,7 +8,9 @@ description = "DuckDB-backed read-only query engine for CSV/JSON/Parquet/SQLite 
 [dependencies]
 duckdb = { version = "1.20001.0", features = ["bundled", "json", "parquet"] }
 rusqlite = { version = "0.43.0", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+toml = "0.8"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 ureq = { version = "3", default-features = false, features = ["rustls"] }

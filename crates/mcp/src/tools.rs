@@ -1,7 +1,7 @@
 //! Wave 4 Lane A: MCP tool definitions and dispatch.
 //!
-//! Five tools are exposed to MCP clients — `load_file`, `describe`, `run_sql`,
-//! `list_files` and `export_data` — all backed by the synchronous [`Engine`]
+//! Four tools are exposed to MCP clients — `list_datasets`, `describe`,
+//! `run_sql` and `list_files` — all backed by the synchronous [`Engine`]
 //! API. Every tool returns a uniform JSON envelope as its single text block:
 //!
 //! ```json
@@ -23,16 +23,14 @@
 
 #![allow(dead_code)]
 
-use std::path::Path;
 use std::sync::Arc;
 
 use rust_mcp_sdk::macros::{JsonSchema, mcp_tool};
 use rust_mcp_sdk::schema::{CallToolResult, TextContent};
 use rust_mcp_sdk::tool_box;
 
-use duckanything_core::engine::{Engine, FileFormat};
+use duckanything_core::engine::{Engine, FileFormat, S3Connection};
 use duckanything_core::error::DuckAnythingError;
-use duckanything_core::export::{ExportFormat, ExportOptions};
 use duckanything_core::format::{Cell, Format, format_result};
 
 /// Default row limit for `run_sql` when the caller does not pass `max_rows`.
@@ -51,68 +49,84 @@ const MAX_TOOL_TIMEOUT_SECS: u64 = 600;
 // Tools
 // ---------------------------------------------------------------------------
 
-/// Mounts a local data file (CSV, JSON, or Parquet) as a read-only view that
-/// can be queried with `run_sql`.
+/// Lists datasets currently available for querying (mounted views), including
+/// each view's column names and types.
 #[mcp_tool(
-    name = "load_file",
-    description = "Mounts a local data file (CSV, JSON, Parquet, or SQLite) as read-only view(s) that can be queried with run_sql. A SQLite file materializes every user table as `<prefix>_<table>` views; the response lists all queryable view names",
-    title = "Load File",
+    name = "list_datasets",
+    description = "Lists datasets currently available for querying (mounted views). Each entry has the mount's view names, source file path, format, and column names/types. metadata.s3_connections lists the registered S3 connections (id, alias, endpoint; credentials omitted). Use the returned view names with run_sql. S3/MinIO buckets and objects are browsed with list_files, not listed here unless mounted.",
+    title = "List Datasets",
     idempotent_hint = true,
     destructive_hint = false,
     open_world_hint = false,
     read_only_hint = true
 )]
 #[derive(Debug, ::serde::Deserialize, ::serde::Serialize, JsonSchema)]
-pub struct LoadFileTool {
-    /// Path to the data file to mount as a view (csv, json, parquet, or sqlite).
-    file: String,
-    /// Optional view name; defaults to the file stem when omitted. For SQLite
-    /// files it is the prefix of the materialized `<prefix>_<table>` views.
-    alias: Option<String>,
-}
+pub struct ListDatasetsTool {}
 
-impl LoadFileTool {
+impl ListDatasetsTool {
     pub async fn call_tool(&self, engine: &Arc<Engine>) -> CallToolResult {
-        let file = self.file.clone();
-        let alias = self.alias.clone();
         let engine = Arc::clone(engine);
         tokio::task::spawn_blocking(move || {
-            tracing::debug!(tool = "load_file", file = %file, alias = ?alias, "call_tool");
-            let info = match engine.mount_file(Path::new(&file), alias.as_deref()) {
-                Ok(info) => info,
-                Err(err) => {
-                    tracing::warn!(tool = "load_file", error = %err, "call_tool failed");
-                    return envelope_err(&err);
-                }
-            };
-            // Supplement the mount result with column name/type info for the
-            // primary view (first materialized view for SQLite mounts).
-            let primary = info
-                .views
-                .first()
-                .cloned()
-                .unwrap_or_else(|| info.view_name.clone());
-            let columns = match engine.describe_view(&primary) {
-                Ok(desc) => desc
-                    .columns
-                    .iter()
-                    .map(|c| {
-                        serde_json::json!({
-                            "name": c.name,
-                            "type": c.type_name,
+            tracing::debug!(tool = "list_datasets", "call_tool");
+            let mounts = engine.list_views();
+            let data = mounts
+                .iter()
+                .map(|m| {
+                    let views = m
+                        .views
+                        .iter()
+                        .map(|view| {
+                            let columns = match engine.describe_view(view) {
+                                Ok(desc) => desc
+                                    .columns
+                                    .iter()
+                                    .map(|c| {
+                                        serde_json::json!({
+                                            "name": c.name,
+                                            "type": c.type_name,
+                                        })
+                                    })
+                                    .collect::<Vec<_>>(),
+                                Err(err) => {
+                                    tracing::warn!(
+                                        tool = "list_datasets",
+                                        view = %view,
+                                        error = %err,
+                                        "describe_view failed while listing datasets"
+                                    );
+                                    Vec::new()
+                                }
+                            };
+                            serde_json::json!({
+                                "name": view,
+                                "columns": columns,
+                            })
                         })
+                        .collect::<Vec<_>>();
+                    serde_json::json!({
+                        "view_name": m.view_name,
+                        "file_path": m.file_path.to_string_lossy(),
+                        "format": format_str(&m.format),
+                        "views": views,
                     })
-                    .collect::<Vec<_>>(),
-                Err(_) => Vec::new(),
-            };
-            let data = serde_json::json!({
-                "view_name": info.view_name,
-                "views": info.views,
-                "file_path": info.file_path.to_string_lossy(),
-                "format": format_str(&info.format),
+                })
+                .collect::<Vec<_>>();
+            let s3_connections = engine
+                .s3_connections()
+                .iter()
+                .map(|conn| {
+                    serde_json::json!({
+                        "id": conn.id,
+                        "alias": conn.alias,
+                        "endpoint": conn.config.endpoint,
+                    })
+                })
+                .collect::<Vec<_>>();
+            let metadata = serde_json::json!({
+                "count": data.len(),
+                "s3_connections": s3_connections,
             });
-            let metadata = serde_json::json!({ "columns": columns });
-            envelope_ok(data, metadata)
+            envelope_ok(serde_json::Value::Array(data), metadata)
         })
         .await
         .unwrap_or_else(|join_err| envelope_err_msg(format!("tool execution panicked: {join_err}")))
@@ -122,7 +136,7 @@ impl LoadFileTool {
 /// Describes a mounted view: column names, DuckDB types, and sample values.
 #[mcp_tool(
     name = "describe",
-    description = "Describes a mounted view: column names, DuckDB types, and up to three sample values per column",
+    description = "Describes a mounted view (a view name from list_datasets): column names, DuckDB types, and up to three sample values per column. Works only on mounted views; for S3/MinIO files not mounted, find paths with list_files and inspect them with run_sql (e.g. SELECT * FROM read_parquet('s3://bucket/key') LIMIT 0 or read_csv_auto('s3://bucket/key') LIMIT 0). All S3/MinIO access goes through these MCP tools with server-side credentials — do not write Python or S3 SDK code to connect to MinIO.",
     title = "Describe View",
     idempotent_hint = true,
     destructive_hint = false,
@@ -171,7 +185,7 @@ impl DescribeTool {
 /// Runs a read-only SQL query (SELECT/WITH/FROM) against mounted views.
 #[mcp_tool(
     name = "run_sql",
-    description = "Runs a read-only SQL query (SELECT/WITH/FROM) against the mounted views",
+    description = "Runs a read-only SQL query (SELECT/WITH/FROM) in DuckDB against mounted views and S3/MinIO objects. S3 data is queried directly with DuckDB table functions on s3:// paths, e.g. SELECT * FROM read_parquet('s3://bucket/prefix/*.parquet'), read_csv_auto('s3://bucket/file.csv'), read_json_auto('s3://bucket/file.json'), or glob('s3://bucket/*.csv'). Use list_files to discover s3:// paths (s3://<alias>/<bucket>/<prefix>) and list_datasets for mounted view names. The server holds the S3 credentials and applies them automatically — do not write Python, S3 SDK code, or shell commands to access MinIO/S3. One SQL statement per call.",
     title = "Run SQL",
     idempotent_hint = true,
     destructive_hint = false,
@@ -238,7 +252,7 @@ impl RunSqlTool {
             // The formatted text is JSON; parse it back so `data` is a real
             // JSON array. If parsing ever fails, fall back to the raw string.
             let data = serde_json::from_str::<serde_json::Value>(&formatted)
-                .unwrap_or_else(|_| serde_json::Value::String(formatted));
+                .unwrap_or(serde_json::Value::String(formatted));
 
             let truncated = result.truncated.as_ref();
             let mut metadata = serde_json::Map::new();
@@ -274,10 +288,12 @@ impl RunSqlTool {
     }
 }
 
-/// Lists mounted views, or the contents of a remote (S3/MinIO) prefix.
+/// Lists object paths matching a remote (S3/MinIO) glob pattern, or lists
+/// the buckets on the endpoint when `path` is `s3://` / `s3://<alias>`.
+/// Does not mount or query files.
 #[mcp_tool(
     name = "list_files",
-    description = "Lists mounted views; or, when `path` is given, lists object paths matching a remote glob pattern (s3://bucket/prefix/ or with * wildcards) in an S3/MinIO bucket via DuckDB httpfs",
+    description = "Lists object paths matching a glob pattern in a remote S3/MinIO bucket via DuckDB httpfs. Pass path \"s3://\" to list the buckets on the default endpoint, or \"s3://<alias>\" (an S3 connection alias or id from list_datasets metadata.s3_connections) to list that connection's buckets; \"s3://<alias>/<bucket>/<prefix>\" lists objects in that bucket via the alias's connection. Returned s3:// paths can be queried directly with run_sql (read_parquet / read_csv_auto / read_json_auto) — no Python or S3 SDK code is needed. Does not mount or query files; use list_datasets to see datasets already mounted.",
     title = "List Files",
     idempotent_hint = true,
     destructive_hint = false,
@@ -286,202 +302,98 @@ impl RunSqlTool {
 )]
 #[derive(Debug, ::serde::Deserialize, ::serde::Serialize, JsonSchema)]
 pub struct ListFilesTool {
-    /// Optional remote glob pattern (`s3://bucket/prefix/` or with `*`/`**`
-    /// wildcards). When given, lists matching object paths in the S3/MinIO
-    /// bucket via DuckDB httpfs; a trailing `/` lists the prefix's immediate
-    /// children. When omitted, lists the currently mounted views instead.
-    path: Option<String>,
+    /// Remote glob pattern (`s3://bucket/prefix/` or with `*`/`**`
+    /// wildcards). Lists matching object paths in the S3/MinIO bucket via
+    /// DuckDB httpfs; a trailing `/` lists the prefix's immediate children.
+    /// `s3://` lists the buckets on the default endpoint; `s3://<alias>`
+    /// lists the buckets on that connection; `s3://<alias>/<bucket>/<prefix>`
+    /// lists objects in `<bucket>` using that connection.
+    path: String,
     /// Maximum number of paths to return for a remote listing (default 1000).
-    /// Ignored when `path` is omitted.
     limit: Option<u32>,
+}
+
+/// Rewrites an `s3://<alias>/...` pattern into the real `s3://<bucket>/...`
+/// pattern plus the connection id it selects. Returns
+/// `(target_pattern, connection_id, bucket_listing)`:
+/// - `s3://` → bucket listing on the default config;
+/// - `s3://<alias>` (alias or id of a registered connection) → bucket
+///   listing on that connection;
+/// - `s3://<alias>/<bucket>/<prefix>` → object listing of
+///   `s3://<bucket>/<prefix>` via that connection;
+/// - anything else → unchanged, no explicit connection.
+fn resolve_s3_alias_path(
+    pattern: &str,
+    connections: &[S3Connection],
+) -> (String, Option<String>, bool) {
+    let trimmed = pattern.trim();
+    let Some(after) = trimmed.strip_prefix("s3://") else {
+        return (pattern.to_string(), None, false);
+    };
+    let (seg, rest) = match after.find('/') {
+        Some(i) => (&after[..i], &after[i + 1..]),
+        None => (after, ""),
+    };
+    if seg.is_empty() {
+        return (pattern.to_string(), None, true);
+    }
+    let Some(conn) = connections
+        .iter()
+        .find(|c| c.id == seg || c.alias.as_deref() == Some(seg))
+    else {
+        return (pattern.to_string(), None, false);
+    };
+    if rest.is_empty() {
+        (pattern.to_string(), Some(conn.id.clone()), true)
+    } else {
+        (format!("s3://{rest}"), Some(conn.id.clone()), false)
+    }
 }
 
 impl ListFilesTool {
     pub async fn call_tool(&self, engine: &Arc<Engine>) -> CallToolResult {
-        let path = self.path.clone();
+        let pattern = self.path.clone();
         let limit = self.limit.unwrap_or(1000) as usize;
         let engine = Arc::clone(engine);
-        tokio::task::spawn_blocking(move || match path {
-            Some(pattern) => {
-                tracing::debug!(tool = "list_files", pattern = %pattern, "call_tool");
-                match engine.list_remote_files(&pattern, limit) {
-                    Ok(paths) => {
-                        let metadata = serde_json::json!({
-                            "count": paths.len(),
-                            "truncated": paths.len() >= limit,
-                        });
-                        envelope_ok(
-                            serde_json::json!({ "path": pattern, "files": paths }),
-                            metadata,
-                        )
-                    }
-                    Err(err) => {
-                        tracing::warn!(tool = "list_files", error = %err, "call_tool failed");
-                        envelope_err(&err)
-                    }
-                }
-            }
-            None => {
-                tracing::debug!(tool = "list_files", "call_tool");
-                let views = engine.list_views();
-                let data = views
-                    .iter()
-                    .map(|m| {
-                        serde_json::json!({
-                            "view_name": m.view_name,
-                            "views": m.views,
-                            "file_path": m.file_path.to_string_lossy(),
-                            "format": format_str(&m.format),
-                        })
-                    })
-                    .collect::<Vec<_>>();
-                let metadata = serde_json::json!({ "count": data.len() });
-                envelope_ok(serde_json::Value::Array(data), metadata)
-            }
-        })
-        .await
-        .unwrap_or_else(|join_err| envelope_err_msg(format!("tool execution panicked: {join_err}")))
-    }
-}
-
-/// Export format tool parameter: a thin wrapper so the MCP `JsonSchema`
-/// derive has a schema hook (`json_schema`) for the custom type, while serde
-/// delegates parsing to [`ExportFormat::parse`] (ASCII case-insensitive, and
-/// its error message lists every supported format).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ExportFormatParam(pub ExportFormat);
-
-impl ExportFormatParam {
-    /// Inherent schema used by the `JsonSchema` derive for custom field types.
-    pub fn json_schema() -> serde_json::Map<String, serde_json::Value> {
-        let mut map = serde_json::Map::new();
-        map.insert(
-            "type".to_string(),
-            serde_json::Value::String("string".to_string()),
-        );
-        map.insert(
-            "enum".to_string(),
-            serde_json::json!(["csv", "json", "parquet", "duckdb", "markdown"]),
-        );
-        map.insert(
-            "description".to_string(),
-            serde_json::Value::String(
-                "Export format; inferred from the target extension when omitted".to_string(),
-            ),
-        );
-        map
-    }
-}
-
-impl<'de> ::serde::Deserialize<'de> for ExportFormatParam {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: ::serde::Deserializer<'de>,
-    {
-        let raw = <String as ::serde::Deserialize>::deserialize(deserializer)?;
-        ExportFormat::parse(&raw)
-            .map(ExportFormatParam)
-            .map_err(::serde::de::Error::custom)
-    }
-}
-
-impl ::serde::Serialize for ExportFormatParam {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: ::serde::Serializer,
-    {
-        serializer.serialize_str(self.0.as_str())
-    }
-}
-
-/// Exports the result of a read-only SQL query to a file.
-#[mcp_tool(
-    name = "export_data",
-    description = "Exports the result of a read-only SQL query to a file. Formats: csv, json, parquet, duckdb (database file) and markdown (GFM table). The format is inferred from the target extension when omitted (csv/json/parquet/duckdb/db/md/markdown). Targets are confined to the export directory (DUCKANYTHING_EXPORT_DIR, default <system temp>/duckanything). Set overwrite to replace an existing target; table_name (duckdb only) names the created table (default data); max_rows (markdown only) truncates the table; timeout_secs overrides the query timeout",
-    title = "Export Data",
-    idempotent_hint = false,
-    destructive_hint = true,
-    open_world_hint = false,
-    read_only_hint = false
-)]
-#[derive(Debug, ::serde::Deserialize, ::serde::Serialize, JsonSchema)]
-pub struct ExportDataTool {
-    /// The read-only SQL statement whose result is exported.
-    sql: String,
-    /// Target file path (including extension).
-    target: String,
-    /// Export format; inferred from `target`'s extension when omitted.
-    format: Option<ExportFormatParam>,
-    /// Replace an existing target file. Default: false.
-    overwrite: Option<bool>,
-    /// Name of the created table (duckdb format only; default `data`).
-    table_name: Option<String>,
-    /// Row limit for the markdown format (default: server max_rows).
-    ///
-    /// `u64` rather than `usize` (see `RunSqlTool::max_rows`).
-    max_rows: Option<u64>,
-    /// Max seconds the export query may run, overriding the server default.
-    timeout_secs: Option<u64>,
-}
-
-impl ExportDataTool {
-    pub async fn call_tool(&self, engine: &Arc<Engine>) -> CallToolResult {
-        let sql = self.sql.clone();
-        let target = std::path::PathBuf::from(&self.target);
-        let format = match self.format {
-            Some(param) => param.0,
-            None => match ExportFormat::infer_from_extension(&target) {
-                Some(format) => format,
-                None => {
-                    return envelope_err_msg(format!(
-                        "cannot infer export format from target '{}': unknown extension \
-                         (supported: csv, json, parquet, duckdb, markdown); pass `format` \
-                         explicitly or use a supported target extension",
-                        self.target
-                    ));
-                }
-            },
-        };
-        let opts = ExportOptions {
-            overwrite: self.overwrite.unwrap_or(false),
-            // MCP clients pass a path string, not a native-dialog selection,
-            // so the export-directory whitelist still applies.
-            allow_any_path: false,
-            table_name: self.table_name.clone(),
-            // Same rationale as `RunSqlTool::max_rows`: `u64` in the JSON
-            // schema, `usize` in the plain-Rust engine options.
-            max_rows: self.max_rows.map(|n| n as usize),
-            // Same clamp semantics as `RunSqlTool::timeout_secs`.
-            timeout_secs: self
-                .timeout_secs
-                .filter(|&t| t > 0)
-                .map(|t| t.min(MAX_TOOL_TIMEOUT_SECS)),
-        };
-        let engine = Arc::clone(engine);
         tokio::task::spawn_blocking(move || {
-            tracing::debug!(
-                tool = "export_data",
-                sql = %sql,
-                target = %target.display(),
-                format = format.as_str(),
-                "call_tool"
-            );
-            match engine.export_query(&sql, &target, format, opts) {
-                Ok(result) => {
-                    let data = serde_json::json!({
-                        "rows_exported": result.rows_exported,
-                        "bytes_written": result.bytes_written,
-                        "format": result.format.as_str(),
-                        "path": result.path.to_string_lossy(),
+            tracing::debug!(tool = "list_files", pattern = %pattern, "call_tool");
+            let (target, connection, is_bucket_listing) =
+                resolve_s3_alias_path(&pattern, &engine.s3_connections());
+            let result = if is_bucket_listing {
+                match connection.as_deref() {
+                    Some(conn) => engine.list_s3_buckets_for(conn),
+                    None => engine.list_s3_buckets(),
+                }
+                .map(|mut buckets| {
+                    if buckets.len() > limit {
+                        buckets.truncate(limit);
+                    }
+                    buckets
+                })
+            } else {
+                match connection.as_deref() {
+                    Some(conn) => engine.list_remote_files_for(conn, &target, limit),
+                    None => engine.list_remote_files(&target, limit),
+                }
+            };
+            match result {
+                Ok(paths) => {
+                    let mut metadata = serde_json::json!({
+                        "count": paths.len(),
+                        "truncated": paths.len() >= limit,
                     });
-                    let metadata = serde_json::json!({
-                        "format": result.format.as_str(),
-                        "target": result.path.to_string_lossy(),
-                    });
+                    if let Some(conn) = connection {
+                        metadata["connection"] = serde_json::Value::String(conn);
+                    }
+                    let data = if is_bucket_listing {
+                        serde_json::json!({ "path": pattern, "buckets": paths })
+                    } else {
+                        serde_json::json!({ "path": pattern, "files": paths })
+                    };
                     envelope_ok(data, metadata)
                 }
                 Err(err) => {
-                    tracing::warn!(tool = "export_data", error = %err, "call_tool failed");
+                    tracing::warn!(tool = "list_files", error = %err, "call_tool failed");
                     envelope_err(&err)
                 }
             }
@@ -497,13 +409,7 @@ impl ExportDataTool {
 // `CallToolError`).
 tool_box!(
     DuckTools,
-    [
-        LoadFileTool,
-        DescribeTool,
-        RunSqlTool,
-        ListFilesTool,
-        ExportDataTool
-    ]
+    [ListDatasetsTool, DescribeTool, RunSqlTool, ListFilesTool]
 );
 
 // ---------------------------------------------------------------------------
@@ -607,9 +513,22 @@ fn to_hex(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use duckanything_core::s3::S3Config;
     use duckanything_core::security::Config;
+    use rust_mcp_sdk::schema::{CallToolRequestParams, RequestMetaObject};
     use std::fs;
     use tempfile::tempdir;
+
+    /// Builds a `tools/call` params object from a JSON argument object.
+    fn call_params(name: &str, args: serde_json::Value) -> CallToolRequestParams {
+        let arguments = match args {
+            serde_json::Value::Object(map) => map,
+            other => panic!("arguments must be a JSON object, got {other}"),
+        };
+        let mut params = CallToolRequestParams::new(name.to_string(), RequestMetaObject::default());
+        params.arguments = Some(arguments);
+        params
+    }
 
     /// Extracts the JSON envelope from a CallToolResult's single text block.
     fn envelope(result: &CallToolResult) -> serde_json::Value {
@@ -668,28 +587,31 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn load_file_and_run_sql_happy_path() {
+    async fn list_datasets_reports_csv_columns_and_run_sql_works() {
         let dir = tempdir().unwrap();
         let csv = dir.path().join("data.csv");
         fs::write(&csv, "a,b\n1,2\n3,4\n").unwrap();
         let engine = Arc::new(Engine::new(&Config::default()).unwrap());
+        engine.mount_file(&csv, None).unwrap();
 
-        // load_file: mounts the CSV and reports view info + column metadata.
-        let load = LoadFileTool {
-            file: csv.to_string_lossy().into_owned(),
-            alias: None,
-        };
-        let result = load.call_tool(&engine).await;
+        // list_datasets: reports the mounted CSV with per-view column info.
+        let result = ListDatasetsTool {}.call_tool(&engine).await;
         let env = envelope(&result);
-        assert_eq!(env["ok"], true, "load_file failed: {env}");
-        assert_eq!(env["data"]["view_name"], "data");
-        assert_eq!(env["data"]["format"], "csv");
-        assert_eq!(env["data"]["file_path"], csv.to_string_lossy().as_ref());
-        let cols = env["metadata"]["columns"].as_array().unwrap();
+        assert_eq!(env["ok"], true, "list_datasets failed: {env}");
+        assert_eq!(env["metadata"]["count"], 1_i64);
+        let entry = &env["data"].as_array().unwrap()[0];
+        assert_eq!(entry["view_name"], "data");
+        assert_eq!(entry["format"], "csv");
+        assert_eq!(entry["file_path"], csv.to_string_lossy().as_ref());
+        let views = entry["views"].as_array().unwrap();
+        assert_eq!(views.len(), 1);
+        assert_eq!(views[0]["name"], "data");
+        let cols = views[0]["columns"].as_array().unwrap();
         assert_eq!(cols.len(), 2);
         assert_eq!(cols[0]["name"], "a");
         assert_eq!(cols[0]["type"], "BIGINT");
         assert_eq!(cols[1]["name"], "b");
+        assert_eq!(cols[1]["type"], "BIGINT");
 
         // run_sql: returns rows as a JSON array plus query metadata.
         let query = RunSqlTool {
@@ -712,7 +634,38 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn load_file_sqlite_mounts_all_tables() {
+    async fn list_datasets_reports_registered_s3_connections_without_credentials() {
+        use duckanything_core::s3::S3Config;
+
+        let engine = Arc::new(Engine::new(&Config::default()).unwrap());
+        engine
+            .register_s3_connection_with_alias(
+                "minio",
+                Some("本地 MinIO"),
+                S3Config {
+                    endpoint: Some("http://127.0.0.1:9000".into()),
+                    access_key_id: Some("key".into()),
+                    secret_access_key: Some("topsecret".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+        let result = ListDatasetsTool {}.call_tool(&engine).await;
+        let env = envelope(&result);
+        assert_eq!(env["ok"], true, "list_datasets failed: {env}");
+        assert_eq!(env["metadata"]["count"], 0_i64);
+        let conns = env["metadata"]["s3_connections"].as_array().unwrap();
+        assert_eq!(conns.len(), 1);
+        assert_eq!(conns[0]["id"], "minio");
+        assert_eq!(conns[0]["alias"], "本地 MinIO");
+        assert_eq!(conns[0]["endpoint"], "http://127.0.0.1:9000");
+        assert!(conns[0].get("access_key_id").is_none());
+        assert!(!conns[0].to_string().contains("topsecret"));
+    }
+
+    #[tokio::test]
+    async fn list_datasets_reports_sqlite_views_with_columns() {
         let dir = tempdir().unwrap();
         let path = dir.path().join("shop.sqlite");
         {
@@ -726,27 +679,36 @@ mod tests {
             .unwrap();
         }
         let engine = Arc::new(Engine::new(&Config::default()).unwrap());
+        engine.mount_file(&path, None).unwrap();
 
-        let load = LoadFileTool {
-            file: path.to_string_lossy().into_owned(),
-            alias: None,
-        };
-        let result = load.call_tool(&engine).await;
+        let result = ListDatasetsTool {}.call_tool(&engine).await;
         let env = envelope(&result);
-        assert_eq!(env["ok"], true, "load_file failed: {env}");
-        assert_eq!(env["data"]["view_name"], "shop");
-        assert_eq!(env["data"]["format"], "sqlite");
-        let views = env["data"]["views"].as_array().unwrap();
-        assert_eq!(
-            views,
-            &vec![
-                serde_json::json!("shop_orders"),
-                serde_json::json!("shop_users")
-            ]
-        );
-        // Column metadata comes from the primary (first) view.
-        let cols = env["metadata"]["columns"].as_array().unwrap();
-        assert_eq!(cols[0]["name"], "id");
+        assert_eq!(env["ok"], true, "list_datasets failed: {env}");
+        assert_eq!(env["metadata"]["count"], 1_i64);
+        let entry = &env["data"].as_array().unwrap()[0];
+        assert_eq!(entry["view_name"], "shop");
+        assert_eq!(entry["format"], "sqlite");
+        let views = entry["views"].as_array().unwrap();
+        assert_eq!(views.len(), 2, "expected two SQLite views: {views:?}");
+
+        let orders = views
+            .iter()
+            .find(|v| v["name"] == "shop_orders")
+            .expect("shop_orders view present");
+        let order_cols = orders["columns"].as_array().unwrap();
+        assert_eq!(order_cols.len(), 2);
+        assert_eq!(order_cols[0]["name"], "id");
+        assert_eq!(order_cols[1]["name"], "total");
+
+        let users = views
+            .iter()
+            .find(|v| v["name"] == "shop_users")
+            .expect("shop_users view present");
+        let user_cols = users["columns"].as_array().unwrap();
+        assert_eq!(user_cols.len(), 2);
+        assert_eq!(user_cols[0]["name"], "id");
+        assert_eq!(user_cols[1]["name"], "name");
+        assert_eq!(user_cols[1]["type"], "VARCHAR");
 
         // Query a materialized view through run_sql.
         let query = RunSqlTool {
@@ -758,19 +720,6 @@ mod tests {
         let env = envelope(&result);
         assert_eq!(env["ok"], true, "run_sql failed: {env}");
         assert_eq!(env["data"][0]["name"], "alice");
-
-        // list_files reports the full view list.
-        let list = ListFilesTool {
-            path: None,
-            limit: None,
-        }
-        .call_tool(&engine)
-        .await;
-        let env = envelope(&list);
-        assert_eq!(env["ok"], true, "list_files failed: {env}");
-        let entry = &env["data"].as_array().unwrap()[0];
-        assert_eq!(entry["format"], "sqlite");
-        assert_eq!(entry["views"].as_array().unwrap().len(), 2);
     }
 
     #[tokio::test]
@@ -779,13 +728,7 @@ mod tests {
         let csv = dir.path().join("data.csv");
         fs::write(&csv, "a,b\n1,2\n3,4\n").unwrap();
         let engine = Arc::new(Engine::new(&Config::default()).unwrap());
-
-        let load = LoadFileTool {
-            file: csv.to_string_lossy().into_owned(),
-            alias: None,
-        };
-        let result = load.call_tool(&engine).await;
-        assert_eq!(envelope(&result)["ok"], true);
+        engine.mount_file(&csv, None).unwrap();
 
         let query = RunSqlTool {
             sql: "SELECT * FROM data".to_string(),
@@ -838,7 +781,7 @@ mod tests {
     async fn list_files_remote_rejects_local_path() {
         let engine = Arc::new(Engine::new(&Config::default()).unwrap());
         let list = ListFilesTool {
-            path: Some("/tmp/some/dir/".to_string()),
+            path: "/tmp/some/dir/".to_string(),
             limit: None,
         }
         .call_tool(&engine)
@@ -849,8 +792,82 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn list_files_s3_root_without_s3_config_errors() {
+        let engine = Arc::new(Engine::new(&Config::default()).unwrap());
+        let result = ListFilesTool {
+            path: "s3:///".to_string(),
+            limit: None,
+        }
+        .call_tool(&engine)
+        .await;
+        let env = envelope(&result);
+        assert_eq!(env["ok"], false, "unconfigured S3 must fail: {env}");
+        assert!(env["error"].as_str().unwrap().contains("S3"));
+    }
+
+    #[tokio::test]
+    async fn list_files_alias_bucket_listing_uses_named_connection() {
+        let engine = Arc::new(Engine::new(&Config::default()).unwrap());
+        engine
+            .register_s3_connection_with_alias("minio", Some("本地"), S3Config::default())
+            .unwrap();
+        let result = ListFilesTool {
+            path: "s3://本地".to_string(),
+            limit: None,
+        }
+        .call_tool(&engine)
+        .await;
+        let env = envelope(&result);
+        // The alias resolved to the registered connection (which has no
+        // endpoint), so the failure is the missing-endpoint config error
+        // rather than an unknown connection / network attempt.
+        assert_eq!(env["ok"], false, "unconfigured endpoint must fail: {env}");
+        assert!(
+            env["error"].as_str().unwrap().contains("未配置 S3"),
+            "alias should select the connection: {env}"
+        );
+    }
+
+    #[test]
+    fn resolve_s3_alias_path_rewrites_alias_prefixes() {
+        let conn = |id: &str, alias: Option<&str>| S3Connection {
+            id: id.to_string(),
+            alias: alias.map(str::to_string),
+            config: S3Config::default(),
+        };
+        let conns = vec![conn("minio", Some("本地")), conn("prod", None)];
+        let resolve = |p: &str| resolve_s3_alias_path(p, &conns);
+
+        assert_eq!(resolve("s3://"), ("s3://".into(), None, true));
+        assert_eq!(resolve("s3:///"), ("s3:///".into(), None, true));
+        assert_eq!(
+            resolve("s3://本地"),
+            ("s3://本地".into(), Some("minio".into()), true)
+        );
+        assert_eq!(
+            resolve("s3://本地/"),
+            ("s3://本地/".into(), Some("minio".into()), true)
+        );
+        assert_eq!(
+            resolve("s3://prod/sales/2026/"),
+            ("s3://sales/2026/".into(), Some("prod".into()), false)
+        );
+        assert_eq!(
+            resolve("s3://prod/sales/*.parquet"),
+            ("s3://sales/*.parquet".into(), Some("prod".into()), false)
+        );
+        assert_eq!(
+            resolve("s3://other-bucket/data/"),
+            ("s3://other-bucket/data/".into(), None, false)
+        );
+        assert_eq!(
+            resolve("http://host/file"),
+            ("http://host/file".into(), None, false)
+        );
+    }
+
+    #[tokio::test]
     async fn list_files_remote_parses_optional_limit() {
-        let _engine = Arc::new(Engine::new(&Config::default()).unwrap());
         let tool: DuckTools = DuckTools::try_from(call_params(
             "list_files",
             serde_json::json!({ "path": "s3://bucket/data/", "limit": 5 }),
@@ -859,8 +876,15 @@ mod tests {
         let DuckTools::ListFilesTool(tool) = tool else {
             panic!("expected the list_files variant");
         };
-        assert_eq!(tool.path.as_deref(), Some("s3://bucket/data/"));
+        assert_eq!(tool.path, "s3://bucket/data/");
         assert_eq!(tool.limit, Some(5));
+    }
+
+    #[test]
+    fn list_files_missing_path_is_rejected() {
+        let err =
+            DuckTools::try_from(call_params("list_files", serde_json::json!({}))).unwrap_err();
+        assert!(err.to_string().contains("path"), "error: {err}");
     }
 
     #[tokio::test]
@@ -879,284 +903,33 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // export_data
+    // tools/list
     // -----------------------------------------------------------------------
 
-    use rust_mcp_sdk::schema::{CallToolRequestParams, RequestMetaObject};
-
-    /// Builds a `tools/call` params object from a JSON argument object.
-    fn call_params(name: &str, args: serde_json::Value) -> CallToolRequestParams {
-        let arguments = match args {
-            serde_json::Value::Object(map) => map,
-            other => panic!("arguments must be a JSON object, got {other}"),
-        };
-        let mut params = CallToolRequestParams::new(name.to_string(), RequestMetaObject::default());
-        params.arguments = Some(arguments);
-        params
-    }
-
-    /// Parses params into a tool and invokes it, returning the JSON envelope.
-    async fn call_export(engine: &Arc<Engine>, args: serde_json::Value) -> serde_json::Value {
-        let tool: DuckTools = DuckTools::try_from(call_params("export_data", args))
-            .expect("export_data arguments should parse");
-        let DuckTools::ExportDataTool(tool) = tool else {
-            panic!("expected the export_data variant");
-        };
-        envelope(&tool.call_tool(engine).await)
-    }
-
-    /// Mounts `data.csv` (a,b / 1,2 / 3,4) and points exports at a fresh dir.
-    fn export_setup() -> (tempfile::TempDir, tempfile::TempDir, Arc<Engine>) {
-        let data_dir = tempdir().unwrap();
-        let csv = data_dir.path().join("data.csv");
-        fs::write(&csv, "a,b\n1,2\n3,4\n").unwrap();
-        let export_dir = tempdir().unwrap();
-        let config = Config {
-            export_dir: Some(export_dir.path().to_path_buf()),
-            ..Default::default()
-        };
-        let engine = Arc::new(Engine::new(&config).unwrap());
-        engine.mount_file(&csv, None).unwrap();
-        (data_dir, export_dir, engine)
-    }
-
     #[test]
-    fn try_from_happy() {
-        let params = call_params(
-            "export_data",
-            serde_json::json!({
-                "sql": "SELECT * FROM data",
-                "target": "/tmp/out.parquet",
-                "format": "Parquet",
-                "overwrite": true,
-                "table_name": "sales",
-                "max_rows": 5,
-                "timeout_secs": 10,
-            }),
-        );
-        let tool = DuckTools::try_from(params).expect("arguments should parse");
-        match tool {
-            DuckTools::ExportDataTool(t) => {
-                assert_eq!(t.sql, "SELECT * FROM data");
-                assert_eq!(t.target, "/tmp/out.parquet");
-                assert_eq!(t.format.unwrap().0, ExportFormat::Parquet);
-                assert_eq!(t.overwrite, Some(true));
-                assert_eq!(t.table_name.as_deref(), Some("sales"));
-                assert_eq!(t.max_rows, Some(5));
-                assert_eq!(t.timeout_secs, Some(10));
-            }
-            other => panic!("unexpected variant: {other:?}"),
-        }
-
-        // Optional parameters default to None (format then inferred from target).
-        let params = call_params(
-            "export_data",
-            serde_json::json!({"sql": "SELECT 1", "target": "/tmp/out.csv"}),
-        );
-        let DuckTools::ExportDataTool(t) = DuckTools::try_from(params).unwrap() else {
-            panic!("expected the export_data variant");
-        };
-        assert_eq!(t.format, None);
-        assert_eq!(t.overwrite, None);
-        assert_eq!(t.table_name, None);
-        assert_eq!(t.max_rows, None);
-        assert_eq!(t.timeout_secs, None);
-    }
-
-    #[test]
-    fn try_from_missing_sql() {
-        let params = call_params("export_data", serde_json::json!({"target": "/tmp/out.csv"}));
-        let err = DuckTools::try_from(params).unwrap_err();
-        assert!(err.to_string().contains("sql"), "error: {err}");
-    }
-
-    #[test]
-    fn try_from_missing_target() {
-        let params = call_params("export_data", serde_json::json!({"sql": "SELECT 1"}));
-        let err = DuckTools::try_from(params).unwrap_err();
-        assert!(err.to_string().contains("target"), "error: {err}");
-    }
-
-    #[test]
-    fn try_from_unknown_format() {
-        let params = call_params(
-            "export_data",
-            serde_json::json!({
-                "sql": "SELECT 1",
-                "target": "/tmp/out.bin",
-                "format": "xlsx",
-            }),
-        );
-        let err = DuckTools::try_from(params).unwrap_err().to_string();
-        for format in ["csv", "json", "parquet", "duckdb", "markdown"] {
-            assert!(
-                err.contains(format),
-                "error '{err}' should mention {format}"
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn try_from_uninferrable_extension() {
-        let (_data_dir, export_dir, engine) = export_setup();
-        let target = export_dir.path().join("out.bin");
-        let env = call_export(
-            &engine,
-            serde_json::json!({
-                "sql": "SELECT * FROM data",
-                "target": target.to_string_lossy(),
-            }),
-        )
-        .await;
-        assert_eq!(env["ok"], false, "expected inference failure, got: {env}");
-        let err = env["error"].as_str().unwrap();
-        assert!(err.contains("format"), "error: {err}");
-        assert!(err.contains("csv"), "error: {err}");
-        assert!(!target.exists(), "no file should be written");
-    }
-
-    #[tokio::test]
-    async fn tool_export_csv_success() {
-        let (_data_dir, export_dir, engine) = export_setup();
-        let target = export_dir.path().join("out.csv");
-        let env = call_export(
-            &engine,
-            serde_json::json!({
-                "sql": "SELECT * FROM data ORDER BY a",
-                "target": target.to_string_lossy(),
-            }),
-        )
-        .await;
-        assert_eq!(env["ok"], true, "export failed: {env}");
-        assert_eq!(env["data"]["rows_exported"], 2_i64);
-        assert!(env["data"]["bytes_written"].as_u64().unwrap() > 0);
-        assert_eq!(env["data"]["format"], "csv");
-        assert_eq!(env["data"]["path"], target.to_string_lossy().as_ref());
-
-        let contents = fs::read_to_string(&target).unwrap();
-        assert_eq!(contents, "a,b\n1,2\n3,4\n");
-    }
-
-    #[tokio::test]
-    async fn tool_export_duckdb_with_table_name() {
-        let (_data_dir, export_dir, engine) = export_setup();
-        let target = export_dir.path().join("out.duckdb");
-        let env = call_export(
-            &engine,
-            serde_json::json!({
-                "sql": "SELECT * FROM data",
-                "target": target.to_string_lossy(),
-                "format": "duckdb",
-                "table_name": "sales",
-            }),
-        )
-        .await;
-        assert_eq!(env["ok"], true, "duckdb export failed: {env}");
-        assert_eq!(env["data"]["format"], "duckdb");
-        assert_eq!(env["data"]["rows_exported"], 2_i64);
-        assert!(target.is_file(), "duckdb file should exist");
-    }
-
-    #[tokio::test]
-    async fn tool_export_engine_error_passthrough() {
-        let (_data_dir, export_dir, engine) = export_setup();
-        let target = export_dir.path().join("out.csv");
-        let env = call_export(
-            &engine,
-            serde_json::json!({
-                "sql": "INSERT INTO data VALUES (5, 6)",
-                "target": target.to_string_lossy(),
-            }),
-        )
-        .await;
-        assert_eq!(env["ok"], false, "expected read-only failure, got: {env}");
-        let err = env["error"].as_str().unwrap();
-        assert!(err.contains("read-only"), "error: {err}");
-        assert!(!target.exists(), "failed export must not create the target");
-    }
-
-    #[tokio::test]
-    async fn tool_export_overwrite_flag() {
-        let (_data_dir, export_dir, engine) = export_setup();
-        let target = export_dir.path().join("out.csv");
-        let args = serde_json::json!({
-            "sql": "SELECT * FROM data",
-            "target": target.to_string_lossy(),
-        });
-
-        let env = call_export(&engine, args.clone()).await;
-        assert_eq!(env["ok"], true, "first export failed: {env}");
-
-        // No overwrite: the existing target is protected.
-        let env = call_export(&engine, args.clone()).await;
-        assert_eq!(env["ok"], false, "second export should fail: {env}");
-        let err = env["error"].as_str().unwrap();
-        assert!(err.contains("already exists"), "error: {err}");
-
-        // overwrite=true replaces it.
-        let env = call_export(
-            &engine,
-            serde_json::json!({
-                "sql": "SELECT * FROM data",
-                "target": target.to_string_lossy(),
-                "overwrite": true,
-            }),
-        )
-        .await;
-        assert_eq!(env["ok"], true, "overwrite export failed: {env}");
-        assert!(target.is_file());
-    }
-
-    #[test]
-    fn tools_list_includes_export_data() {
+    fn tools_list_exposes_the_four_tools_only() {
         let tools = DuckTools::tools();
-        let tool = tools
-            .iter()
-            .find(|t| t.name == "export_data")
-            .expect("tools/list should include export_data");
-
-        let description = tool.description.as_deref().unwrap_or_default();
-        for format in ["csv", "json", "parquet", "duckdb", "markdown"] {
+        let names: Vec<&str> = tools.iter().map(|t| t.name.as_str()).collect();
+        for expected in ["list_datasets", "describe", "run_sql", "list_files"] {
             assert!(
-                description.contains(format),
-                "description should mention {format}: {description}"
+                names.contains(&expected),
+                "tools/list should include {expected}: {names:?}"
             );
         }
-        assert!(
-            description.contains("overwrite"),
-            "description: {description}"
-        );
-        assert!(
-            description.contains("DUCKANYTHING_EXPORT_DIR"),
-            "description: {description}"
-        );
+        assert!(!names.contains(&"load_file"), "names: {names:?}");
+        assert!(!names.contains(&"export_data"), "names: {names:?}");
+        assert_eq!(names.len(), 4, "names: {names:?}");
 
-        let extra = tool
+        let list_files = tools
+            .iter()
+            .find(|t| t.name == "list_files")
+            .expect("list_files tool present");
+        let extra = list_files
             .input_schema
             .extra
             .as_ref()
             .expect("input schema should carry properties");
-        let properties = extra["properties"].as_object().unwrap();
-        for property in [
-            "sql",
-            "target",
-            "format",
-            "overwrite",
-            "table_name",
-            "max_rows",
-            "timeout_secs",
-        ] {
-            assert!(
-                properties.contains_key(property),
-                "schema should declare '{property}'"
-            );
-        }
-        let format_enum = properties["format"]["enum"].as_array().unwrap();
-        assert!(format_enum.contains(&serde_json::json!("csv")));
-
         let required = extra["required"].as_array().unwrap();
-        assert!(required.contains(&serde_json::json!("sql")));
-        assert!(required.contains(&serde_json::json!("target")));
-        assert!(!required.contains(&serde_json::json!("format")));
+        assert!(required.contains(&serde_json::json!("path")));
     }
 }

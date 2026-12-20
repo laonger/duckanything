@@ -8,7 +8,7 @@
 use std::path::Path;
 
 pub use duckanything_core::datasources::{RestoreOutcome, build_engine, restore_mounts};
-use duckanything_core::engine::{Engine, MountInfo, MountedFile};
+use duckanything_core::engine::{Engine, MountInfo, MountOptions, MountedFile};
 #[cfg(test)]
 use duckanything_core::s3::S3Config;
 use duckanything_core::security::Config;
@@ -144,32 +144,39 @@ pub fn add_mount(
     path: &str,
     alias: Option<&str>,
     s3_connection: Option<&str>,
+    lazy_load: bool,
 ) -> Result<MountInfo, SourceError> {
     validate_path_field(path)?;
-    let info = mount_with_connection(engine, path, alias, s3_connection)?;
+    let options = MountOptions {
+        sqlite_lazy_load: lazy_load,
+    };
+    let info = mount_with_connection(engine, path, alias, s3_connection, options)?;
     cfg.mounts.push(MountRecord {
         path: path.to_string(),
         alias: alias.map(str::to_string),
         s3: connection_for_record(path, s3_connection, None),
+        lazy_load,
     });
     cfg.save_to(base)?;
     Ok(info)
 }
 
 /// Mounts `path` through the named S3 connection when `path` is an `s3://`
-/// object and `s3_connection` is given; otherwise through `Engine::mount_file`.
+/// object and `s3_connection` is given; otherwise through
+/// `Engine::mount_file_with_options`.
 fn mount_with_connection(
     engine: &Engine,
     path: &str,
     alias: Option<&str>,
     s3_connection: Option<&str>,
+    options: MountOptions,
 ) -> Result<MountInfo, SourceError> {
     match (is_s3_path(path), s3_connection) {
         (true, Some(conn_id)) => engine
-            .mount_s3_file(Path::new(path), alias, conn_id)
+            .mount_s3_file_with_options(Path::new(path), alias, conn_id, options)
             .map_err(SourceError::Mount),
         _ => engine
-            .mount_file(Path::new(path), alias)
+            .mount_file_with_options(Path::new(path), alias, options)
             .map_err(SourceError::Mount),
     }
 }
@@ -218,6 +225,7 @@ pub fn remove_mount(
 /// mount may have failed at startup restore), mounts the new path, replaces
 /// the record in place, and writes the config. `s3_connection` selects the
 /// S3 connection for `s3://` paths (`None` keeps the old record's connection).
+#[allow(clippy::too_many_arguments)]
 pub fn edit_mount(
     engine: &Engine,
     base: &Path,
@@ -226,6 +234,7 @@ pub fn edit_mount(
     new_path: &str,
     new_alias: Option<&str>,
     s3_connection: Option<&str>,
+    lazy_load: bool,
 ) -> Result<MountInfo, SourceError> {
     validate_path_field(new_path)?;
     let pos = cfg
@@ -235,18 +244,56 @@ pub fn edit_mount(
         .ok_or_else(|| {
             SourceError::Invalid(t!("sources.source_not_found", path = old_path).to_string())
         })?;
-    let previous_s3 = cfg.mounts[pos].s3.clone();
-    if let Some(mounted) = find_by_path(engine, old_path) {
+    let previous = cfg.mounts[pos].clone();
+    let was_mounted = if let Some(mounted) = find_by_path(engine, old_path) {
         engine
             .unmount_file(&mounted.view_name)
             .map_err(SourceError::Mount)?;
-    }
-    let effective_s3 = connection_for_record(new_path, s3_connection, previous_s3.as_deref());
-    let info = mount_with_connection(engine, new_path, new_alias, effective_s3.as_deref())?;
+        true
+    } else {
+        false
+    };
+    let effective_s3 = connection_for_record(new_path, s3_connection, previous.s3.as_deref());
+    let options = MountOptions {
+        sqlite_lazy_load: lazy_load,
+    };
+    let info = match mount_with_connection(
+        engine,
+        new_path,
+        new_alias,
+        effective_s3.as_deref(),
+        options,
+    ) {
+        Ok(info) => info,
+        Err(e) => {
+            // Roll back: restore the previous mount with its own options. The
+            // stored config was not touched, so only the engine needs repair.
+            if was_mounted {
+                let previous_options = MountOptions {
+                    sqlite_lazy_load: previous.lazy_load,
+                };
+                if let Err(rollback_err) = mount_with_connection(
+                    engine,
+                    &previous.path,
+                    previous.alias.as_deref(),
+                    previous.s3.as_deref(),
+                    previous_options,
+                ) {
+                    eprintln!(
+                        "warning: failed to restore previous mount '{}' after edit failed: \
+                         {rollback_err}",
+                        previous.path
+                    );
+                }
+            }
+            return Err(e);
+        }
+    };
     cfg.mounts[pos] = MountRecord {
         path: new_path.to_string(),
         alias: new_alias.map(str::to_string),
         s3: effective_s3,
+        lazy_load,
     };
     cfg.save_to(base)?;
     Ok(info)
@@ -444,6 +491,7 @@ mod tests {
             csv.to_str().unwrap(),
             Some("sales"),
             None,
+            true,
         )
         .unwrap();
         assert_eq!(info.view_name, "sales");
@@ -463,6 +511,7 @@ mod tests {
             csv2_path.to_str().unwrap(),
             Some("orders"),
             None,
+            true,
         )
         .unwrap();
         let views: Vec<String> = engine
@@ -523,6 +572,7 @@ mod tests {
             csv.to_str().unwrap(),
             Some("sales"),
             None,
+            true,
         )
         .unwrap();
         let (engine2, outcomes) = apply_s3_change(
@@ -670,6 +720,7 @@ mod tests {
             csv.to_str().unwrap(),
             Some("sales"),
             None,
+            true,
         )
         .unwrap();
         // An S3 mount owned by connection "minio" (unresolvable offline —
@@ -678,6 +729,7 @@ mod tests {
             path: "s3://bucket/data.parquet".into(),
             alias: Some("remote".into()),
             s3: Some("minio".into()),
+            lazy_load: true,
         });
         cfg.s3_connections.push(S3Section {
             id: Some("minio".into()),
@@ -723,11 +775,13 @@ mod tests {
                     path: missing.to_str().unwrap().into(),
                     alias: None,
                     s3: None,
+                    lazy_load: true,
                 },
                 MountRecord {
                     path: csv.to_str().unwrap().into(),
                     alias: Some("sales".into()),
                     s3: None,
+                    lazy_load: true,
                 },
             ],
             s3_connections: Vec::new(),
@@ -766,11 +820,224 @@ mod tests {
     fn persisted_toml_shape() {
         let (_dir, base, csv, engine) = fixture();
         let mut cfg = DataSourcesConfig::default();
-        add_mount(&engine, &base, &mut cfg, csv.to_str().unwrap(), None, None).unwrap();
+        add_mount(
+            &engine,
+            &base,
+            &mut cfg,
+            csv.to_str().unwrap(),
+            None,
+            None,
+            true,
+        )
+        .unwrap();
         let text = fs::read_to_string(config_path(&base)).unwrap();
         assert!(text.contains("[[mounts]]"));
         assert!(text.contains(&format!("path = \"{}\"", csv.display())));
         // No alias → no alias key.
         assert!(!text.contains("alias"));
+    }
+
+    fn write_sqlite(dir: &Path, name: &str, script: &str) -> PathBuf {
+        let path = dir.join(name);
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute_batch(script).unwrap();
+        path
+    }
+
+    fn sqlite_fixture(name: &str) -> (tempfile::TempDir, PathBuf, PathBuf, Engine) {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join("config");
+        let sqlite = write_sqlite(
+            dir.path(),
+            name,
+            "CREATE TABLE items (id INTEGER, name TEXT);
+             INSERT INTO items VALUES (1, 'apple');",
+        );
+        let engine = Engine::new_with_s3(&Config::default(), None).unwrap();
+        (dir, base, sqlite, engine)
+    }
+
+    // T7.1 — add_mount persists and forwards lazy_load = false.
+    #[test]
+    fn add_mount_forwards_lazy_load_false() {
+        let (_dir, base, sqlite, engine) = sqlite_fixture("shop.sqlite");
+        let mut cfg = DataSourcesConfig::default();
+        let info = add_mount(
+            &engine,
+            &base,
+            &mut cfg,
+            sqlite.to_str().unwrap(),
+            Some("shop"),
+            None,
+            false,
+        )
+        .unwrap();
+        assert!(!info.lazy_fallback);
+        assert!(!cfg.mounts[0].lazy_load);
+        assert!(!engine.list_views()[0].lazy_load);
+        assert_eq!(
+            engine
+                .run_query("SELECT name FROM shop_items")
+                .unwrap()
+                .rows,
+            vec![vec![duckanything_core::format::Cell::Text("apple".into())]]
+        );
+        let on_disk = DataSourcesConfig::load_from(&base).unwrap();
+        assert!(!on_disk.mounts[0].lazy_load);
+    }
+
+    // T7.2 — edit_mount replaces the mount and record with the new option.
+    #[test]
+    fn edit_mount_switches_lazy_load() {
+        let (_dir, base, sqlite, engine) = sqlite_fixture("shop.sqlite");
+        let mut cfg = DataSourcesConfig::default();
+        add_mount(
+            &engine,
+            &base,
+            &mut cfg,
+            sqlite.to_str().unwrap(),
+            Some("shop"),
+            None,
+            true,
+        )
+        .unwrap();
+        assert!(cfg.mounts[0].lazy_load);
+
+        edit_mount(
+            &engine,
+            &base,
+            &mut cfg,
+            sqlite.to_str().unwrap(),
+            sqlite.to_str().unwrap(),
+            Some("shop"),
+            None,
+            false,
+        )
+        .unwrap();
+        assert!(!cfg.mounts[0].lazy_load);
+        let views = engine.list_views();
+        assert_eq!(views.len(), 1);
+        assert!(!views[0].lazy_load);
+        assert_eq!(
+            engine.run_query("SELECT id FROM shop_items").unwrap().rows,
+            vec![vec![duckanything_core::format::Cell::Int(1)]]
+        );
+        assert!(!DataSourcesConfig::load_from(&base).unwrap().mounts[0].lazy_load);
+    }
+
+    // T7.3 — a failed edit restores the previous mount and keeps config.
+    #[test]
+    fn edit_mount_rolls_back_failed_new_mount() {
+        let (dir, base, csv, engine) = fixture();
+        let mut cfg = DataSourcesConfig::default();
+        add_mount(
+            &engine,
+            &base,
+            &mut cfg,
+            csv.to_str().unwrap(),
+            Some("sales"),
+            None,
+            true,
+        )
+        .unwrap();
+        let before_cfg = cfg.clone();
+        let missing = dir.path().join("missing.csv");
+
+        let err = edit_mount(
+            &engine,
+            &base,
+            &mut cfg,
+            csv.to_str().unwrap(),
+            missing.to_str().unwrap(),
+            Some("sales2"),
+            None,
+            true,
+        )
+        .unwrap_err();
+        assert!(matches!(err, SourceError::Mount(_)), "{err:?}");
+        assert_eq!(cfg, before_cfg);
+        assert!(find_by_path(&engine, csv.to_str().unwrap()).is_some());
+        assert_eq!(
+            engine
+                .run_query("SELECT count(*) AS n FROM sales")
+                .unwrap()
+                .rows,
+            vec![vec![duckanything_core::format::Cell::Int(2)]]
+        );
+        assert_eq!(DataSourcesConfig::load_from(&base).unwrap(), before_cfg);
+    }
+
+    // T7.4 — if the old path is gone too, the edit still errors and the
+    // config stays unchanged.
+    #[test]
+    fn edit_mount_rollback_failure_keeps_config() {
+        let (dir, base, csv, engine) = fixture();
+        let mut cfg = DataSourcesConfig::default();
+        add_mount(
+            &engine,
+            &base,
+            &mut cfg,
+            csv.to_str().unwrap(),
+            Some("sales"),
+            None,
+            true,
+        )
+        .unwrap();
+        let before_cfg = cfg.clone();
+        // Remove the old file so the rollback remount also fails.
+        fs::remove_file(&csv).unwrap();
+        let missing = dir.path().join("missing.csv");
+
+        let err = edit_mount(
+            &engine,
+            &base,
+            &mut cfg,
+            csv.to_str().unwrap(),
+            missing.to_str().unwrap(),
+            Some("sales2"),
+            None,
+            true,
+        )
+        .unwrap_err();
+        assert!(matches!(err, SourceError::Mount(_)), "{err:?}");
+        assert_eq!(cfg, before_cfg);
+        assert!(find_by_path(&engine, csv.to_str().unwrap()).is_none());
+        assert_eq!(DataSourcesConfig::load_from(&base).unwrap(), before_cfg);
+    }
+
+    // T7.5 — startup restore forwards each record's lazy_load flag.
+    #[test]
+    fn restore_mounts_forwards_lazy_load() {
+        let (_dir, base, sqlite, _engine) = sqlite_fixture("shop.sqlite");
+        let cfg = DataSourcesConfig {
+            mounts: vec![MountRecord {
+                path: sqlite.to_str().unwrap().into(),
+                alias: Some("shop".into()),
+                s3: None,
+                lazy_load: false,
+            }],
+            ..Default::default()
+        };
+        cfg.save_to(&base).unwrap();
+        let engine = Engine::new_with_s3(&Config::default(), None).unwrap();
+        let outcomes = restore_mounts(&engine, &cfg);
+        assert_eq!(outcomes.len(), 1);
+        assert!(outcomes[0].ok());
+        assert!(!outcomes[0].mounted.as_ref().unwrap().lazy_fallback);
+        assert!(!engine.list_views()[0].lazy_load);
+
+        // With lazy_load = true the mount either uses lazy views or reports
+        // fallback when the extension is unavailable in this environment.
+        let engine2 = Engine::new_with_s3(&Config::default(), None).unwrap();
+        let mut cfg2 = cfg.clone();
+        cfg2.mounts[0].lazy_load = true;
+        let outcomes2 = restore_mounts(&engine2, &cfg2);
+        assert!(outcomes2[0].ok());
+        let mounted = outcomes2[0].mounted.as_ref().unwrap();
+        if mounted.lazy_fallback {
+            assert!(!engine2.list_views()[0].lazy_load);
+        } else {
+            assert!(engine2.list_views()[0].lazy_load);
+        }
     }
 }

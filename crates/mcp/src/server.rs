@@ -364,6 +364,7 @@ mod tests {
                 path: csv.to_string_lossy().into_owned(),
                 alias: Some("sales_alias".to_string()),
                 s3: None,
+                lazy_load: true,
             }],
             s3_connections: vec![S3Section {
                 id: Some("conn1".to_string()),

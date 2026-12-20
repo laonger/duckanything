@@ -92,6 +92,24 @@ mod format_tests {
     }
 }
 
+/// Options controlling how [`Engine::mount_file_with_options`] mounts a file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MountOptions {
+    /// When true, local SQLite files are mounted lazily via `sqlite_scan`
+    /// instead of materializing every row into memory. Ignored for non-SQLite
+    /// files and falls back to materialization when the extension is
+    /// unavailable (e.g. locked-down `DUCKANYTHING_ALLOW_DIR` mode).
+    pub sqlite_lazy_load: bool,
+}
+
+impl Default for MountOptions {
+    fn default() -> Self {
+        Self {
+            sqlite_lazy_load: true,
+        }
+    }
+}
+
 /// Result of a successful mount.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MountInfo {
@@ -101,6 +119,9 @@ pub struct MountInfo {
     pub views: Vec<String>,
     pub file_path: PathBuf,
     pub format: FileFormat,
+    /// True when a lazy SQLite mount was requested but the `sqlite_scanner`
+    /// extension was unavailable, so the file was materialized instead.
+    pub lazy_fallback: bool,
 }
 
 /// A mounted file record kept by the engine (returned by [`Engine::list_views`]).
@@ -115,6 +136,9 @@ pub struct MountedFile {
     pub views: Vec<String>,
     pub file_path: PathBuf,
     pub format: FileFormat,
+    /// True when the SQLite file is exposed through lazy `sqlite_scan` views
+    /// (replayed lazily on rebuild); false for materialized mounts.
+    pub lazy_load: bool,
 }
 
 /// A named S3 connection registered with the engine: its id, optional GUI
@@ -158,6 +182,12 @@ struct EngineInner {
     /// Whether the `httpfs` extension has been loaded on the current
     /// connection (set on the first remote mount; reset by `rebuild`).
     httpfs_loaded: bool,
+    /// Whether `sqlite_scanner` has been loaded on the current connection
+    /// (reset by `rebuild`).
+    sqlite_scanner_loaded: bool,
+    /// Whether loading `sqlite_scanner` failed on this engine. Sticky across
+    /// `rebuild` so an unavailable extension never retries INSTALL/LOAD.
+    sqlite_scanner_unavailable: bool,
     /// Named S3 connections registered by the caller (GUI).
     /// The engine-wide `s3` config stays the unscoped default; each registered
     /// connection gets a bucket-scoped DuckDB secret when a bucket is bound.
@@ -244,6 +274,8 @@ impl Engine {
                 mounted: Vec::new(),
                 view_counter: 0,
                 httpfs_loaded: false,
+                sqlite_scanner_loaded: false,
+                sqlite_scanner_unavailable: false,
                 s3_connections: Vec::new(),
                 s3_buckets: HashMap::new(),
                 s3_secrets_dirty: false,
@@ -279,6 +311,8 @@ impl Engine {
                 mounted: Vec::new(),
                 view_counter: 0,
                 httpfs_loaded: false,
+                sqlite_scanner_loaded: false,
+                sqlite_scanner_unavailable: false,
                 s3_connections: Vec::new(),
                 s3_buckets: HashMap::new(),
                 s3_secrets_dirty: false,
@@ -395,10 +429,27 @@ impl Engine {
         alias: Option<&str>,
         connection_id: &str,
     ) -> Result<MountInfo, DuckAnythingError> {
+        self.mount_s3_file_with_options(path, alias, connection_id, MountOptions::default())
+    }
+
+    /// Like [`Self::mount_s3_file`], with explicit mount options.
+    pub fn mount_s3_file_with_options(
+        &self,
+        path: &Path,
+        alias: Option<&str>,
+        connection_id: &str,
+        options: MountOptions,
+    ) -> Result<MountInfo, DuckAnythingError> {
         let raw = path.to_string_lossy();
         let (bucket, _, _) = split_s3_pattern(&raw)?;
         self.bind_s3_bucket(&bucket, connection_id)?;
-        self.mount_file(path, alias)
+        self.mount_file_with_options(path, alias, options)
+    }
+
+    /// Whether `path` names a local SQLite database: the extension is
+    /// `.sqlite`/`.sqlite3`, or `.db`/`.duckdb` whose header sniffs as SQLite.
+    pub fn is_local_sqlite_path(path: &Path) -> bool {
+        is_local_sqlite_path(path)
     }
 
     /// Mounts a data file as a read-only view.
@@ -412,12 +463,24 @@ impl Engine {
         path: &Path,
         alias: Option<&str>,
     ) -> Result<MountInfo, DuckAnythingError> {
-        match self.mount_file_impl(path, alias) {
+        self.mount_file_with_options(path, alias, MountOptions::default())
+    }
+
+    /// Like [`Self::mount_file`], with explicit mount options (see
+    /// [`MountOptions`]).
+    pub fn mount_file_with_options(
+        &self,
+        path: &Path,
+        alias: Option<&str>,
+        options: MountOptions,
+    ) -> Result<MountInfo, DuckAnythingError> {
+        match self.mount_file_impl(path, alias, options) {
             Ok(info) => {
                 tracing::info!(
                     view = %info.view_name,
                     path = %info.file_path.display(),
                     format = ?info.format,
+                    lazy_fallback = info.lazy_fallback,
                     "mounted view"
                 );
                 Ok(info)
@@ -435,6 +498,7 @@ impl Engine {
         &self,
         path: &Path,
         alias: Option<&str>,
+        options: MountOptions,
     ) -> Result<MountInfo, DuckAnythingError> {
         let remote = is_remote_path(path);
         if remote {
@@ -502,11 +566,19 @@ impl Engine {
             // only exist once httpfs is loaded.
             self.ensure_remote_ready_inner(&mut guard)?;
         }
+        let mut sqlite_lazy = format == FileFormat::Sqlite && options.sqlite_lazy_load;
+        let mut lazy_fallback = false;
+        if sqlite_lazy && !self.ensure_sqlite_scanner(&mut guard) {
+            sqlite_lazy = false;
+            lazy_fallback = true;
+        }
         let conn = guard
             .conn
             .as_ref()
             .ok_or_else(|| DuckAnythingError::Sql("engine connection is busy".to_string()))?;
+        let lazy_used = sqlite_lazy;
         let views = match format {
+            FileFormat::Sqlite if sqlite_lazy => mount_sqlite_lazy(conn, path, &view_name)?,
             FileFormat::Sqlite => materialize_sqlite(conn, path, &view_name)?,
             FileFormat::DuckDb => mount_duckdb(conn, path, &view_name)?,
             _ => {
@@ -525,14 +597,38 @@ impl Engine {
             views: views.clone(),
             file_path: path.to_path_buf(),
             format,
+            lazy_fallback,
         };
         guard.mounted.push(MountedFile {
             view_name,
             views,
             file_path: path.to_path_buf(),
             format,
+            lazy_load: lazy_used,
         });
         Ok(info)
+    }
+
+    /// Ensures `sqlite_scanner` is loaded on the current connection. Returns
+    /// false when it is already marked unavailable (no retry) or loading
+    /// fails (marks it unavailable for the lifetime of this engine).
+    fn ensure_sqlite_scanner(&self, guard: &mut EngineInner) -> bool {
+        if guard.sqlite_scanner_loaded {
+            return true;
+        }
+        if guard.sqlite_scanner_unavailable {
+            return false;
+        }
+        let loaded = match guard.conn.as_ref() {
+            Some(conn) => load_sqlite_scanner(conn),
+            None => return false,
+        };
+        if loaded {
+            guard.sqlite_scanner_loaded = true;
+        } else {
+            guard.sqlite_scanner_unavailable = true;
+        }
+        loaded
     }
 
     /// Runs a read-only SQL query with the configured timeout.
@@ -1267,8 +1363,28 @@ impl Engine {
                 return Err(e.into());
             }
         }
+        // Re-load sqlite_scanner only when a lazy SQLite mount needs it or
+        // the previous connection had it loaded. A sticky unavailable flag
+        // (e.g. allow-dir lockdown, no network on first install) disables the
+        // retry: replay then materializes instead.
+        let needs_sqlite_scanner = !guard.sqlite_scanner_unavailable
+            && (guard.sqlite_scanner_loaded
+                || mounted
+                    .iter()
+                    .any(|m| m.format == FileFormat::Sqlite && m.lazy_load));
+        let mut sqlite_scanner_loaded = false;
+        if needs_sqlite_scanner {
+            if load_sqlite_scanner(&new_conn) {
+                sqlite_scanner_loaded = true;
+            } else {
+                guard.sqlite_scanner_unavailable = true;
+            }
+        }
         for m in &mounted {
             let result = match m.format {
+                FileFormat::Sqlite if m.lazy_load && sqlite_scanner_loaded => {
+                    mount_sqlite_lazy(&new_conn, &m.file_path, &m.view_name).map(|_| ())
+                }
                 FileFormat::Sqlite => {
                     materialize_sqlite(&new_conn, &m.file_path, &m.view_name).map(|_| ())
                 }
@@ -1295,6 +1411,7 @@ impl Engine {
         guard.conn = Some(new_conn);
         guard.interrupt = interrupt;
         guard.httpfs_loaded = needs_httpfs;
+        guard.sqlite_scanner_loaded = sqlite_scanner_loaded;
         if needs_httpfs {
             // The scoped connection secrets were re-applied above.
             guard.s3_secrets_dirty = false;
@@ -1333,6 +1450,121 @@ fn sniff_database_format(path: &Path) -> Result<FileFormat, DuckAnythingError> {
             path.display()
         )))
     }
+}
+
+/// Whether `path` is a local SQLite database: `.sqlite`/`.sqlite3` by
+/// extension, or `.db`/`.duckdb` whose header sniffs as SQLite. Remote paths
+/// and non-database extensions are never SQLite.
+fn is_local_sqlite_path(path: &Path) -> bool {
+    if is_remote_path(path) {
+        return false;
+    }
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    match ext.as_str() {
+        "sqlite" | "sqlite3" => true,
+        "db" | "duckdb" => matches!(sniff_database_format(path), Ok(FileFormat::Sqlite)),
+        _ => false,
+    }
+}
+
+/// Loads DuckDB's `sqlite_scanner` extension (needed for `sqlite_scan`).
+///
+/// Tries `LOAD` first (offline, from the local extension cache), then
+/// `INSTALL` + `LOAD` (downloads the signed extension once, needs network).
+/// Returns false when neither works; callers fall back to materialization.
+fn load_sqlite_scanner(conn: &Connection) -> bool {
+    if conn.execute_batch("LOAD sqlite_scanner").is_ok() {
+        return true;
+    }
+    match conn.execute_batch("INSTALL sqlite_scanner; LOAD sqlite_scanner") {
+        Ok(()) => true,
+        Err(e) => {
+            tracing::warn!(
+                error = %e,
+                "sqlite_scanner extension unavailable; falling back to materialization"
+            );
+            false
+        }
+    }
+}
+
+/// Rows sampled to infer column types for lazy SQLite views (same inference
+/// as full materialization).
+const SQLITE_LAZY_SAMPLE_ROWS: usize = 100;
+
+/// Exposes every user table of the SQLite file at `path` as a view over
+/// `sqlite_scan` (no rows loaded into memory). Column types are aligned with
+/// the materialized path: columns that `sqlite_scan` reports as `BLOB` but
+/// sampling infers as `VARCHAR` (untyped/mixed/all-NULL columns) are wrapped
+/// in `CAST(... AS VARCHAR)`. Returns the list of created view names.
+fn mount_sqlite_lazy(
+    conn: &Connection,
+    path: &Path,
+    prefix: &str,
+) -> Result<Vec<String>, DuckAnythingError> {
+    let reader = SqliteReader::open(path)?;
+    let tables = reader.user_tables()?;
+    let path_lit = sql_string_literal(&path.to_string_lossy());
+    let mut views = Vec::with_capacity(tables.len());
+    for (source, view) in assign_view_names(prefix, &tables) {
+        let from = format!("sqlite_scan({}, {})", path_lit, sql_string_literal(&source));
+        let quoted_view = quote_identifier(&view);
+        conn.execute_batch(&format!(
+            "CREATE VIEW {quoted_view} AS SELECT * FROM {from}"
+        ))?;
+        let (sample_cols, sample_types) =
+            reader.sample_column_meta(&source, SQLITE_LAZY_SAMPLE_ROWS)?;
+        let described = describe_query_columns(conn, &format!("SELECT * FROM {quoted_view}"))?;
+        let cast_cols: Vec<&str> = sample_cols
+            .iter()
+            .zip(sample_types.iter().copied())
+            .filter(|(name, expected)| {
+                *expected == "VARCHAR"
+                    && described
+                        .iter()
+                        .any(|(dname, dtype)| dname == *name && dtype.eq_ignore_ascii_case("BLOB"))
+            })
+            .map(|(name, _)| name.as_str())
+            .collect();
+        if !cast_cols.is_empty() && !described.is_empty() {
+            let select_items: Vec<String> = described
+                .iter()
+                .map(|(name, _)| {
+                    let id = quote_identifier(name);
+                    if cast_cols.contains(&name.as_str()) {
+                        format!("CAST({id} AS VARCHAR) AS {id}")
+                    } else {
+                        id
+                    }
+                })
+                .collect();
+            conn.execute_batch(&format!(
+                "CREATE OR REPLACE VIEW {quoted_view} AS SELECT {} FROM {from}",
+                select_items.join(", ")
+            ))?;
+        }
+        views.push(view);
+    }
+    Ok(views)
+}
+
+/// Runs `DESCRIBE <select_sql>` and returns `(column_name, column_type)` pairs
+/// in select order.
+fn describe_query_columns(
+    conn: &Connection,
+    select_sql: &str,
+) -> Result<Vec<(String, String)>, DuckAnythingError> {
+    let mut stmt = conn.prepare(&format!("DESCRIBE {select_sql}"))?;
+    let rows = stmt
+        .query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
 }
 
 /// ATTACHes a DuckDB database read-only as `prefix` and exposes each user
@@ -4503,5 +4735,434 @@ mod database_format_tests {
             matches!(err, DuckAnythingError::PathValidation(_)),
             "{err:?}"
         );
+    }
+}
+
+#[cfg(test)]
+mod sqlite_lazy_tests {
+    use super::*;
+    use std::fs;
+    use tempfile::tempdir;
+
+    fn write_sqlite(dir: &Path, name: &str, script: &str) -> PathBuf {
+        let path = dir.join(name);
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute_batch(script).unwrap();
+        path
+    }
+
+    /// Attempts to load sqlite_scanner on `engine`; false means the extension
+    /// is unavailable (offline with an empty cache, etc.) and lazy-specific
+    /// assertions must be skipped.
+    fn scanner_ready(engine: &Engine) -> bool {
+        let mut guard = engine.inner.lock().unwrap();
+        engine.ensure_sqlite_scanner(&mut guard)
+    }
+
+    fn lazy() -> MountOptions {
+        MountOptions {
+            sqlite_lazy_load: true,
+        }
+    }
+
+    fn materialized() -> MountOptions {
+        MountOptions {
+            sqlite_lazy_load: false,
+        }
+    }
+
+    // T1.1 — MountOptions defaults to lazy loading enabled.
+    #[test]
+    fn mount_options_default_is_lazy_true() {
+        assert!(MountOptions::default().sqlite_lazy_load);
+    }
+
+    // T1.2/T1.3/T1.4 — extension rules, `.db` header sniffing, non-SQLite.
+    #[test]
+    fn is_local_sqlite_path_rules() {
+        let dir = tempdir().unwrap();
+        let csv = dir.path().join("sales.csv");
+        fs::write(&csv, "a\n1\n").unwrap();
+        let ddl = "CREATE TABLE t (a INTEGER);";
+        let sqlite = write_sqlite(dir.path(), "shop.sqlite", ddl);
+        let sqlite3 = write_sqlite(dir.path(), "shop.sqlite3", ddl);
+        let db_sqlite = write_sqlite(dir.path(), "shop.db", ddl);
+        let duckdb = dir.path().join("warehouse.duckdb");
+        let mut bytes = vec![0u8; 8];
+        bytes.extend_from_slice(b"DUCK");
+        bytes.extend_from_slice(&[0u8; 8]);
+        fs::write(&duckdb, bytes).unwrap();
+        let db_duck = dir.path().join("warehouse.db");
+        let mut bytes = vec![0u8; 8];
+        bytes.extend_from_slice(b"DUCK");
+        bytes.extend_from_slice(&[0u8; 8]);
+        fs::write(&db_duck, bytes).unwrap();
+        let no_ext = dir.path().join("plain");
+        fs::write(&no_ext, "x").unwrap();
+        let missing = dir.path().join("missing.sqlite");
+
+        assert!(Engine::is_local_sqlite_path(&sqlite));
+        assert!(Engine::is_local_sqlite_path(&sqlite3));
+        assert!(Engine::is_local_sqlite_path(&db_sqlite));
+        // Extension alone is enough for `.sqlite` even if the file is absent.
+        assert!(Engine::is_local_sqlite_path(&missing));
+        assert!(!Engine::is_local_sqlite_path(&duckdb));
+        assert!(!Engine::is_local_sqlite_path(&db_duck));
+        assert!(!Engine::is_local_sqlite_path(&csv));
+        assert!(!Engine::is_local_sqlite_path(&no_ext));
+        assert!(!Engine::is_local_sqlite_path(Path::new(
+            "s3://bucket/shop.sqlite"
+        )));
+    }
+
+    // T2.1/T2.2 — locked-down allow-dir mode makes the extension unavailable,
+    // flips the sticky flag, and falls back without retrying on later mounts.
+    #[test]
+    fn locked_mode_marks_scanner_unavailable_and_falls_back() {
+        let dir = tempdir().unwrap();
+        let path = write_sqlite(
+            dir.path(),
+            "shop.sqlite",
+            "CREATE TABLE items (id INTEGER, name TEXT);
+             INSERT INTO items VALUES (1, 'apple');",
+        );
+        let config = Config {
+            allow_dir: Some(dir.path().to_path_buf()),
+            ..Config::default()
+        };
+        let engine = Engine::new(&config).unwrap();
+        let info = engine.mount_file(&path, None).unwrap();
+        assert!(info.lazy_fallback, "locked mode must fall back");
+        {
+            let guard = engine.inner.lock().unwrap();
+            assert!(!guard.sqlite_scanner_loaded);
+            assert!(guard.sqlite_scanner_unavailable);
+        }
+        let result = engine.run_query("SELECT name FROM shop_items").unwrap();
+        assert_eq!(result.rows, vec![vec![Cell::Text("apple".into())]]);
+
+        // Second mount: still unavailable, still materializes.
+        let info2 = engine.mount_file(&path, Some("shop_copy")).unwrap();
+        assert!(info2.lazy_fallback);
+        let guard = engine.inner.lock().unwrap();
+        assert!(guard.sqlite_scanner_unavailable);
+        assert!(!guard.sqlite_scanner_loaded);
+    }
+
+    // T2.3 — with a usable extension LOAD succeeds and the flags reflect it.
+    #[test]
+    fn scanner_loads_when_available() {
+        let engine = Engine::new(&Config::default()).unwrap();
+        if !scanner_ready(&engine) {
+            println!("skipping: sqlite_scanner extension unavailable in this environment");
+            return;
+        }
+        {
+            let guard = engine.inner.lock().unwrap();
+            assert!(guard.sqlite_scanner_loaded);
+            assert!(!guard.sqlite_scanner_unavailable);
+        }
+
+        // T2.2 — once marked unavailable, ensure returns false immediately
+        // without attempting LOAD/INSTALL (the extension *is* available on
+        // this connection, so a retry would succeed and flip `loaded`).
+        let engine = Engine::new(&Config::default()).unwrap();
+        let mut guard = engine.inner.lock().unwrap();
+        guard.sqlite_scanner_unavailable = true;
+        assert!(!engine.ensure_sqlite_scanner(&mut guard));
+        assert!(!guard.sqlite_scanner_loaded);
+        assert!(guard.sqlite_scanner_unavailable);
+    }
+
+    // T3.1 — lazy mount queries data, reports no fallback, records lazy mode.
+    #[test]
+    fn lazy_mount_queries_data() {
+        let dir = tempdir().unwrap();
+        let path = write_sqlite(
+            dir.path(),
+            "shop.sqlite",
+            "CREATE TABLE items (id INTEGER, name TEXT);
+             INSERT INTO items VALUES (1, 'apple'), (2, 'pear');",
+        );
+        let engine = Engine::new(&Config::default()).unwrap();
+        if !scanner_ready(&engine) {
+            println!("skipping: sqlite_scanner extension unavailable");
+            return;
+        }
+        let info = engine.mount_file_with_options(&path, None, lazy()).unwrap();
+        assert!(!info.lazy_fallback);
+        assert_eq!(info.views, vec!["shop_items".to_string()]);
+        assert!(engine.list_views()[0].lazy_load);
+        let result = engine
+            .run_query("SELECT id, name FROM shop_items ORDER BY id")
+            .unwrap();
+        assert_eq!(
+            result.rows,
+            vec![
+                vec![Cell::Int(1), Cell::Text("apple".into())],
+                vec![Cell::Int(2), Cell::Text("pear".into())],
+            ]
+        );
+    }
+
+    // T3.2 — lazy and materialized paths produce identical view lists
+    // (sanitization + collision suffixes).
+    #[test]
+    fn lazy_and_materialized_view_names_match() {
+        let dir = tempdir().unwrap();
+        let path = write_sqlite(
+            dir.path(),
+            "weird.sqlite",
+            "CREATE TABLE \"a-b\" (x INTEGER);
+             CREATE TABLE \"a b\" (x INTEGER);
+             CREATE TABLE \"123tab\" (x INTEGER);
+             CREATE TABLE \"Users\" (x INTEGER);",
+        );
+        let lazy_engine = Engine::new(&Config::default()).unwrap();
+        if !scanner_ready(&lazy_engine) {
+            println!("skipping: sqlite_scanner extension unavailable");
+            return;
+        }
+        let mat_engine = Engine::new(&Config::default()).unwrap();
+        let lazy_info = lazy_engine
+            .mount_file_with_options(&path, None, lazy())
+            .unwrap();
+        let mat_info = mat_engine
+            .mount_file_with_options(&path, None, materialized())
+            .unwrap();
+        assert_eq!(lazy_info.views, mat_info.views);
+        assert_eq!(lazy_info.view_name, mat_info.view_name);
+        assert!(lazy_engine.list_views()[0].lazy_load);
+        assert!(!mat_engine.list_views()[0].lazy_load);
+    }
+
+    // T3.3 — untyped, mixed and all-NULL columns report the same column types
+    // and query values in both paths.
+    #[test]
+    fn lazy_and_materialized_types_and_values_match() {
+        let dir = tempdir().unwrap();
+        let path = write_sqlite(
+            dir.path(),
+            "types.sqlite",
+            "CREATE TABLE t (id INTEGER, untyped, mixed, allnull, name TEXT, raw BLOB);
+             INSERT INTO t VALUES (1, 'x', 1, NULL, 'a', x'01');
+             INSERT INTO t VALUES (2, 'y', 'two', NULL, 'b', x'0203');
+             INSERT INTO t VALUES (3, NULL, 2.5, NULL, NULL, NULL);",
+        );
+        let lazy_engine = Engine::new(&Config::default()).unwrap();
+        if !scanner_ready(&lazy_engine) {
+            println!("skipping: sqlite_scanner extension unavailable");
+            return;
+        }
+        let mat_engine = Engine::new(&Config::default()).unwrap();
+        lazy_engine
+            .mount_file_with_options(&path, None, lazy())
+            .unwrap();
+        mat_engine
+            .mount_file_with_options(&path, None, materialized())
+            .unwrap();
+
+        let lazy_desc = lazy_engine.describe_view("types_t").unwrap();
+        let mat_desc = mat_engine.describe_view("types_t").unwrap();
+        let lazy_types: Vec<(&str, &str)> = lazy_desc
+            .columns
+            .iter()
+            .map(|c| (c.name.as_str(), c.type_name.as_str()))
+            .collect();
+        let mat_types: Vec<(&str, &str)> = mat_desc
+            .columns
+            .iter()
+            .map(|c| (c.name.as_str(), c.type_name.as_str()))
+            .collect();
+        assert_eq!(lazy_types, mat_types);
+
+        let lazy_rows = lazy_engine
+            .run_query("SELECT * FROM types_t ORDER BY id")
+            .unwrap();
+        let mat_rows = mat_engine
+            .run_query("SELECT * FROM types_t ORDER BY id")
+            .unwrap();
+        assert_eq!(lazy_rows.rows, mat_rows.rows);
+    }
+
+    // T3.4 — fallback mount is queryable and uses the same view names as a
+    // lazy mount.
+    #[test]
+    fn locked_mode_fallback_is_queryable_with_same_views() {
+        let dir = tempdir().unwrap();
+        let path = write_sqlite(
+            dir.path(),
+            "shop.sqlite",
+            "CREATE TABLE items (id INTEGER, name TEXT);
+             INSERT INTO items VALUES (1, 'apple');
+             CREATE TABLE \"my items\" (id INTEGER);",
+        );
+        let locked = Config {
+            allow_dir: Some(dir.path().to_path_buf()),
+            ..Config::default()
+        };
+        let locked_engine = Engine::new(&locked).unwrap();
+        let info = locked_engine.mount_file(&path, None).unwrap();
+        assert!(info.lazy_fallback);
+        let result = locked_engine
+            .run_query("SELECT name FROM shop_items")
+            .unwrap();
+        assert_eq!(result.rows, vec![vec![Cell::Text("apple".into())]]);
+
+        let mat_engine = Engine::new(&Config::default()).unwrap();
+        let mat_info = mat_engine
+            .mount_file_with_options(&path, None, materialized())
+            .unwrap();
+        assert_eq!(info.views, mat_info.views);
+        assert!(!mat_engine.list_views()[0].lazy_load);
+    }
+
+    // T3.5 — disabling the option materializes and reports no fallback.
+    #[test]
+    fn lazy_disabled_materializes_without_fallback() {
+        let dir = tempdir().unwrap();
+        let path = write_sqlite(
+            dir.path(),
+            "shop.sqlite",
+            "CREATE TABLE items (id INTEGER);
+             INSERT INTO items VALUES (7);",
+        );
+        let engine = Engine::new(&Config::default()).unwrap();
+        let info = engine
+            .mount_file_with_options(&path, None, materialized())
+            .unwrap();
+        assert!(!info.lazy_fallback);
+        assert!(!engine.list_views()[0].lazy_load);
+        let result = engine.run_query("SELECT id FROM shop_items").unwrap();
+        assert_eq!(result.rows, vec![vec![Cell::Int(7)]]);
+        // Materialized mounts never need the extension.
+        let guard = engine.inner.lock().unwrap();
+        assert!(!guard.sqlite_scanner_loaded);
+    }
+
+    // T3.6 — lazy mount + query leaves source bytes and mtime untouched.
+    #[test]
+    fn lazy_mount_never_modifies_source() {
+        let dir = tempdir().unwrap();
+        let path = write_sqlite(
+            dir.path(),
+            "shop.sqlite",
+            "CREATE TABLE items (id INTEGER, name TEXT);
+             INSERT INTO items VALUES (1, 'apple');",
+        );
+        let before_bytes = fs::read(&path).unwrap();
+        let before_mtime = fs::metadata(&path).unwrap().modified().unwrap();
+
+        let engine = Engine::new(&Config::default()).unwrap();
+        if !scanner_ready(&engine) {
+            println!("skipping: sqlite_scanner extension unavailable");
+            return;
+        }
+        let info = engine.mount_file_with_options(&path, None, lazy()).unwrap();
+        assert!(!info.lazy_fallback);
+        engine.run_query("SELECT * FROM shop_items").unwrap();
+
+        assert_eq!(fs::read(&path).unwrap(), before_bytes);
+        assert_eq!(
+            fs::metadata(&path).unwrap().modified().unwrap(),
+            before_mtime
+        );
+    }
+
+    // T3.7 — the option is ignored for CSV mounts.
+    #[test]
+    fn option_ignored_for_csv() {
+        let dir = tempdir().unwrap();
+        let csv = dir.path().join("sales.csv");
+        fs::write(&csv, "id\n1\n").unwrap();
+        let e1 = Engine::new(&Config::default()).unwrap();
+        let e2 = Engine::new(&Config::default()).unwrap();
+        let i1 = e1.mount_file_with_options(&csv, None, lazy()).unwrap();
+        let i2 = e2
+            .mount_file_with_options(&csv, None, materialized())
+            .unwrap();
+        assert_eq!(i1, i2);
+        assert!(!i1.lazy_fallback);
+        assert_eq!(
+            e1.run_query("SELECT * FROM sales").unwrap().rows,
+            e2.run_query("SELECT * FROM sales").unwrap().rows
+        );
+    }
+
+    // T4.1/T4.4 — lazy mount survives rebuild (extension reloaded on the new
+    // connection) and stays lazy.
+    #[test]
+    fn rebuild_replays_lazy_sqlite_mount() {
+        let dir = tempdir().unwrap();
+        let path = write_sqlite(
+            dir.path(),
+            "shop.sqlite",
+            "CREATE TABLE items (id INTEGER, name TEXT);
+             INSERT INTO items VALUES (1, 'apple');",
+        );
+        let engine = Engine::new(&Config::default()).unwrap();
+        if !scanner_ready(&engine) {
+            println!("skipping: sqlite_scanner extension unavailable");
+            return;
+        }
+        engine.mount_file_with_options(&path, None, lazy()).unwrap();
+        assert!(
+            engine.inner.lock().unwrap().sqlite_scanner_loaded,
+            "scanner should be loaded before rebuild"
+        );
+        engine.rebuild().unwrap();
+        let result = engine.run_query("SELECT name FROM shop_items").unwrap();
+        assert_eq!(result.rows, vec![vec![Cell::Text("apple".into())]]);
+        assert!(engine.list_views()[0].lazy_load);
+        let guard = engine.inner.lock().unwrap();
+        assert!(guard.sqlite_scanner_loaded);
+        assert!(!guard.sqlite_scanner_unavailable);
+    }
+
+    // T4.2 — materialized mounts are replayed by materialization.
+    #[test]
+    fn rebuild_replays_materialized_sqlite_mount() {
+        let dir = tempdir().unwrap();
+        let path = write_sqlite(
+            dir.path(),
+            "shop.sqlite",
+            "CREATE TABLE items (id INTEGER, name TEXT);
+             INSERT INTO items VALUES (1, 'apple');",
+        );
+        let engine = Engine::new(&Config::default()).unwrap();
+        engine
+            .mount_file_with_options(&path, None, materialized())
+            .unwrap();
+        engine.rebuild().unwrap();
+        let result = engine.run_query("SELECT name FROM shop_items").unwrap();
+        assert_eq!(result.rows, vec![vec![Cell::Text("apple".into())]]);
+        assert!(!engine.list_views()[0].lazy_load);
+        assert!(!engine.inner.lock().unwrap().sqlite_scanner_loaded);
+    }
+
+    // T4.3 — an unavailable extension is not retried on rebuild; the fallback
+    // mount is materialized again and remains queryable.
+    #[test]
+    fn rebuild_does_not_retry_unavailable_scanner() {
+        let dir = tempdir().unwrap();
+        let path = write_sqlite(
+            dir.path(),
+            "shop.sqlite",
+            "CREATE TABLE items (id INTEGER, name TEXT);
+             INSERT INTO items VALUES (1, 'apple');",
+        );
+        let config = Config {
+            allow_dir: Some(dir.path().to_path_buf()),
+            ..Config::default()
+        };
+        let engine = Engine::new(&config).unwrap();
+        let info = engine.mount_file(&path, None).unwrap();
+        assert!(info.lazy_fallback);
+        engine.rebuild().unwrap();
+        let result = engine.run_query("SELECT name FROM shop_items").unwrap();
+        assert_eq!(result.rows, vec![vec![Cell::Text("apple".into())]]);
+        let guard = engine.inner.lock().unwrap();
+        assert!(!guard.sqlite_scanner_loaded);
+        assert!(guard.sqlite_scanner_unavailable);
     }
 }

@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::engine::{Engine, MountInfo};
+use crate::engine::{Engine, MountInfo, MountOptions};
 use crate::error::DuckAnythingError;
 use crate::s3::S3Config;
 use crate::security::Config;
@@ -26,6 +26,20 @@ pub struct MountRecord {
     /// mounts, and for legacy `s3://` records without a known connection).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub s3: Option<String>,
+    /// Whether local SQLite files are mounted lazily (`sqlite_scan`). Defaults
+    /// to true for legacy records and is omitted from TOML when true.
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub lazy_load: bool,
+}
+
+/// Serde default for [`MountRecord::lazy_load`] (enabled by default).
+fn default_true() -> bool {
+    true
+}
+
+/// Serde predicate skipping `lazy_load` when it is the default `true`.
+fn is_true(value: &bool) -> bool {
+    *value
 }
 
 /// S3/MinIO connection settings (`[[s3_connections]]` array entry). Absent
@@ -327,16 +341,25 @@ pub fn restore_mounts(engine: &Engine, cfg: &DataSourcesConfig) -> Vec<RestoreOu
         .iter()
         .cloned()
         .map(|record| {
-            let result = match record
-                .s3
-                .as_deref()
-                .filter(|id| is_s3_path(&record.path) && engine.s3_connection_config(id).is_some())
-            {
-                Some(conn_id) => {
-                    engine.mount_s3_file(Path::new(&record.path), record.alias.as_deref(), conn_id)
-                }
-                None => engine.mount_file(Path::new(&record.path), record.alias.as_deref()),
+            let options = MountOptions {
+                sqlite_lazy_load: record.lazy_load,
             };
+            let result =
+                match record.s3.as_deref().filter(|id| {
+                    is_s3_path(&record.path) && engine.s3_connection_config(id).is_some()
+                }) {
+                    Some(conn_id) => engine.mount_s3_file_with_options(
+                        Path::new(&record.path),
+                        record.alias.as_deref(),
+                        conn_id,
+                        options,
+                    ),
+                    None => engine.mount_file_with_options(
+                        Path::new(&record.path),
+                        record.alias.as_deref(),
+                        options,
+                    ),
+                };
             match result {
                 Ok(info) => RestoreOutcome {
                     record,
@@ -399,16 +422,19 @@ mod tests {
                     path: "/tmp/sales.csv".into(),
                     alias: Some("sales".into()),
                     s3: None,
+                    lazy_load: true,
                 },
                 MountRecord {
                     path: "s3://bucket/orders.parquet".into(),
                     alias: None,
                     s3: None,
+                    lazy_load: true,
                 },
                 MountRecord {
                     path: "/tmp/shop.sqlite".into(),
                     alias: Some("shop".into()),
                     s3: None,
+                    lazy_load: true,
                 },
             ],
             s3_connections: Vec::new(),
@@ -512,11 +538,13 @@ mod tests {
                     path: "s3://bucket-a/sales.csv".into(),
                     alias: None,
                     s3: Some("minio".into()),
+                    lazy_load: true,
                 },
                 MountRecord {
                     path: "s3://bucket-b/orders.parquet".into(),
                     alias: Some("orders".into()),
                     s3: Some("aws".into()),
+                    lazy_load: true,
                 },
             ],
             ..Default::default()
@@ -663,5 +691,59 @@ mod tests {
         };
         cfg.save_to(&base).unwrap();
         assert_eq!(DataSourcesConfig::load_from(&base).unwrap(), cfg);
+    }
+
+    // T6.1 — legacy config without `lazy_load` deserializes as true.
+    #[test]
+    fn mount_lazy_load_defaults_true_for_legacy_config() {
+        let (_dir, base) = base();
+        fs::create_dir_all(&base).unwrap();
+        fs::write(
+            config_path(&base),
+            "[[mounts]]\npath = \"/tmp/shop.sqlite\"\n",
+        )
+        .unwrap();
+        let loaded = DataSourcesConfig::load_from(&base).unwrap();
+        assert_eq!(loaded.mounts.len(), 1);
+        assert!(loaded.mounts[0].lazy_load);
+    }
+
+    // T6.2 — default true is omitted from the serialized TOML.
+    #[test]
+    fn mount_lazy_load_true_is_not_serialized() {
+        let (_dir, base) = base();
+        let cfg = DataSourcesConfig {
+            mounts: vec![MountRecord {
+                path: "/tmp/shop.sqlite".into(),
+                alias: None,
+                s3: None,
+                lazy_load: true,
+            }],
+            ..Default::default()
+        };
+        cfg.save_to(&base).unwrap();
+        let text = fs::read_to_string(config_path(&base)).unwrap();
+        assert!(!text.contains("lazy_load"), "{text}");
+    }
+
+    // T6.3 — explicit false is written to TOML and round-trips.
+    #[test]
+    fn mount_lazy_load_false_is_serialized_and_round_trips() {
+        let (_dir, base) = base();
+        let cfg = DataSourcesConfig {
+            mounts: vec![MountRecord {
+                path: "/tmp/shop.sqlite".into(),
+                alias: Some("shop".into()),
+                s3: None,
+                lazy_load: false,
+            }],
+            ..Default::default()
+        };
+        cfg.save_to(&base).unwrap();
+        let text = fs::read_to_string(config_path(&base)).unwrap();
+        assert!(text.contains("lazy_load = false"), "{text}");
+        let loaded = DataSourcesConfig::load_from(&base).unwrap();
+        assert_eq!(loaded, cfg);
+        assert!(!loaded.mounts[0].lazy_load);
     }
 }

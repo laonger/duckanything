@@ -1971,6 +1971,7 @@ dependencies = [
  "duckanything-mcp",
  "gpui-kit",
  "rfd",
+ "rusqlite",
  "rust-i18n",
  "serde",
  "serde_json",

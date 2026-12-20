@@ -13,6 +13,7 @@ use std::time::Instant;
 
 use duckanything_core::engine::Engine;
 use duckanything_core::engine::FileFormat;
+use duckanything_core::engine::MountInfo;
 use duckanything_core::export::{ExportFormat, ExportOptions};
 use duckanything_core::format::{QueryResult, cell_to_string};
 use duckanything_core::security::{Config, ENV_EXPORT_DIR, default_export_dir};
@@ -102,6 +103,8 @@ struct AddDialog {
     /// A native file-picker is currently open (`浏览…` guard against re-entry).
     browsing: bool,
     use_ssl: bool,
+    /// File tab: lazy-load SQLite sources (`sqlite_scan`) when checked.
+    lazy_load: bool,
     file_path: Entity<InputState>,
     file_alias: Entity<InputState>,
     s3_alias: Entity<InputState>,
@@ -421,6 +424,40 @@ fn is_s3_path(value: &str) -> bool {
     value.trim_start().to_ascii_lowercase().starts_with("s3://")
 }
 
+/// Whether the data source dialog should show the lazy-load checkbox for
+/// `path` (local SQLite files only).
+fn should_show_lazy_load(path: &str) -> bool {
+    Engine::is_local_sqlite_path(Path::new(path.trim()))
+}
+
+/// Effective `lazy_load` value submitted for `path`: the checkbox value for
+/// SQLite paths, and the default `true` for everything else (the checkbox is
+/// hidden there, so a stale unchecked value must not stick to the record).
+fn dialog_lazy_load(checked: bool, path: &str) -> bool {
+    if should_show_lazy_load(path) {
+        checked
+    } else {
+        true
+    }
+}
+
+/// Pre-fill value for the lazy-load checkbox when editing `path`: the stored
+/// record's value, defaulting to `true` when the record is missing.
+fn lazy_load_for_edit(mounts: &[MountRecord], path: &str) -> bool {
+    mounts
+        .iter()
+        .find(|r| r.path == path)
+        .map(|r| r.lazy_load)
+        .unwrap_or(true)
+}
+
+/// User-facing fallback notice for a mount result, or `None` when the mount
+/// did not fall back from lazy loading to materialization.
+fn lazy_fallback_notice(info: &MountInfo) -> Option<String> {
+    info.lazy_fallback
+        .then(|| t!("main.lazy_fallback_notice").to_string())
+}
+
 /// Filename extension for `format` used when a typed name has none (or a
 /// different one).
 fn export_extension(format: ExportFormat) -> &'static str {
@@ -697,6 +734,7 @@ impl AppState {
                 error: None,
                 browsing: false,
                 use_ssl: false,
+                lazy_load: true,
                 file_path,
                 file_alias,
                 s3_alias,
@@ -1024,6 +1062,7 @@ impl AppState {
         self.dialog.tab = 0;
         self.dialog.editing_path = None;
         self.dialog.s3_connection_id = None;
+        self.dialog.lazy_load = true;
         self.dialog.error = None;
         self.dialog
             .file_path
@@ -1058,6 +1097,7 @@ impl AppState {
             None
         };
         self.dialog.editing_path = Some(path.clone());
+        self.dialog.lazy_load = lazy_load_for_edit(&self.config.mounts, &path);
         self.dialog.error = None;
         self.dialog
             .file_path
@@ -1282,6 +1322,7 @@ impl AppState {
             }
             Ok(_) => {
                 let editing = self.dialog.editing_path.clone();
+                let lazy_load = dialog_lazy_load(self.dialog.lazy_load, &path);
                 let result = match &editing {
                     Some(old_path) => edit_mount(
                         &self.engine,
@@ -1291,6 +1332,7 @@ impl AppState {
                         &path,
                         alias,
                         None,
+                        lazy_load,
                     ),
                     None => add_mount(
                         &self.engine,
@@ -1299,28 +1341,32 @@ impl AppState {
                         &path,
                         alias,
                         None,
+                        lazy_load,
                     ),
                 };
-                self.handle_mount_result(result, path, alias, editing, cx);
+                self.handle_mount_result(result, path, alias, editing, lazy_load, cx);
             }
         }
     }
 
     fn handle_mount_result(
         &mut self,
-        result: Result<duckanything_core::engine::MountInfo, SourceError>,
+        result: Result<MountInfo, SourceError>,
         path: String,
         alias: Option<&str>,
         editing_path: Option<String>,
+        lazy_load: bool,
         cx: &mut Context<Self>,
     ) {
         match result {
             Ok(info) => {
+                let fallback_notice = lazy_fallback_notice(&info);
                 let outcome = RestoreOutcome {
                     record: MountRecord {
                         path: path.clone(),
                         alias: alias.map(str::to_string),
                         s3: None,
+                        lazy_load,
                     },
                     mounted: Some(info),
                     error: None,
@@ -1339,7 +1385,7 @@ impl AppState {
                 }
                 self.dialog.open = false;
                 self.dialog.error = None;
-                self.notice = None;
+                self.notice = fallback_notice;
             }
             Err(e) => {
                 self.dialog.error = Some(e.to_string());
@@ -1461,6 +1507,9 @@ impl AppState {
         let edit_alias = file_alias.as_ref().and_then(|a| a.as_deref());
         // The connection the S3 dialog tab is currently editing/creating.
         let s3_connection = self.dialog.s3_connection_id.clone();
+        // S3 objects are never local SQLite files; the flag is only carried
+        // so an existing S3 record is preserved across an edit.
+        let lazy_load = true;
         let result = match &editing {
             Some(old_path) => edit_mount(
                 &self.engine,
@@ -1470,6 +1519,7 @@ impl AppState {
                 &path,
                 edit_alias,
                 s3_connection.as_deref(),
+                lazy_load,
             ),
             None => add_mount(
                 &self.engine,
@@ -1478,15 +1528,18 @@ impl AppState {
                 &path,
                 edit_alias,
                 s3_connection.as_deref(),
+                lazy_load,
             ),
         };
         match result {
             Ok(info) => {
+                let fallback_notice = lazy_fallback_notice(&info);
                 let outcome = RestoreOutcome {
                     record: MountRecord {
                         path: path.clone(),
                         alias: edit_alias.map(str::to_string),
                         s3: s3_connection,
+                        lazy_load,
                     },
                     mounted: Some(info),
                     error: None,
@@ -1505,7 +1558,7 @@ impl AppState {
                 }
                 self.dialog.open = false;
                 self.dialog.error = None;
-                self.notice = None;
+                self.notice = fallback_notice;
             }
             Err(e) => {
                 self.dialog.error = Some(e.to_string());
@@ -1528,6 +1581,7 @@ impl AppState {
             &path,
             None,
             connection_id.as_deref(),
+            true,
         ) {
             Ok(info) => {
                 self.outcomes.push(RestoreOutcome {
@@ -1535,6 +1589,7 @@ impl AppState {
                         path: path.clone(),
                         alias: None,
                         s3: connection_id,
+                        lazy_load: true,
                     },
                     mounted: Some(info),
                     error: None,
@@ -2674,7 +2729,8 @@ impl AppState {
     }
 
     fn render_file_tab(&self, cx: &Context<Self>) -> AnyElement {
-        div()
+        let show_lazy = should_show_lazy_load(self.dialog.file_path.read(cx).value().as_ref());
+        let base = div()
             .flex()
             .flex_col()
             .gap_2()
@@ -2705,8 +2761,27 @@ impl AppState {
                     .id("dialog-file-alias")
                     .aria_label(t!("main.alias_aria").to_string())
                     .w_full(),
+            );
+        if show_lazy {
+            base.child(
+                Checkbox::new("dialog-file-lazy-load")
+                    .label(t!("main.lazy_load_label").to_string())
+                    .checked(self.dialog.lazy_load)
+                    .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                        this.dialog.lazy_load = *checked;
+                        cx.notify();
+                    })),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(TEXT_MUTED))
+                    .child(t!("main.lazy_load_hint").to_string()),
             )
             .into_any_element()
+        } else {
+            base.into_any_element()
+        }
     }
 
     fn render_s3_tab(&self, cx: &Context<Self>) -> AnyElement {
@@ -3790,6 +3865,92 @@ mod tests {
         assert_eq!(
             export_split_absolute("/", ExportFormat::Csv).unwrap_err(),
             "请输入文件名"
+        );
+    }
+
+    // T8.1 — the lazy-load checkbox is shown for local SQLite paths only.
+    #[test]
+    fn lazy_checkbox_visibility_is_sqlite_only() {
+        assert!(should_show_lazy_load(" /tmp/shop.sqlite "));
+        assert!(should_show_lazy_load("/tmp/shop.sqlite3"));
+        assert!(!should_show_lazy_load("/tmp/sales.csv"));
+        assert!(!should_show_lazy_load("s3://bucket/shop.sqlite"));
+        assert!(!should_show_lazy_load("https://example.com/shop.sqlite"));
+        assert!(!should_show_lazy_load(""));
+    }
+
+    // T8.2 — new sources default to lazy on; editing pre-fills the record.
+    #[test]
+    fn lazy_load_defaults_and_edit_prefill() {
+        let record = |path: &str, lazy_load: bool| MountRecord {
+            path: path.into(),
+            alias: None,
+            s3: None,
+            lazy_load,
+        };
+        let mounts = vec![
+            record("/tmp/a.sqlite", false),
+            record("/tmp/b.sqlite", true),
+        ];
+        assert!(!lazy_load_for_edit(&mounts, "/tmp/a.sqlite"));
+        assert!(lazy_load_for_edit(&mounts, "/tmp/b.sqlite"));
+        assert!(lazy_load_for_edit(&mounts, "/tmp/unknown.sqlite"));
+    }
+
+    // T8.3 — the submitted value uses the checkbox for SQLite paths and the
+    // default true elsewhere.
+    #[test]
+    fn dialog_lazy_load_submission_value() {
+        assert!(!dialog_lazy_load(false, "/tmp/shop.sqlite"));
+        assert!(dialog_lazy_load(true, "/tmp/shop.sqlite"));
+        assert!(dialog_lazy_load(false, "/tmp/sales.csv"));
+        assert!(dialog_lazy_load(true, "/tmp/sales.csv"));
+    }
+
+    // T8.4 — a fallback result produces the localized notice; normal mounts
+    // produce none.
+    #[test]
+    fn lazy_fallback_notice_only_on_fallback() {
+        rust_i18n::set_locale("zh-CN");
+        let info = |lazy_fallback: bool| MountInfo {
+            view_name: "shop".into(),
+            views: vec!["shop_items".into()],
+            file_path: PathBuf::from("/tmp/shop.sqlite"),
+            format: FileFormat::Sqlite,
+            lazy_fallback,
+        };
+        assert!(lazy_fallback_notice(&info(false)).is_none());
+        let notice = lazy_fallback_notice(&info(true)).expect("fallback notice");
+        assert_eq!(
+            notice,
+            "懒加载不可用，该 SQLite 数据源已改为物化加载到内存。"
+        );
+    }
+
+    // T8.5 — both locale files carry the three keys in sync, and the zh-CN
+    // translations load at runtime.
+    #[test]
+    fn lazy_load_locale_keys_present_in_both_languages() {
+        rust_i18n::set_locale("zh-CN");
+        let en = include_str!("../locales/en.yml");
+        let zh = include_str!("../locales/zh-CN.yml");
+        for key in ["lazy_load_label", "lazy_load_hint", "lazy_fallback_notice"] {
+            assert!(en.contains(&format!("  {key}:")), "en.yml missing {key}");
+            assert!(zh.contains(&format!("  {key}:")), "zh-CN.yml missing {key}");
+        }
+        assert!(en.contains("Lazy load (read on query)"));
+        assert!(en.contains("Lazy loading is unavailable"));
+        assert_eq!(
+            t!("main.lazy_load_label").to_string(),
+            "懒加载（查询时按需读取）"
+        );
+        assert_eq!(
+            t!("main.lazy_load_hint").to_string(),
+            "挂载时不把整个数据库读入内存，查询时再按需从 SQLite 文件读取数据。"
+        );
+        assert_eq!(
+            t!("main.lazy_fallback_notice").to_string(),
+            "懒加载不可用，该 SQLite 数据源已改为物化加载到内存。"
         );
     }
 }

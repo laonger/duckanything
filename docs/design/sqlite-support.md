@@ -10,7 +10,9 @@
 
 ## 2. 技术选型
 
-**不使用 DuckDB 的 sqlite 扩展（sqlite_scanner），改用 `rusqlite`（bundled）。**
+> **更新**：以下"不使用 sqlite_scanner"的结论已被推翻。现行设计是默认用 DuckDB 的 `sqlite_scanner` 扩展懒加载（本地 `LOAD` 失败时才 `INSTALL`，扩展不可用或 `DUCKANYTHING_ALLOW_DIR` 锁定模式下回退 `rusqlite` 物化），详见 [`sqlite-lazy-load.md`](sqlite-lazy-load.md)。`rusqlite` 仍保留用于只读枚举表名与列类型推断。
+
+**（已过时）不使用 DuckDB 的 sqlite 扩展（sqlite_scanner），改用 `rusqlite`（bundled）。**
 
 理由：
 - duckdb-rs（截至 2.0.1 / DuckDB 2.0.1，crate 版本 1.20001）仍没有 `sqlite_scanner` feature，bundled 构建里没有该扩展；

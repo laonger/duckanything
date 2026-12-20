@@ -112,6 +112,34 @@ impl SqliteReader {
             rows,
         })
     }
+
+    /// Reads at most `limit` rows of `table` and returns its column names plus
+    /// the inferred DuckDB types, using the same inference as [`read_table`].
+    /// Used by the lazy `sqlite_scan` mount path to align column types (e.g.
+    /// cast `BLOB` columns that should be `VARCHAR`).
+    pub fn sample_column_meta(
+        &self,
+        table: &str,
+        limit: usize,
+    ) -> Result<(Vec<String>, Vec<&'static str>), DuckAnythingError> {
+        let quoted = format!("\"{}\"", table.replace('"', "\"\""));
+        let mut stmt = self
+            .conn
+            .prepare(&format!("SELECT * FROM {quoted} LIMIT {limit}"))
+            .map_err(sqlite_err)?;
+        let column_names: Vec<String> = stmt.column_names().map(|s| s.to_string()).collect();
+        let rows = stmt
+            .query_map([], |row| {
+                (0..column_names.len())
+                    .map(|i| row.get::<usize, SqliteValue>(i))
+                    .collect::<Result<Vec<_>, _>>()
+            })
+            .map_err(sqlite_err)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(sqlite_err)?;
+        let column_types = infer_column_types(&rows, column_names.len());
+        Ok((column_names, column_types))
+    }
 }
 
 /// Maps a rusqlite error into the `Sqlite` error variant.

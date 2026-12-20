@@ -200,7 +200,7 @@
 
 **🟢 绿 — 实现**
 - 更新 `docs/design/sqlite-support.md` 中被推翻的"不使用 sqlite_scanner"结论（指向新设计文档）。
-- 确认临时探针 `crates/core/tests/sqlite_scanner_probe.rs` 的去留（需用户确认）。
+- 临时探针 `crates/core/tests/sqlite_scanner_probe.rs` 已删除。
 - 可选：更新 `AGENTS.md` 过时的 SQLite 物化描述。
 
 **🧪 测试**：`cargo test --workspace && cargo clippy --workspace --all-targets && cargo fmt --check`

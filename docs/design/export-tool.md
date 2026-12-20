@@ -59,12 +59,12 @@
 
 ### 3.4 输入
 
-- `sql`：与 `run_sql` 相同的只读 SQL（SELECT/WITH/FROM），导出其结果集。
+- `sql`：与 `duckanything_run_sql` 相同的只读 SQL（SELECT/WITH/FROM），导出其结果集。
 - `file`：目标输出路径。
 - `format`：可选，见 3.2。
 - `table_name`：可选，仅 `duckdb` 格式有效，结果集写入的表名，默认 `data`。合法性校验复用 `validate_alias` 同款规则（`[a-z0-9_]+` 且不以数字开头），不合法直接报错——导出走内部通道，标识符校验是主防线，双引号拼接仅是纵深防御。
 - `overwrite`：可选，默认 false。
-- `timeout_secs`：可选，同 `run_sql` 语义。
+- `timeout_secs`：可选，同 `duckanything_run_sql` 语义。
 
 CLI 形态：`duckanything export <file数据源> "<sql>" --to <输出路径> [--format ...] [--overwrite]`（与 `query` 子命令对齐：数据源作为位置参数）。
 

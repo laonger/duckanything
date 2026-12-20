@@ -92,21 +92,21 @@ src/
 | Tool | 输入 | 输出 | 说明 |
 |------|------|------|------|
 | `load_file` | `path`, `alias`（可选） | 视图名 + schema 摘要 | 挂载文件为视图，返回视图名和列信息 |
-| `run_sql` | `sql`（MCP 模式无 `format` 参数，data 固定 JSON 数组；CLI 对应能力用 `--format`） | 格式化结果 + 元信息 | 在已挂载视图上执行 SELECT |
-| `list_files` | 无 | 视图名列表 + 各自 schema | 列出当前挂载的所有文件 |
-| `describe` | `view` | 列名 + 类型 + 样例值 | 查看视图 schema，帮 LLM 写 SQL |
+| `duckanything_run_sql` | `sql`（MCP 模式无 `format` 参数，data 固定 JSON 数组；CLI 对应能力用 `--format`） | 格式化结果 + 元信息 | 在已挂载视图上执行 SELECT |
+| `duckanything_list_files` | 无 | 视图名列表 + 各自 schema | 列出当前挂载的所有文件 |
+| `duckanything_describe` | `view` | 列名 + 类型 + 样例值 | 查看视图 schema，帮 LLM 写 SQL |
 
 **设计决策**：
 - **不提供 `unload_file`**：MCP server 生命周期 = 进程生命周期，客户端重启即清空，单独卸载是伪需求。如果后续有需求再加。
-- `run_sql` 接受任意 SQL（校验只读后执行），而不是拆成多个细粒度 tools（filter/aggregate/group）——细粒度 tools 会把 LLM 的表达力锁死，任意 SQL 才是 DuckDB 的正确打开方式。
+- `duckanything_run_sql` 接受任意 SQL（校验只读后执行），而不是拆成多个细粒度 tools（filter/aggregate/group）——细粒度 tools 会把 LLM 的表达力锁死，任意 SQL 才是 DuckDB 的正确打开方式。
 - **不提供 `list_dir`**：路径由 LLM 从用户对话上下文拿，不做文件系统枚举（减少攻击面）。
 
 **返回结构（讨论定稿，方案 C 混合信封）**：
 - 所有 tool 统一返回信封：`ok`（布尔）、`data`、`metadata`。
 - `load_file`：`data` 为 JSON 对象（`view_name`、`file_path`、`format`），`metadata.columns` 为列名/类型数组。**不返回行数**（讨论定稿，方案 A）：挂载保持轻快，行数由 LLM 需要时自行 count。
-- `describe`：`data` 为 JSON 数组，每元素含列名、类型、最多 3 个样例值；`metadata.view_name`。
-- `run_sql`：`data` 为 JSON 数组（每行一个对象），`metadata` 含 `truncated` 标志、`returned_rows`，截断时必含 `total_rows`（通过一条 count(*) 包裹原查询获取，仅在截断场景发生）、`elapsed_ms`。
-- `list_files`：`data` 为 JSON 数组，每元素含 `view_name`、`file_path`、`format`、`columns`。
+- `duckanything_describe`：`data` 为 JSON 数组，每元素含列名、类型、最多 3 个样例值；`metadata.view_name`。
+- `duckanything_run_sql`：`data` 为 JSON 数组（每行一个对象），`metadata` 含 `truncated` 标志、`returned_rows`，截断时必含 `total_rows`（通过一条 count(*) 包裹原查询获取，仅在截断场景发生）、`elapsed_ms`。
+- `duckanything_list_files`：`data` 为 JSON 数组，每元素含 `view_name`、`file_path`、`format`、`columns`。
 
 ### 3.7 CLI 模式
 
@@ -116,7 +116,7 @@ duckanything query <file> "<sql>"     # 单次查询，结果输出到 stdout
 duckanything describe <file>          # 查看文件 schema（列名/类型/样例值）
 ```
 
-CLI 直接调 core 层，格式默认 `table`，`--format` 可切换。用 `clap` derive 风格定义子命令。`describe` 与 MCP `describe` tool 共享同一核心能力（CLI 侧临时挂载 → describe，用户无感），命名与语义完全对齐（讨论定稿，方案 A）。
+CLI 直接调 core 层，格式默认 `table`，`--format` 可切换。用 `clap` derive 风格定义子命令。`describe` 与 MCP `duckanything_describe` tool 共享同一核心能力（CLI 侧临时挂载 → describe，用户无感），命名与语义完全对齐（讨论定稿，方案 A）。
 
 ## 4. 依赖关系
 
@@ -148,7 +148,7 @@ main.rs → mcp/server.rs → mcp/tools.rs → core/engine.rs
   → 返回视图名 + schema 摘要（列名/类型，供 LLM 后续写 SQL）
 ```
 
-### MCP 模式：run_sql
+### MCP 模式：duckanything_run_sql
 
 ```
 客户端 → MCP request（SQL 文本）
@@ -177,7 +177,7 @@ main.rs → mcp/server.rs → mcp/tools.rs → core/engine.rs
 
 ## 7. 验收标准
 
-1. `cargo run -- serve` 后，Claude Desktop 配置 stdio MCP 能完成：load_file → describe → run_sql 三步查询 CSV/JSON/Parquet 文件。
+1. `cargo run -- serve` 后，Claude Desktop 配置 stdio MCP 能完成：load_file → duckanything_describe → duckanything_run_sql 三步查询 CSV/JSON/Parquet 文件。
 2. `cargo run -- query data.csv "SELECT * FROM data LIMIT 5"` 输出对齐的文本表格。
 3. 非 SELECT 语句（如 `DROP TABLE`）被拒绝并返回明确错误。
 4. 超过 max_rows 的结果被截断并提示总行数。

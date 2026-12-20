@@ -644,7 +644,7 @@ impl Engine {
     /// overriding the configured default for this single call.
     ///
     /// Semantics are identical to [`Engine::run_query`] except the wall-clock
-    /// timeout value is caller-supplied. Used by the MCP `run_sql` tool so a
+    /// timeout value is caller-supplied. Used by the MCP `duckanything_run_sql` tool so a
     /// caller can grant a heavier scan more time per-query.
     pub fn run_query_with_timeout(
         &self,
@@ -1102,7 +1102,7 @@ impl Engine {
         }
         self.ensure_remote_allowed()?;
         if pattern.starts_with("s3://") && config.is_configured() {
-            // Bind the bucket to this connection so a follow-up run_sql with
+            // Bind the bucket to this connection so a follow-up duckanything_run_sql with
             // the listed s3:// path uses the same credentials.
             if let Ok((bucket, _, _)) = split_s3_pattern(pattern) {
                 self.bind_s3_bucket(&bucket, connection_id)?;

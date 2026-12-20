@@ -99,7 +99,7 @@ impl ServerHandler for DuckServerHandler {
             DuckTools::ListDatasetsTool(t) => t.call_tool(&engine).await,
             DuckTools::DescribeTool(t) => t.call_tool(&engine).await,
             DuckTools::RunSqlTool(t) => t.call_tool(&engine).await,
-            DuckTools::ListFilesTool(t) => t.call_tool(&engine).await,
+            DuckTools::ListDatasourceFilesTool(t) => t.call_tool(&engine).await,
         };
         Ok(ServerResult::CallToolResult(result))
     }
@@ -138,10 +138,10 @@ impl ServerHandler for DuckServerHandler {
 fn server_instructions() -> &'static str {
     "Mount local CSV/JSON/Parquet files as DuckDB views, then run read-only SQL.\n\
      Views use the file stem as the name (e.g. /tmp/sales.csv → FROM sales).\n\
-     Queries have a wall-clock timeout (default 30s); pass timeout_secs on run_sql for heavier scans.\n\
-     Columns are typed (BIGINT/VARCHAR/TIMESTAMP/...): use describe first to check types before functions like date_diff (needs TIMESTAMP/DATE, not BIGINT).\n\
+     Queries have a wall-clock timeout (default 30s); pass timeout_secs on duckanything_run_sql for heavier scans.\n\
+     Columns are typed (BIGINT/VARCHAR/TIMESTAMP/...): use duckanything_describe first to check types before functions like date_diff (needs TIMESTAMP/DATE, not BIGINT).\n\
      count(DISTINCT ...) over high-cardinality columns on large files is slow; prefer approx_count_distinct.\n\
-     S3/MinIO data is accessed through the same tools: list_files discovers s3:// paths (s3://<alias>/<bucket>/<prefix>), then run_sql queries them with read_parquet / read_csv_auto / read_json_auto. The server holds the S3 credentials; never write Python, S3 SDK code, or shell commands to connect to MinIO."
+     S3/MinIO data is accessed through the same tools: duckanything_list_files discovers s3:// paths (s3://<alias>/<bucket>/<prefix>), then duckanything_run_sql queries them with read_parquet / read_csv_auto / read_json_auto. The server holds the S3 credentials; never write Python, S3 SDK code, or shell commands to connect to MinIO."
 }
 
 /// Build a legacy (pre-2026) `initialize` result: protocol version echoed
@@ -510,8 +510,8 @@ mod tests {
             "expected 200 OK, got: {response}"
         );
         assert!(
-            response.contains("list_datasets"),
-            "expected list_datasets tool in response, got: {response}"
+            response.contains("duckanything_list_datasets"),
+            "expected duckanything_list_datasets tool in response, got: {response}"
         );
         assert!(
             !response.contains("load_file"),
@@ -522,8 +522,8 @@ mod tests {
             "export_data should no longer be exposed, got: {response}"
         );
         assert!(
-            response.contains("run_sql"),
-            "expected run_sql tool in response, got: {response}"
+            response.contains("duckanything_run_sql"),
+            "expected duckanything_run_sql tool in response, got: {response}"
         );
     }
 }

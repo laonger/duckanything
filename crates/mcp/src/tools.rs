@@ -1,7 +1,8 @@
 //! Wave 4 Lane A: MCP tool definitions and dispatch.
 //!
-//! Four tools are exposed to MCP clients — `list_datasets`, `describe`,
-//! `run_sql` and `list_files` — all backed by the synchronous [`Engine`]
+//! Four tools are exposed to MCP clients — `duckanything_list_datasets`,
+//! `duckanything_describe`, `duckanything_run_sql` and
+//! `duckanything_list_files` — all backed by the synchronous [`Engine`]
 //! API. Every tool returns a uniform JSON envelope as its single text block:
 //!
 //! ```json
@@ -33,7 +34,7 @@ use duckanything_core::engine::{Engine, FileFormat, S3Connection};
 use duckanything_core::error::DuckAnythingError;
 use duckanything_core::format::{Cell, Format, format_result};
 
-/// Default row limit for `run_sql` when the caller does not pass `max_rows`.
+/// Default row limit for `duckanything_run_sql` when the caller does not pass `max_rows`.
 /// Mirrors `Config::default().max_rows` (the tool layer has no config access).
 const DEFAULT_MAX_ROWS: usize = 100;
 
@@ -52,9 +53,9 @@ const MAX_TOOL_TIMEOUT_SECS: u64 = 600;
 /// Lists datasets currently available for querying (mounted views), including
 /// each view's column names and types.
 #[mcp_tool(
-    name = "list_datasets",
-    description = "Lists datasets currently available for querying (mounted views). Each entry has the mount's view names, source file path, format, and column names/types. metadata.s3_connections lists the registered S3 connections (id, alias, endpoint; credentials omitted). Use the returned view names with run_sql. S3/MinIO buckets and objects are browsed with list_files, not listed here unless mounted.",
-    title = "List Datasets",
+    name = "duckanything_list_datasets",
+    description = "Lists datasets currently available for querying (mounted views). Each entry has the mount's view names, source file path, format, and column names/types. metadata.s3_connections lists the registered S3 connections (id, alias, endpoint; credentials omitted). Use the returned view names with duckanything_run_sql. S3/MinIO buckets and objects are browsed with duckanything_list_files, not listed here unless mounted.",
+    title = "DuckAnything List Datasets",
     idempotent_hint = true,
     destructive_hint = false,
     open_world_hint = false,
@@ -67,7 +68,7 @@ impl ListDatasetsTool {
     pub async fn call_tool(&self, engine: &Arc<Engine>) -> CallToolResult {
         let engine = Arc::clone(engine);
         tokio::task::spawn_blocking(move || {
-            tracing::debug!(tool = "list_datasets", "call_tool");
+            tracing::debug!(tool = "duckanything_list_datasets", "call_tool");
             let mounts = engine.list_views();
             let data = mounts
                 .iter()
@@ -89,7 +90,7 @@ impl ListDatasetsTool {
                                     .collect::<Vec<_>>(),
                                 Err(err) => {
                                     tracing::warn!(
-                                        tool = "list_datasets",
+                                        tool = "duckanything_list_datasets",
                                         view = %view,
                                         error = %err,
                                         "describe_view failed while listing datasets"
@@ -135,9 +136,9 @@ impl ListDatasetsTool {
 
 /// Describes a mounted view: column names, DuckDB types, and sample values.
 #[mcp_tool(
-    name = "describe",
-    description = "Describes a mounted view (a view name from list_datasets): column names, DuckDB types, and up to three sample values per column. Works only on mounted views; for S3/MinIO files not mounted, find paths with list_files and inspect them with run_sql (e.g. SELECT * FROM read_parquet('s3://bucket/key') LIMIT 0 or read_csv_auto('s3://bucket/key') LIMIT 0). All S3/MinIO access goes through these MCP tools with server-side credentials — do not write Python or S3 SDK code to connect to MinIO.",
-    title = "Describe View",
+    name = "duckanything_describe",
+    description = "Describes a mounted view (a view name from duckanything_list_datasets): column names, DuckDB types, and up to three sample values per column. Works only on mounted views; for S3/MinIO files not mounted, find paths with duckanything_list_files and inspect them with duckanything_run_sql (e.g. SELECT * FROM read_parquet('s3://bucket/key') LIMIT 0 or read_csv_auto('s3://bucket/key') LIMIT 0). All S3/MinIO access goes through these MCP tools with server-side credentials — do not write Python or S3 SDK code to connect to MinIO.",
+    title = "DuckAnything Describe",
     idempotent_hint = true,
     destructive_hint = false,
     open_world_hint = false,
@@ -154,7 +155,7 @@ impl DescribeTool {
         let view = self.view.clone();
         let engine = Arc::clone(engine);
         tokio::task::spawn_blocking(move || {
-            tracing::debug!(tool = "describe", view = %view, "call_tool");
+            tracing::debug!(tool = "duckanything_describe", view = %view, "call_tool");
             match engine.describe_view(&view) {
                 Ok(desc) => {
                     let data = desc
@@ -172,7 +173,7 @@ impl DescribeTool {
                     envelope_ok(serde_json::Value::Array(data), metadata)
                 }
                 Err(err) => {
-                    tracing::warn!(tool = "describe", error = %err, "call_tool failed");
+                    tracing::warn!(tool = "duckanything_describe", error = %err, "call_tool failed");
                     envelope_err(&err)
                 }
             }
@@ -184,9 +185,9 @@ impl DescribeTool {
 
 /// Runs a read-only SQL query (SELECT/WITH/FROM) against mounted views.
 #[mcp_tool(
-    name = "run_sql",
-    description = "Runs a read-only SQL query (SELECT/WITH/FROM) in DuckDB against mounted views and S3/MinIO objects. S3 data is queried directly with DuckDB table functions on s3:// paths, e.g. SELECT * FROM read_parquet('s3://bucket/prefix/*.parquet'), read_csv_auto('s3://bucket/file.csv'), read_json_auto('s3://bucket/file.json'), or glob('s3://bucket/*.csv'). Use list_files to discover s3:// paths (s3://<alias>/<bucket>/<prefix>) and list_datasets for mounted view names. The server holds the S3 credentials and applies them automatically — do not write Python, S3 SDK code, or shell commands to access MinIO/S3. One SQL statement per call.",
-    title = "Run SQL",
+    name = "duckanything_run_sql",
+    description = "Runs a read-only SQL query (SELECT/WITH/FROM) in DuckDB against mounted views and S3/MinIO objects. S3 data is queried directly with DuckDB table functions on s3:// paths, e.g. SELECT * FROM read_parquet('s3://bucket/prefix/*.parquet'), read_csv_auto('s3://bucket/file.csv'), read_json_auto('s3://bucket/file.json'), or glob('s3://bucket/*.csv'). Use duckanything_list_files to discover s3:// paths (s3://<alias>/<bucket>/<prefix>) and duckanything_list_datasets for mounted view names. The server holds the S3 credentials and applies them automatically — do not write Python, S3 SDK code, or shell commands to access MinIO/S3. One SQL statement per call.",
+    title = "DuckAnything Run SQL",
     idempotent_hint = true,
     destructive_hint = false,
     open_world_hint = false,
@@ -223,7 +224,7 @@ impl RunSqlTool {
         let engine = Arc::clone(engine);
         tokio::task::spawn_blocking(move || {
             tracing::debug!(
-                tool = "run_sql",
+                tool = "duckanything_run_sql",
                 sql = %sql,
                 max_rows = max_rows,
                 timeout_secs = ?timeout_secs,
@@ -237,7 +238,7 @@ impl RunSqlTool {
             let mut result = match result {
                 Ok(result) => result,
                 Err(err) => {
-                    tracing::warn!(tool = "run_sql", error = %err, "call_tool failed");
+                    tracing::warn!(tool = "duckanything_run_sql", error = %err, "call_tool failed");
                     return envelope_err(&err);
                 }
             };
@@ -292,16 +293,16 @@ impl RunSqlTool {
 /// the buckets on the endpoint when `path` is `s3://` / `s3://<alias>`.
 /// Does not mount or query files.
 #[mcp_tool(
-    name = "list_files",
-    description = "Lists object paths matching a glob pattern in a remote S3/MinIO bucket via DuckDB httpfs. Pass path \"s3://\" to list the buckets on the default endpoint, or \"s3://<alias>\" (an S3 connection alias or id from list_datasets metadata.s3_connections) to list that connection's buckets; \"s3://<alias>/<bucket>/<prefix>\" lists objects in that bucket via the alias's connection. Returned s3:// paths can be queried directly with run_sql (read_parquet / read_csv_auto / read_json_auto) — no Python or S3 SDK code is needed. Does not mount or query files; use list_datasets to see datasets already mounted.",
-    title = "List Files",
+    name = "duckanything_list_files",
+    description = "Lists object paths matching a glob pattern in a remote S3/MinIO bucket via DuckDB httpfs. Pass path \"s3://\" to list the buckets on the default endpoint, or \"s3://<alias>\" (an S3 connection alias or id from duckanything_list_datasets metadata.s3_connections) to list that connection's buckets; \"s3://<alias>/<bucket>/<prefix>\" lists objects in that bucket via the alias's connection. Returned s3:// paths can be queried directly with duckanything_run_sql (read_parquet / read_csv_auto / read_json_auto) — no Python or S3 SDK code is needed. Does not mount or query files; use duckanything_list_datasets to see datasets already mounted.",
+    title = "DuckAnything List Files",
     idempotent_hint = true,
     destructive_hint = false,
     open_world_hint = false,
     read_only_hint = true
 )]
 #[derive(Debug, ::serde::Deserialize, ::serde::Serialize, JsonSchema)]
-pub struct ListFilesTool {
+pub struct ListDatasourceFilesTool {
     /// Remote glob pattern (`s3://bucket/prefix/` or with `*`/`**`
     /// wildcards). Lists matching object paths in the S3/MinIO bucket via
     /// DuckDB httpfs; a trailing `/` lists the prefix's immediate children.
@@ -350,13 +351,13 @@ fn resolve_s3_alias_path(
     }
 }
 
-impl ListFilesTool {
+impl ListDatasourceFilesTool {
     pub async fn call_tool(&self, engine: &Arc<Engine>) -> CallToolResult {
         let pattern = self.path.clone();
         let limit = self.limit.unwrap_or(1000) as usize;
         let engine = Arc::clone(engine);
         tokio::task::spawn_blocking(move || {
-            tracing::debug!(tool = "list_files", pattern = %pattern, "call_tool");
+            tracing::debug!(tool = "duckanything_list_files", pattern = %pattern, "call_tool");
             let (target, connection, is_bucket_listing) =
                 resolve_s3_alias_path(&pattern, &engine.s3_connections());
             let result = if is_bucket_listing {
@@ -393,7 +394,7 @@ impl ListFilesTool {
                     envelope_ok(data, metadata)
                 }
                 Err(err) => {
-                    tracing::warn!(tool = "list_files", error = %err, "call_tool failed");
+                    tracing::warn!(tool = "duckanything_list_files", error = %err, "call_tool failed");
                     envelope_err(&err)
                 }
             }
@@ -409,7 +410,12 @@ impl ListFilesTool {
 // `CallToolError`).
 tool_box!(
     DuckTools,
-    [ListDatasetsTool, DescribeTool, RunSqlTool, ListFilesTool]
+    [
+        ListDatasetsTool,
+        DescribeTool,
+        RunSqlTool,
+        ListDatasourceFilesTool
+    ]
 );
 
 // ---------------------------------------------------------------------------
@@ -587,17 +593,17 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn list_datasets_reports_csv_columns_and_run_sql_works() {
+    async fn duckanything_list_datasets_reports_csv_columns_and_run_sql_works() {
         let dir = tempdir().unwrap();
         let csv = dir.path().join("data.csv");
         fs::write(&csv, "a,b\n1,2\n3,4\n").unwrap();
         let engine = Arc::new(Engine::new(&Config::default()).unwrap());
         engine.mount_file(&csv, None).unwrap();
 
-        // list_datasets: reports the mounted CSV with per-view column info.
+        // duckanything_list_datasets: reports the mounted CSV with per-view column info.
         let result = ListDatasetsTool {}.call_tool(&engine).await;
         let env = envelope(&result);
-        assert_eq!(env["ok"], true, "list_datasets failed: {env}");
+        assert_eq!(env["ok"], true, "duckanything_list_datasets failed: {env}");
         assert_eq!(env["metadata"]["count"], 1_i64);
         let entry = &env["data"].as_array().unwrap()[0];
         assert_eq!(entry["view_name"], "data");
@@ -613,7 +619,7 @@ mod tests {
         assert_eq!(cols[1]["name"], "b");
         assert_eq!(cols[1]["type"], "BIGINT");
 
-        // run_sql: returns rows as a JSON array plus query metadata.
+        // duckanything_run_sql: returns rows as a JSON array plus query metadata.
         let query = RunSqlTool {
             sql: "SELECT * FROM data".to_string(),
             max_rows: None,
@@ -621,7 +627,7 @@ mod tests {
         };
         let result = query.call_tool(&engine).await;
         let env = envelope(&result);
-        assert_eq!(env["ok"], true, "run_sql failed: {env}");
+        assert_eq!(env["ok"], true, "duckanything_run_sql failed: {env}");
         let data = env["data"].as_array().unwrap();
         assert_eq!(data.len(), 2);
         assert_eq!(data[0]["a"], 1_i64);
@@ -634,7 +640,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn list_datasets_reports_registered_s3_connections_without_credentials() {
+    async fn duckanything_list_datasets_reports_registered_s3_connections_without_credentials() {
         use duckanything_core::s3::S3Config;
 
         let engine = Arc::new(Engine::new(&Config::default()).unwrap());
@@ -653,7 +659,7 @@ mod tests {
 
         let result = ListDatasetsTool {}.call_tool(&engine).await;
         let env = envelope(&result);
-        assert_eq!(env["ok"], true, "list_datasets failed: {env}");
+        assert_eq!(env["ok"], true, "duckanything_list_datasets failed: {env}");
         assert_eq!(env["metadata"]["count"], 0_i64);
         let conns = env["metadata"]["s3_connections"].as_array().unwrap();
         assert_eq!(conns.len(), 1);
@@ -665,7 +671,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn list_datasets_reports_sqlite_views_with_columns() {
+    async fn duckanything_list_datasets_reports_sqlite_views_with_columns() {
         let dir = tempdir().unwrap();
         let path = dir.path().join("shop.sqlite");
         {
@@ -683,7 +689,7 @@ mod tests {
 
         let result = ListDatasetsTool {}.call_tool(&engine).await;
         let env = envelope(&result);
-        assert_eq!(env["ok"], true, "list_datasets failed: {env}");
+        assert_eq!(env["ok"], true, "duckanything_list_datasets failed: {env}");
         assert_eq!(env["metadata"]["count"], 1_i64);
         let entry = &env["data"].as_array().unwrap()[0];
         assert_eq!(entry["view_name"], "shop");
@@ -710,7 +716,7 @@ mod tests {
         assert_eq!(user_cols[1]["name"], "name");
         assert_eq!(user_cols[1]["type"], "VARCHAR");
 
-        // Query a materialized view through run_sql.
+        // Query a materialized view through duckanything_run_sql.
         let query = RunSqlTool {
             sql: "SELECT name FROM shop_users".to_string(),
             max_rows: None,
@@ -718,12 +724,12 @@ mod tests {
         };
         let result = query.call_tool(&engine).await;
         let env = envelope(&result);
-        assert_eq!(env["ok"], true, "run_sql failed: {env}");
+        assert_eq!(env["ok"], true, "duckanything_run_sql failed: {env}");
         assert_eq!(env["data"][0]["name"], "alice");
     }
 
     #[tokio::test]
-    async fn run_sql_respects_max_rows_and_reports_truncation() {
+    async fn duckanything_run_sql_respects_max_rows_and_reports_truncation() {
         let dir = tempdir().unwrap();
         let csv = dir.path().join("data.csv");
         fs::write(&csv, "a,b\n1,2\n3,4\n").unwrap();
@@ -737,7 +743,7 @@ mod tests {
         };
         let result = query.call_tool(&engine).await;
         let env = envelope(&result);
-        assert_eq!(env["ok"], true, "run_sql failed: {env}");
+        assert_eq!(env["ok"], true, "duckanything_run_sql failed: {env}");
         assert_eq!(env["data"].as_array().unwrap().len(), 1);
         assert_eq!(env["metadata"]["truncated"], true);
         assert_eq!(env["metadata"]["returned_rows"], 1_i64);
@@ -745,7 +751,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn run_sql_timeout_returns_actionable_error() {
+    async fn duckanything_run_sql_timeout_returns_actionable_error() {
         let engine = Arc::new(Engine::new(&Config::default()).unwrap());
         // A recursive CTE that will not finish within 1s (no table needed).
         let query = RunSqlTool {
@@ -762,7 +768,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn run_sql_timeout_secs_clamped_to_max() {
+    async fn duckanything_run_sql_timeout_secs_clamped_to_max() {
         let engine = Arc::new(Engine::new(&Config::default()).unwrap());
         // A huge timeout is silently clamped to MAX_TOOL_TIMEOUT_SECS; a fast
         // query still succeeds (no panic, no hang).
@@ -773,14 +779,14 @@ mod tests {
         };
         let result = query.call_tool(&engine).await;
         let env = envelope(&result);
-        assert_eq!(env["ok"], true, "run_sql failed: {env}");
+        assert_eq!(env["ok"], true, "duckanything_run_sql failed: {env}");
         assert_eq!(env["data"][0]["1"], 1_i64);
     }
 
     #[tokio::test]
-    async fn list_files_remote_rejects_local_path() {
+    async fn duckanything_list_files_rejects_local_path() {
         let engine = Arc::new(Engine::new(&Config::default()).unwrap());
-        let list = ListFilesTool {
+        let list = ListDatasourceFilesTool {
             path: "/tmp/some/dir/".to_string(),
             limit: None,
         }
@@ -792,9 +798,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn list_files_s3_root_without_s3_config_errors() {
+    async fn duckanything_list_files_s3_root_without_s3_config_errors() {
         let engine = Arc::new(Engine::new(&Config::default()).unwrap());
-        let result = ListFilesTool {
+        let result = ListDatasourceFilesTool {
             path: "s3:///".to_string(),
             limit: None,
         }
@@ -806,12 +812,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn list_files_alias_bucket_listing_uses_named_connection() {
+    async fn duckanything_list_files_alias_bucket_listing_uses_named_connection() {
         let engine = Arc::new(Engine::new(&Config::default()).unwrap());
         engine
             .register_s3_connection_with_alias("minio", Some("本地"), S3Config::default())
             .unwrap();
-        let result = ListFilesTool {
+        let result = ListDatasourceFilesTool {
             path: "s3://本地".to_string(),
             limit: None,
         }
@@ -867,28 +873,31 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn list_files_remote_parses_optional_limit() {
+    async fn duckanything_list_files_parses_optional_limit() {
         let tool: DuckTools = DuckTools::try_from(call_params(
-            "list_files",
+            "duckanything_list_files",
             serde_json::json!({ "path": "s3://bucket/data/", "limit": 5 }),
         ))
-        .expect("list_files arguments should parse");
-        let DuckTools::ListFilesTool(tool) = tool else {
-            panic!("expected the list_files variant");
+        .expect("duckanything_list_files arguments should parse");
+        let DuckTools::ListDatasourceFilesTool(tool) = tool else {
+            panic!("expected the ListDatasourceFilesTool variant");
         };
         assert_eq!(tool.path, "s3://bucket/data/");
         assert_eq!(tool.limit, Some(5));
     }
 
     #[test]
-    fn list_files_missing_path_is_rejected() {
-        let err =
-            DuckTools::try_from(call_params("list_files", serde_json::json!({}))).unwrap_err();
+    fn duckanything_list_files_missing_path_is_rejected() {
+        let err = DuckTools::try_from(call_params(
+            "duckanything_list_files",
+            serde_json::json!({}),
+        ))
+        .unwrap_err();
         assert!(err.to_string().contains("path"), "error: {err}");
     }
 
     #[tokio::test]
-    async fn run_sql_zero_timeout_uses_default() {
+    async fn duckanything_run_sql_zero_timeout_uses_default() {
         let engine = Arc::new(Engine::new(&Config::default()).unwrap());
         // timeout_secs = 0 is treated as "use the server default" (not an
         // immediate timeout), so a fast query succeeds.
@@ -899,7 +908,7 @@ mod tests {
         };
         let result = query.call_tool(&engine).await;
         let env = envelope(&result);
-        assert_eq!(env["ok"], true, "run_sql failed: {env}");
+        assert_eq!(env["ok"], true, "duckanything_run_sql failed: {env}");
     }
 
     // -----------------------------------------------------------------------
@@ -910,7 +919,12 @@ mod tests {
     fn tools_list_exposes_the_four_tools_only() {
         let tools = DuckTools::tools();
         let names: Vec<&str> = tools.iter().map(|t| t.name.as_str()).collect();
-        for expected in ["list_datasets", "describe", "run_sql", "list_files"] {
+        for expected in [
+            "duckanything_list_datasets",
+            "duckanything_describe",
+            "duckanything_run_sql",
+            "duckanything_list_files",
+        ] {
             assert!(
                 names.contains(&expected),
                 "tools/list should include {expected}: {names:?}"
@@ -922,8 +936,8 @@ mod tests {
 
         let list_files = tools
             .iter()
-            .find(|t| t.name == "list_files")
-            .expect("list_files tool present");
+            .find(|t| t.name == "duckanything_list_files")
+            .expect("duckanything_list_files tool present");
         let extra = list_files
             .input_schema
             .extra

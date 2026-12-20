@@ -206,10 +206,10 @@ mod tests {
 
     #[test]
     fn extracts_method_and_name_for_tools_call() {
-        let body = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"list_datasets","arguments":{}}}"#;
+        let body = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"duckanything_list_datasets","arguments":{}}}"#;
         let (method, name) = sep2243_headers_from_body(body).unwrap();
         assert_eq!(method, "tools/call");
-        assert_eq!(name.as_deref(), Some("list_datasets"));
+        assert_eq!(name.as_deref(), Some("duckanything_list_datasets"));
     }
 
     #[test]
@@ -306,10 +306,10 @@ mod tests {
 
     #[test]
     fn injects_meta_preserving_existing_params() {
-        let body = r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"run_sql","arguments":{}}}"#;
+        let body = r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"duckanything_run_sql","arguments":{}}}"#;
         let out = inject_meta(body).unwrap();
         let v: serde_json::Value = serde_json::from_str(&out).unwrap();
-        assert_eq!(v["params"]["name"], "run_sql");
+        assert_eq!(v["params"]["name"], "duckanything_run_sql");
         assert!(v["params"]["_meta"][PROTOCOL_VERSION_KEY].is_string());
         assert_eq!(v["id"], 7);
     }

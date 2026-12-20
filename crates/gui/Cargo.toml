@@ -22,9 +22,8 @@ before-packaging-command = "cargo build --release -p duckanything-gui"
 # cargo-packager downloads from raw.githubusercontent.com at package time
 # (times out on this network). Install create-dmg locally to re-enable.
 formats = ["app"]
-# Icon paths are resolved relative to this crate dir (cargo-packager
-# chdirs to the config's parent dir before globbing).
-icons = ["../../assets/duckanything-macosx.icns"]
+# The app icon is compiled from the macOS 26 `.icon` bundle by
+# script/bundle-mac.sh (cargo-packager itself only understands .icns/PNG).
 product-name = "DuckAnything"
 identifier = "com.duckanything.app"
 category = "Developer Tools"

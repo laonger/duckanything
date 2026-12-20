@@ -1920,7 +1920,7 @@ checksum = "75b325c5dbd37f80359721ad39aca5a29fb04c89279657cffdda8736d0c0b9d2"
 
 [[package]]
 name = "duckanything"
-version = "0.3.0"
+version = "0.2.1"
 dependencies = [
  "clap",
  "duckanything-core",
@@ -1932,7 +1932,7 @@ dependencies = [
 
 [[package]]
 name = "duckanything-agent"
-version = "0.3.0"
+version = "0.2.1"
 dependencies = [
  "async-openai",
  "chrono",
@@ -1947,7 +1947,7 @@ dependencies = [
 
 [[package]]
 name = "duckanything-core"
-version = "0.3.0"
+version = "0.2.1"
 dependencies = [
  "duckdb",
  "hmac",
@@ -1964,7 +1964,7 @@ dependencies = [
 
 [[package]]
 name = "duckanything-gui"
-version = "0.3.0"
+version = "0.2.1"
 dependencies = [
  "duckanything-agent",
  "duckanything-core",
@@ -1983,7 +1983,7 @@ dependencies = [
 
 [[package]]
 name = "duckanything-mcp"
-version = "0.3.0"
+version = "0.2.1"
 dependencies = [
  "async-trait",
  "axum",

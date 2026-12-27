@@ -563,7 +563,15 @@ impl AgentUi {
     ) -> Self {
         let question = cx.new(|cx| TextareaState::new(window, cx));
         question.update(cx, |state, cx| {
-            state.set_placeholder(t!("agent.question_placeholder").to_string(), window, cx)
+            state.set_placeholder(
+                t!(
+                    "agent.question_placeholder",
+                    shortcut = crate::EXECUTE_SHORTCUT
+                )
+                .to_string(),
+                window,
+                cx,
+            )
         });
         let base_url = cx.new(|cx| InputState::new(window, cx));
         let api_key = cx.new(|cx| InputState::new(window, cx).masked(true));
@@ -872,7 +880,7 @@ impl AppState {
                             .label(if running {
                                 t!("agent.sending").to_string()
                             } else {
-                                t!("agent.send").to_string()
+                                t!("agent.send", shortcut = crate::EXECUTE_SHORTCUT).to_string()
                             })
                             .primary()
                             .xsmall()

@@ -1969,6 +1969,7 @@ dependencies = [
  "duckanything-agent",
  "duckanything-core",
  "duckanything-mcp",
+ "embed-resource",
  "gpui-kit",
  "rfd",
  "rusqlite",

@@ -308,15 +308,24 @@ mod tests {
     /// as `command`, `serve` as args, and the log level in `env`.
     #[test]
     fn stdio_snippet_json() {
-        let snippet = stdio_snippet("/usr/local/bin", None);
+        // Check both path joining and JSON escaping by parsing the generated
+        // snippet back into a value. The directory includes spaces and Unicode.
+        let dir = if cfg!(windows) {
+            r"C:\Program Files\数据工具"
+        } else {
+            "/opt/数据 tools"
+        };
+        let snippet = stdio_snippet(dir, None);
         let parsed: Value = serde_json::from_str(&snippet).expect("snippet must be valid JSON");
-        assert_eq!(parsed["command"], "/usr/local/bin/duckanything");
+        let expected = Path::new(dir).join(format!("duckanything{}", std::env::consts::EXE_SUFFIX));
+        assert_eq!(parsed["command"].as_str(), expected.to_str());
         assert_eq!(parsed["args"], serde_json::json!(["serve"]));
         assert_eq!(parsed["env"]["DUCKANYTHING_LOG"], "warn");
 
         // A trailing separator in the directory does not double up.
-        let parsed: Value = serde_json::from_str(&stdio_snippet("/opt/da/", None)).unwrap();
-        assert_eq!(parsed["command"], "/opt/da/duckanything");
+        let with_separator = format!("{dir}{}", std::path::MAIN_SEPARATOR);
+        let parsed: Value = serde_json::from_str(&stdio_snippet(&with_separator, None)).unwrap();
+        assert_eq!(parsed["command"].as_str(), expected.to_str());
     }
 
     /// Test 1b: the snippet carries S3 settings in its env so stdio clients

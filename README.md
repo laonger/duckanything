@@ -12,7 +12,7 @@ A desktop data query tool: mount local files (CSV / JSON / Parquet / SQLite / Du
 
 - **Multi-format data sources**: add a local file and query it right away — CSV, JSON, Parquet, SQLite (`.sqlite` / `.sqlite3`), and DuckDB databases (`.db` / `.duckdb`) are supported. Every table inside a SQLite or DuckDB database shows up as its own dataset.
 - **S3 / MinIO remote data**: connect directly to S3 or MinIO (multiple connections with different endpoints and credentials are supported), browse buckets and directories, and double-click a file to auto-generate and run a query — no need to download it first.
-- **SQL editor**: built-in editor with `⌘⏎` to run; results are shown as a table with automatic pagination of 100 rows per page.
+- **SQL editor**: built-in editor with `Ctrl+Enter` (Windows) or `⌘⏎` (macOS) to run; results are shown as a table with automatic pagination of 100 rows per page.
 - **Cross-source JOIN**: all mounted data sources live in the same query environment and can be JOINed like ordinary tables — mixing local files and remote objects works fine.
 - **Record details**: double-click any row in the result table to open a per-column detail panel on the right; supports drag-select copy and filtering by column name or value.
 - **Data export**: query results can be exported as CSV / JSON / Parquet / DuckDB database / Markdown tables.
@@ -20,6 +20,10 @@ A desktop data query tool: mount local files (CSV / JSON / Parquet / SQLite / Du
 - **Automatic state restore**: the data source list, S3 connections, and MCP settings are all persisted and remounted automatically after a restart.
 
 ## Installation
+
+**Windows x64** — Extract the ZIP and open `duckanything-gui.exe`. Keep `duckanything.exe` beside it for CLI and MCP clients. See the [Windows guide (Chinese)](docs/Windows.zh-CN.md).
+
+To build the ZIP from this checkout, use PowerShell 7 or later with a Windows x64 MSVC Rust toolchain (tested with Rust 1.101.0), Visual Studio C++ Build Tools, and a Windows SDK with `fxc.exe`. Run `.\script\bundle-windows.ps1` from the repository root. The ZIP goes into Cargo’s release directory. Packaging checks the SQLite extension SHA-256 and downloads the matching build from DuckDB if it is not cached locally.
 
 **Download (macOS, Apple Silicon)**: grab `DuckAnything.app` from the latest Release:
 
@@ -47,7 +51,7 @@ duckanything-gui
 ```
 
 1. Click "Add Source" in the sidebar and pick a local file (or switch to the S3 tab and fill in your MinIO/S3 connection details). It will appear in the Datasets list on the left.
-2. Click a dataset in the list and the editor fills in a template SQL query; press `⌘⏎` to run it.
+2. Click a dataset in the list and the editor fills in a template SQL query; press `Ctrl+Enter` (Windows) or `⌘⏎` (macOS) to run it.
 3. Double-click a row in the results to see per-column details; click a column header to drag-select and copy values.
 4. Once connected to S3 / MinIO, an entry for the connection appears in the sidebar — click it to browse the files in the bucket; right-click a file to "Add to data sources" directly.
 

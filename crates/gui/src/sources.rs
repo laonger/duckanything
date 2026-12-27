@@ -818,7 +818,9 @@ mod tests {
     /// The persisted TOML has the expected `[[mounts]]` shape.
     #[test]
     fn persisted_toml_shape() {
-        let (_dir, base, csv, engine) = fixture();
+        let (dir, base, _, engine) = fixture();
+        let csv = dir.path().join("数据 with spaces.csv");
+        fs::write(&csv, "id,value\n1,example\n").unwrap();
         let mut cfg = DataSourcesConfig::default();
         add_mount(
             &engine,
@@ -832,9 +834,14 @@ mod tests {
         .unwrap();
         let text = fs::read_to_string(config_path(&base)).unwrap();
         assert!(text.contains("[[mounts]]"));
-        assert!(text.contains(&format!("path = \"{}\"", csv.display())));
+        let parsed: toml::Value = toml::from_str(&text).expect("persisted TOML must parse");
+        let mounts = parsed["mounts"]
+            .as_array()
+            .expect("mounts must be an array");
+        assert_eq!(mounts.len(), 1);
+        assert_eq!(mounts[0]["path"].as_str(), csv.to_str());
         // No alias → no alias key.
-        assert!(!text.contains("alias"));
+        assert!(mounts[0].get("alias").is_none());
     }
 
     fn write_sqlite(dir: &Path, name: &str, script: &str) -> PathBuf {

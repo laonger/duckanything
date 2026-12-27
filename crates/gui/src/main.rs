@@ -5,6 +5,8 @@
 //! sidebar lists restored/mounted data sources and opens the dual-tab
 //! "add data source" dialog (file / S3).
 
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 use std::cell::Cell;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -60,6 +62,12 @@ use crate::sources::{
 
 rust_i18n::i18n!("locales", fallback = "en");
 use rust_i18n::t;
+
+const EXECUTE_SHORTCUT: &str = if cfg!(target_os = "macos") {
+    "⌘⏎"
+} else {
+    "Ctrl+Enter"
+};
 
 const BG_MAIN: u32 = 0x1e1f22;
 const BG_PANEL: u32 = 0x25272b;
@@ -554,7 +562,11 @@ impl AppState {
 
         let sql_input = cx.new(|cx| EditorState::new(window, cx).language("sql"));
         sql_input.update(cx, |state, cx| {
-            state.set_placeholder(t!("main.sql_placeholder").to_string(), window, cx)
+            state.set_placeholder(
+                t!("main.sql_placeholder", shortcut = EXECUTE_SHORTCUT).to_string(),
+                window,
+                cx,
+            )
         });
         // Agent configuration lives in ~/.config/duckanything/duckanything.toml
         // (`[agent]` section). A missing file yields the unconfigured default
@@ -2197,7 +2209,7 @@ impl AppState {
         let run_label = if self.running {
             t!("main.running")
         } else {
-            t!("main.run_sql")
+            t!("main.run_sql", shortcut = EXECUTE_SHORTCUT)
         };
         let toolbar = div()
             .flex()
@@ -3612,9 +3624,7 @@ impl Render for AppState {
     }
 }
 
-// Cmd+Q / Cmd+W: gpui apps have no default bindings — declare actions, bind
-// keys and register app-level handlers in `main`. Cmd+W quits the whole app
-// (single-window utility; the in-process MCP server must not outlive the UI).
+// The app owns one window; closing it also stops the in-process MCP server.
 gpui_kit::actions!(duckanything, [QuitApp, CloseWindow]);
 
 fn main() {
@@ -3622,10 +3632,17 @@ fn main() {
     gpui_kit::application()
         .with_assets(gpui_kit::assets::Assets)
         .run(|cx| {
-            cx.bind_keys([
-                gpui_kit::KeyBinding::new("cmd-q", QuitApp, None),
-                gpui_kit::KeyBinding::new("cmd-w", CloseWindow, None),
-            ]);
+            if !cfg!(windows) {
+                cx.bind_keys([
+                    gpui_kit::KeyBinding::new("cmd-q", QuitApp, None),
+                    gpui_kit::KeyBinding::new("cmd-w", CloseWindow, None),
+                ]);
+            } else {
+                cx.bind_keys([
+                    gpui_kit::KeyBinding::new("ctrl-q", QuitApp, None),
+                    gpui_kit::KeyBinding::new("ctrl-w", CloseWindow, None),
+                ]);
+            }
             cx.on_action(|_: &QuitApp, cx| cx.quit());
             cx.on_action(|_: &CloseWindow, cx| cx.quit());
 
@@ -3842,28 +3859,36 @@ mod tests {
     #[test]
     fn export_split_absolute_tests() {
         rust_i18n::set_locale("zh-CN");
+        let dir = std::env::temp_dir();
+        let path = |name: &str| dir.join(name);
         assert_eq!(
-            export_split_absolute("/tmp/out", ExportFormat::Csv).unwrap(),
-            PathBuf::from("/tmp/out.csv")
+            export_split_absolute(&path("out").to_string_lossy(), ExportFormat::Csv).unwrap(),
+            path("out.csv")
         );
         assert_eq!(
-            export_split_absolute("  /tmp/a/b  ", ExportFormat::Csv).unwrap(),
-            PathBuf::from("/tmp/a/b.csv")
+            export_split_absolute(&format!("  {}  ", path("a/b").display()), ExportFormat::Csv)
+                .unwrap(),
+            path("a/b.csv")
         );
         assert_eq!(
-            export_split_absolute("/tmp/out.json", ExportFormat::Json).unwrap(),
-            PathBuf::from("/tmp/out.json")
+            export_split_absolute(&path("out.json").to_string_lossy(), ExportFormat::Json).unwrap(),
+            path("out.json")
         );
         assert_eq!(
-            export_split_absolute("/tmp/out.parquet", ExportFormat::Csv).unwrap(),
-            PathBuf::from("/tmp/out.parquet.csv")
+            export_split_absolute(&path("out.parquet").to_string_lossy(), ExportFormat::Csv)
+                .unwrap(),
+            path("out.parquet.csv")
         );
         assert_eq!(
             export_split_absolute("relative/out", ExportFormat::Csv).unwrap_err(),
             "不是绝对路径"
         );
         assert_eq!(
-            export_split_absolute("/", ExportFormat::Csv).unwrap_err(),
+            export_split_absolute(
+                &dir.ancestors().last().unwrap().to_string_lossy(),
+                ExportFormat::Csv
+            )
+            .unwrap_err(),
             "请输入文件名"
         );
     }

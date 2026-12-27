@@ -280,6 +280,18 @@ pub async fn run_http_server_with_engine(
     engine: EngineSlot,
     host: &str,
     port: u16,
+    shutdown_rx: tokio::sync::watch::Receiver<bool>,
+) -> Result<(), DuckAnythingError> {
+    let listener = tokio::net::TcpListener::bind((host, port))
+        .await
+        .map_err(|e| DuckAnythingError::Io(std::io::Error::other(e.to_string())))?;
+    run_http_server_with_listener(engine, host, listener, shutdown_rx).await
+}
+
+async fn run_http_server_with_listener(
+    engine: EngineSlot,
+    host: &str,
+    listener: tokio::net::TcpListener,
     mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
 ) -> Result<(), DuckAnythingError> {
     use rust_mcp_sdk::TransportOptions;
@@ -291,6 +303,7 @@ pub async fn run_http_server_with_engine(
     use std::time::Duration;
 
     let handler = DuckServerHandler::new_with_slot(engine);
+    let port = listener.local_addr()?.port();
 
     tracing::info!(
         "MCP HTTP server listening on http://{host}:{port} (Streamable HTTP: http://{host}:{port}/mcp, SSE: http://{host}:{port}/sse)"
@@ -331,9 +344,6 @@ pub async fn run_http_server_with_engine(
 
     let app = rust_mcp_axum::mcp_routes(state, &mount, http_handler);
 
-    let listener = tokio::net::TcpListener::bind((host, port))
-        .await
-        .map_err(|e| DuckAnythingError::Io(std::io::Error::other(e.to_string())))?;
     axum::serve(listener, app)
         .with_graceful_shutdown(async move {
             // Resolves when the GUI flips the watch channel to `true`.
@@ -415,57 +425,52 @@ mod tests {
         assert_eq!(parsed[1]["amount"], 20);
     }
 
-    /// Smoke test: the HTTP server actually binds and listens on the given port.
+    /// Bind before starting the server so concurrent tests cannot race for a port.
+    async fn start_test_server() -> (
+        u16,
+        tokio::sync::watch::Sender<bool>,
+        tokio::task::JoinHandle<Result<(), DuckAnythingError>>,
+    ) {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .expect("bind ephemeral port");
+        let port = listener.local_addr().unwrap().port();
+        let engine = Arc::new(Engine::new(&Config::default()).expect("engine"));
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        let task = tokio::spawn(async move {
+            run_http_server_with_listener(EngineSlot::new(engine), "127.0.0.1", listener, rx).await
+        });
+        (port, tx, task)
+    }
+
+    /// Smoke test: a bound server accepts a connection and shuts down cleanly.
     #[tokio::test]
     async fn http_server_binds_and_listens() {
-        let port = 18923u16;
-        let task = tokio::spawn(async move {
-            let (_tx, rx) = tokio::sync::watch::channel(false);
-            let engine = Arc::new(Engine::new(&Config::default()).expect("engine"));
-            let _ =
-                run_http_server_with_engine(EngineSlot::new(engine), "127.0.0.1", port, rx).await;
-        });
-
-        // Give the server a moment to bind the listener.
-        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-        let connected = std::net::TcpStream::connect(("127.0.0.1", port)).is_ok();
-        task.abort();
-
-        assert!(connected, "HTTP server should be listening on port {port}");
+        let (port, shutdown, task) = start_test_server().await;
+        let stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .expect("connect to bound server");
+        drop(stream);
+        shutdown.send(true).expect("signal shutdown");
+        tokio::time::timeout(std::time::Duration::from_secs(10), task)
+            .await
+            .expect("server shutdown timed out")
+            .expect("server task panicked")
+            .expect("server failed");
     }
 
     /// Regression: a client that omits the SEP-2243 `Mcp-Method` header still
     /// gets a valid JSON response — the server injects the header from the body.
-    /// (Port 18924: distinct from the bind test's 18923 so the two tests can
-    /// run concurrently without fighting over the listener.)
-    ///
-    /// Multi-thread flavor: the test blocks on `std::net::TcpStream` reads, and
-    /// on a current-thread runtime that would starve the spawned server task.
+    /// The blocking HTTP client requires a multi-thread runtime.
     #[tokio::test(flavor = "multi_thread")]
     async fn http_server_accepts_requests_without_mcp_method_header() {
         use std::io::{Read, Write};
 
-        let port = 18924u16;
-        let task = tokio::spawn(async move {
-            let (_tx, rx) = tokio::sync::watch::channel(false);
-            let engine = Arc::new(Engine::new(&Config::default()).expect("engine"));
-            let _ =
-                run_http_server_with_engine(EngineSlot::new(engine), "127.0.0.1", port, rx).await;
-        });
-
-        // Wait until the listener is up (poll up to ~5s).
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        let mut stream = loop {
-            match std::net::TcpStream::connect(("127.0.0.1", port)) {
-                Ok(s) => break s,
-                Err(_) if std::time::Instant::now() < deadline => {
-                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-                }
-                Err(e) => panic!("server never became reachable on port {port}: {e}"),
-            }
-        };
+        let (port, _shutdown, task) = start_test_server().await;
+        let mut stream =
+            std::net::TcpStream::connect(("127.0.0.1", port)).expect("connect to bound server");
         stream
-            .set_read_timeout(Some(std::time::Duration::from_secs(2)))
+            .set_read_timeout(Some(std::time::Duration::from_secs(10)))
             .unwrap();
 
         // Raw HTTP/1.1 POST without any Mcp-Method / Mcp-Name header.
@@ -483,7 +488,7 @@ mod tests {
         );
         stream.write_all(request.as_bytes()).unwrap();
 
-        // Read until EOF (Connection: close) or the 2s read timeout, whichever first.
+        // Read until EOF (Connection: close) or the read timeout, whichever first.
         let mut response = Vec::new();
         let mut buf = [0u8; 4096];
         loop {

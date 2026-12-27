@@ -1,0 +1,2 @@
+// GPUI loads icon 1 from the executable for the window and taskbar.
+1 ICON "../../assets/duckanything-windows.ico"

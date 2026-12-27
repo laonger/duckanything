@@ -12,7 +12,7 @@
 
 - **多格式数据源**：添加本地文件即可查询，支持 CSV、JSON、Parquet、SQLite（`.sqlite` / `.sqlite3`）、DuckDB 数据库（`.db` / `.duckdb`）。SQLite 和 DuckDB 数据库里的每张表都会作为独立数据集出现。
 - **S3 / MinIO 远程数据**：直接连接 S3 或 MinIO（支持多个不同地址、不同凭据的连接），浏览 bucket 与目录，双击文件即可自动生成查询并执行，无需先下载到本地。
-- **SQL 编辑器**：内置编辑器，`⌘⏎` 一键运行；结果以表格展示，每页 100 行自动分页翻页。
+- **SQL 编辑器**：内置编辑器，`Ctrl+Enter`（Windows）或 `⌘⏎`（macOS） 一键运行；结果以表格展示，每页 100 行自动分页翻页。
 - **跨源 JOIN**：所有已挂载的数据源在同一个查询环境里，可以像普通表一样互相 JOIN，本地文件和远程对象混查也没问题。
 - **记录详情**：双击结果表的任意一行，右侧弹出该行的逐列详情；支持拖选复制、按列名或值搜索过滤。
 - **数据导出**：查询结果可导出为 CSV / JSON / Parquet / DuckDB 数据库 / Markdown 表格。
@@ -20,6 +20,10 @@
 - **状态自动恢复**：数据源列表、S3 连接、MCP 设置都会持久化，重启后自动恢复挂载。
 
 ## 安装
+
+**Windows x64**　解压 ZIP，双击 `duckanything-gui.exe`。请将 `duckanything.exe` 保留在同一目录。详见 [Windows 使用说明](Windows.zh-CN.md)。
+
+从源码打包时，请准备 Windows x64 MSVC 版 Rust（已验证 1.101.0）、Visual Studio C++ 生成工具和带 `fxc.exe` 的 Windows SDK。在仓库根目录用 PowerShell 7 或更高版本运行 `.\script\bundle-windows.ps1`，生成的 ZIP 位于 Cargo 的 release 目录。脚本会校验 SQLite 扩展的 SHA-256，若本地没有匹配版本，将从 DuckDB 官方仓库下载。
 
 **下载（macOS，Apple Silicon）**：从最新 Release 直接下载 `DuckAnything.app`：
 
@@ -47,7 +51,7 @@ duckanything-gui
 ```
 
 1. 点击侧栏「添加数据源」，选择一个本地文件（或切到 S3 标签页填写 MinIO/S3 连接信息），添加后它会出现在左侧 Datasets 列表。
-2. 点击列表中的数据集，编辑器会自动填入模板 SQL，按 `⌘⏎` 运行。
+2. 点击列表中的数据集，编辑器会自动填入模板 SQL，按 `Ctrl+Enter`（Windows）或 `⌘⏎`（macOS） 运行。
 3. 双击结果中的某一行查看逐列详情；点击列头即可拖选复制值。
 4. 连接了 S3 / MinIO 后，侧栏会出现对应连接的入口，点击即可浏览 bucket 里的文件；在文件上右键可直接「添加到数据源」。
 

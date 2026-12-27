@@ -527,7 +527,7 @@ pub(crate) struct AgentSettingsFields {
     pub(crate) base_url: Entity<InputState>,
     pub(crate) api_key: Entity<InputState>,
     pub(crate) model: Entity<InputState>,
-    pub(crate) custom_headers: Entity<InputState>,
+    pub(crate) custom_headers: Entity<TextareaState>,
     pub(crate) send_samples: bool,
 }
 
@@ -576,7 +576,7 @@ impl AgentUi {
         let base_url = cx.new(|cx| InputState::new(window, cx));
         let api_key = cx.new(|cx| InputState::new(window, cx).masked(true));
         let model = cx.new(|cx| InputState::new(window, cx));
-        let custom_headers = cx.new(|cx| InputState::new(window, cx));
+        let custom_headers = cx.new(|cx| TextareaState::new(window, cx));
         custom_headers.update(cx, |state, cx| {
             state.set_placeholder(t!("agent.headers_placeholder").to_string(), window, cx)
         });
@@ -1021,7 +1021,8 @@ impl AppState {
             .id("agent-settings-dialog")
             .occlude()
             .w(px(460.0))
-            .max_h(px(720.0))
+            .max_h(gpui_kit::relative(0.95))
+            .overflow_y_scrollbar()
             .flex()
             .flex_col()
             .gap_2()
@@ -1067,8 +1068,9 @@ impl AppState {
             )
             .child(field_label(t!("agent.custom_headers_label")))
             .child(
-                Input::new(&self.agent.settings.custom_headers)
-                    .id("agent-settings-custom-headers")
+                Textarea::new(&self.agent.settings.custom_headers)
+                    .accessibility_id("agent-settings-custom-headers")
+                    .h(px(64.0))
                     .aria_label(t!("agent.custom_headers_label").to_string())
                     .w_full(),
             )
@@ -1385,12 +1387,17 @@ mod tests {
             " sk-test ",
             " deepseek-chat ",
             true,
-            parse_headers_text("x-opencode-session: sess-123\n\n# comment\nbad-line-no-colon"),
+            parse_headers_text(
+                "x-opencode-session: sess-123\r\nx-project: demo\r\n# comment\nbad-line-no-colon",
+            ),
         );
         let cfg = form.validate().expect("valid form");
         assert_eq!(
             cfg.custom_headers,
-            vec![("x-opencode-session".to_string(), "sess-123".to_string())]
+            vec![
+                ("x-opencode-session".to_string(), "sess-123".to_string()),
+                ("x-project".to_string(), "demo".to_string()),
+            ]
         );
         assert_eq!(cfg.base_url, "https://api.deepseek.com/v1");
         assert_eq!(cfg.api_key, "sk-test");
@@ -1408,6 +1415,10 @@ mod tests {
         assert_eq!(refilled.base_url, cfg.base_url);
         assert_eq!(refilled.api_key, cfg.api_key);
         assert_eq!(refilled.model, cfg.model);
+        assert_eq!(
+            serialize_headers_text(&refilled.custom_headers),
+            "x-opencode-session: sess-123\nx-project: demo"
+        );
         assert!(refilled.send_samples);
 
         // Required fields: Base URL and Model.

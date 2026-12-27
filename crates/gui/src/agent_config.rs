@@ -42,7 +42,8 @@ struct AgentSection {
     api_key: String,
     model: String,
     send_samples: bool,
-    headers: std::collections::HashMap<String, String>,
+    // Iteration order becomes the order displayed in the settings dialog.
+    headers: std::collections::BTreeMap<String, String>,
 }
 
 /// Loads the `[agent]` section from `base/duckanything.toml`. A missing file

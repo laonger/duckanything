@@ -5,6 +5,7 @@
 //! unit-tested without GPUI. The `impl AppState` block at the bottom wires it
 //! to the GPUI widgets and to the shared SQL execution pipeline.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use duckanything_agent::{
@@ -365,6 +366,9 @@ pub(crate) fn parse_headers_text(text: &str) -> Vec<(String, String)> {
             }
             Some((key, value))
         })
+        // Match [agent.headers] on reload: key order, last value for a repeated key.
+        .collect::<BTreeMap<_, _>>()
+        .into_iter()
         .collect()
 }
 
@@ -1377,6 +1381,23 @@ mod tests {
         );
         assert!(parse_headers_text("").is_empty());
         assert!(parse_headers_text("   \n# c\n// c2\n").is_empty());
+    }
+
+    #[test]
+    fn custom_headers_keep_the_same_order_before_and_after_reload() {
+        let dir = tempdir().unwrap();
+        let expected = "x-alpha: first\nx-beta: second\nx-gamma: third";
+        for input in [
+            expected,
+            "x-gamma: third\r\nx-beta: old\r\nx-alpha: first\r\nx-beta: second",
+        ] {
+            let mut cfg = configured();
+            cfg.custom_headers = parse_headers_text(input);
+            assert_eq!(serialize_headers_text(&cfg.custom_headers), expected);
+            save(dir.path(), &cfg).unwrap();
+            let loaded = load(dir.path()).unwrap();
+            assert_eq!(loaded.custom_headers, cfg.custom_headers);
+        }
     }
 
     #[test]

@@ -56,7 +56,6 @@ jobs:
         with:
           name: macos-zip
           path: DuckAnything-aarch64-macos.zip
-          archive: false
           if-no-files-found: error
           retention-days: 7
 

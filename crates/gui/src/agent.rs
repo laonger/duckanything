@@ -5,6 +5,7 @@
 //! unit-tested without GPUI. The `impl AppState` block at the bottom wires it
 //! to the GPUI widgets and to the shared SQL execution pipeline.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use duckanything_agent::{
@@ -365,6 +366,9 @@ pub(crate) fn parse_headers_text(text: &str) -> Vec<(String, String)> {
             }
             Some((key, value))
         })
+        // Match [agent.headers] on reload: key order, last value for a repeated key.
+        .collect::<BTreeMap<_, _>>()
+        .into_iter()
         .collect()
 }
 
@@ -527,7 +531,7 @@ pub(crate) struct AgentSettingsFields {
     pub(crate) base_url: Entity<InputState>,
     pub(crate) api_key: Entity<InputState>,
     pub(crate) model: Entity<InputState>,
-    pub(crate) custom_headers: Entity<InputState>,
+    pub(crate) custom_headers: Entity<TextareaState>,
     pub(crate) send_samples: bool,
 }
 
@@ -563,12 +567,20 @@ impl AgentUi {
     ) -> Self {
         let question = cx.new(|cx| TextareaState::new(window, cx));
         question.update(cx, |state, cx| {
-            state.set_placeholder(t!("agent.question_placeholder").to_string(), window, cx)
+            state.set_placeholder(
+                t!(
+                    "agent.question_placeholder",
+                    shortcut = crate::EXECUTE_SHORTCUT
+                )
+                .to_string(),
+                window,
+                cx,
+            )
         });
         let base_url = cx.new(|cx| InputState::new(window, cx));
         let api_key = cx.new(|cx| InputState::new(window, cx).masked(true));
         let model = cx.new(|cx| InputState::new(window, cx));
-        let custom_headers = cx.new(|cx| InputState::new(window, cx));
+        let custom_headers = cx.new(|cx| TextareaState::new(window, cx));
         custom_headers.update(cx, |state, cx| {
             state.set_placeholder(t!("agent.headers_placeholder").to_string(), window, cx)
         });
@@ -872,7 +884,7 @@ impl AppState {
                             .label(if running {
                                 t!("agent.sending").to_string()
                             } else {
-                                t!("agent.send").to_string()
+                                t!("agent.send", shortcut = crate::EXECUTE_SHORTCUT).to_string()
                             })
                             .primary()
                             .xsmall()
@@ -1013,7 +1025,8 @@ impl AppState {
             .id("agent-settings-dialog")
             .occlude()
             .w(px(460.0))
-            .max_h(px(720.0))
+            .max_h(gpui_kit::relative(0.95))
+            .overflow_y_scrollbar()
             .flex()
             .flex_col()
             .gap_2()
@@ -1059,8 +1072,9 @@ impl AppState {
             )
             .child(field_label(t!("agent.custom_headers_label")))
             .child(
-                Input::new(&self.agent.settings.custom_headers)
-                    .id("agent-settings-custom-headers")
+                Textarea::new(&self.agent.settings.custom_headers)
+                    .accessibility_id("agent-settings-custom-headers")
+                    .h(px(64.0))
                     .aria_label(t!("agent.custom_headers_label").to_string())
                     .w_full(),
             )
@@ -1370,6 +1384,23 @@ mod tests {
     }
 
     #[test]
+    fn custom_headers_keep_the_same_order_before_and_after_reload() {
+        let dir = tempdir().unwrap();
+        let expected = "x-alpha: first\nx-beta: second\nx-gamma: third";
+        for input in [
+            expected,
+            "x-gamma: third\r\nx-beta: old\r\nx-alpha: first\r\nx-beta: second",
+        ] {
+            let mut cfg = configured();
+            cfg.custom_headers = parse_headers_text(input);
+            assert_eq!(serialize_headers_text(&cfg.custom_headers), expected);
+            save(dir.path(), &cfg).unwrap();
+            let loaded = load(dir.path()).unwrap();
+            assert_eq!(loaded.custom_headers, cfg.custom_headers);
+        }
+    }
+
+    #[test]
     fn settings_dialog_roundtrip_persists_and_clears_guide() {
         let dir = tempdir().unwrap();
         let form = AgentSettingsForm::from_values(
@@ -1377,12 +1408,17 @@ mod tests {
             " sk-test ",
             " deepseek-chat ",
             true,
-            parse_headers_text("x-opencode-session: sess-123\n\n# comment\nbad-line-no-colon"),
+            parse_headers_text(
+                "x-opencode-session: sess-123\r\nx-project: demo\r\n# comment\nbad-line-no-colon",
+            ),
         );
         let cfg = form.validate().expect("valid form");
         assert_eq!(
             cfg.custom_headers,
-            vec![("x-opencode-session".to_string(), "sess-123".to_string())]
+            vec![
+                ("x-opencode-session".to_string(), "sess-123".to_string()),
+                ("x-project".to_string(), "demo".to_string()),
+            ]
         );
         assert_eq!(cfg.base_url, "https://api.deepseek.com/v1");
         assert_eq!(cfg.api_key, "sk-test");
@@ -1400,6 +1436,10 @@ mod tests {
         assert_eq!(refilled.base_url, cfg.base_url);
         assert_eq!(refilled.api_key, cfg.api_key);
         assert_eq!(refilled.model, cfg.model);
+        assert_eq!(
+            serialize_headers_text(&refilled.custom_headers),
+            "x-opencode-session: sess-123\nx-project: demo"
+        );
         assert!(refilled.send_samples);
 
         // Required fields: Base URL and Model.

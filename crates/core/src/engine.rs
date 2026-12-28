@@ -1473,10 +1473,23 @@ fn is_local_sqlite_path(path: &Path) -> bool {
 
 /// Loads DuckDB's `sqlite_scanner` extension (needed for `sqlite_scan`).
 ///
-/// Tries `LOAD` first (offline, from the local extension cache), then
-/// `INSTALL` + `LOAD` (downloads the signed extension once, needs network).
+/// Tries the Windows bundle before the usual DuckDB cache and online
+/// `INSTALL` + `LOAD` (downloads the signed extension once).
 /// Returns false when neither works; callers fall back to materialization.
 fn load_sqlite_scanner(conn: &Connection) -> bool {
+    // A bare LOAD can trigger an online install. Try the signed Windows
+    // sidecar first, resolving it beside the executable, not the user's data.
+    #[cfg(windows)]
+    if let Ok(exe) = std::env::current_exe() {
+        let scanner = exe.with_file_name("sqlite_scanner.duckdb_extension");
+        if scanner.is_file() {
+            let path = sql_string_literal(&scanner.to_string_lossy());
+            match conn.execute_batch(&format!("LOAD {path}")) {
+                Ok(()) => return true,
+                Err(e) => tracing::warn!(error = %e, "cannot load bundled SQLite scanner"),
+            }
+        }
+    }
     if conn.execute_batch("LOAD sqlite_scanner").is_ok() {
         return true;
     }

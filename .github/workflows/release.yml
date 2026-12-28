@@ -71,13 +71,10 @@ jobs:
 
       - uses: actions/download-artifact@v7
         with:
-          name: macos-zip
+          # upload-artifact@v7 with `archive: false` names each artifact after
+          # the uploaded file, so fetch all artifacts instead of fixed names.
           path: dist
-
-      - uses: actions/download-artifact@v7
-        with:
-          name: windows-x64-zip
-          path: dist
+          merge-multiple: true
 
       - name: Create release
         env:

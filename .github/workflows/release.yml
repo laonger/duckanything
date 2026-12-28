@@ -1,6 +1,6 @@
 name: Release
 
-# Push an annotated tag like r0.1.0 to cut a macOS release.
+# Push an annotated tag like v0.2.2 to cut a macOS + Windows release.
 on:
   push:
     tags: ["v*.*.*"]
@@ -10,27 +10,37 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
+  CARGO_PACKAGER_VERSION: 0.11.8
 
 jobs:
-  release:
+  macos:
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v5
 
       - name: Install Rust toolchain
         uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          cache: true
+          cache-shared-key: rust
+          # Include cargo-packager's dependencies in the cached registry.
+          cache-all-crates: true
 
-      - name: Cache cargo build state
-        uses: Swatinem/rust-cache@v2
+      - name: Cache cargo-packager
+        id: cargo-packager-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cargo/bin/cargo-packager
+          key: cargo-packager-${{ runner.os }}-${{ env.CARGO_PACKAGER_VERSION }}
 
       - name: Install cargo-packager
-        run: cargo install cargo-packager --locked
+        if: steps.cargo-packager-cache.outputs.cache-hit != 'true'
+        run: cargo install cargo-packager --locked --version "$CARGO_PACKAGER_VERSION"
 
       - name: Bundle macOS app
         # Runs `cargo packager --release -p duckanything-gui` (which itself
         # runs `cargo build --release` via before-packaging-command), then
-        # fixes up the ad-hoc signature. Output path is resolved from
-        # `cargo metadata`, so it works with or without CARGO_TARGET_DIR.
+        # compiles the .icon bundle and fixes up the ad-hoc signature.
         run: sh script/bundle-mac.sh
 
       - name: Zip app bundle
@@ -42,6 +52,33 @@ jobs:
           ditto -c -k --keepParent "$TARGET_DIR/release/DuckAnything.app" \
             "DuckAnything-aarch64-macos.zip"
 
+      - uses: actions/upload-artifact@v7
+        with:
+          name: macos-zip
+          path: DuckAnything-aarch64-macos.zip
+          archive: false
+          if-no-files-found: error
+          retention-days: 7
+
+  windows:
+    uses: ./.github/workflows/windows.yml
+
+  release:
+    needs: [macos, windows]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/download-artifact@v7
+        with:
+          name: macos-zip
+          path: dist
+
+      - uses: actions/download-artifact@v7
+        with:
+          name: windows-x64-zip
+          path: dist
+
       - name: Create release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -52,11 +89,9 @@ jobs:
           git for-each-ref --format='%(contents)' "refs/tags/${{ github.ref_name }}" > /tmp/notes.md
 
           if [ -s /tmp/notes.md ]; then
-            gh release create "${{ github.ref_name }}" \
-              "DuckAnything-aarch64-macos.zip" \
+            gh release create "${{ github.ref_name }}" dist/* \
               --notes-file /tmp/notes.md
           else
-            gh release create "${{ github.ref_name }}" \
-              "DuckAnything-aarch64-macos.zip" \
+            gh release create "${{ github.ref_name }}" dist/* \
               --generate-notes
           fi

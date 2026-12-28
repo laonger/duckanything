@@ -2,6 +2,7 @@ name: Windows x64
 
 on:
   workflow_dispatch:
+  workflow_call:
   push:
     branches: [feature/windows-x64]
   pull_request:
@@ -24,6 +25,9 @@ jobs:
         with:
           toolchain: 1.101.0
           cache: true
+          cache-shared-key: rust
+          # Reuse the downloaded DuckDB sqlite_scanner extension across runs.
+          cache-directories: ~/.duckdb
 
       # Reuse the same native DuckDB build for tests and the ZIP.
       - name: Test workspace
@@ -68,6 +72,7 @@ jobs:
 
       - uses: actions/upload-artifact@v7
         with:
+          name: windows-x64-zip
           path: ${{ steps.bundle.outputs.zip }}
           archive: false
           if-no-files-found: error
